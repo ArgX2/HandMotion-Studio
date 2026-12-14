@@ -14,6 +14,7 @@ if not exist hand.task (
   move /y hand.task.tmp hand.task >nul
 )
 powershell.exe -NoProfile -Command "if ((Get-FileHash -LiteralPath hand.task).Hash -ne 'FBC2A30080C3C557093B5DDFC334698132EB341044CCEE322CCF8BCF3607CDE1') { exit 1 }" || goto fail
+if not exist rtmdet_hand.onnx powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\fetch_detector.ps1
 if /i "%~1"=="test" (
   .venv\Scripts\python.exe -m pytest -q
   exit /b

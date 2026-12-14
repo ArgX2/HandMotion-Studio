@@ -45,6 +45,10 @@ interface Settings {
   selected: string[];
   swaps: Swaps;
   anyHand: boolean;
+  backend: api.Backend;
+  outliers: number;
+  denoise: number;
+  gapLimit: number;
   composite: Required<api.Composite> | null;
 }
 const DEFAULTS: Settings = {
@@ -58,6 +62,10 @@ const DEFAULTS: Settings = {
   selected: ROLES.filter((r) => r !== "wrist"),
   swaps: [],
   anyHand: true,
+  backend: "auto",
+  outliers: 0.5,
+  denoise: 0.4,
+  gapLimit: 80,
   composite: null,
 };
 type Mode = "numeric" | "standard" | "custom";
@@ -180,9 +188,10 @@ export function App() {
     if (!rawAll || !video || s.start < rawAll.start || s.end > rawAll.end) return null;
     return rawAll.frames.slice(s.start - rawAll.start, s.end - rawAll.start + 1);
   }, [rawAll, s.start, s.end, video]);
-  const gaps = useMemo(() => (selRaw ? analyzeGaps(selRaw, s.side, s.swaps) : []), [selRaw, s.side, s.swaps]);
-  const stats = useMemo(() => (selRaw ? trackStats(selRaw, s.side, s.swaps) : null), [selRaw, s.side, s.swaps]);
-  const status = useMemo(() => (selRaw ? frameStatus(selRaw, s.side, s.swaps) : null), [selRaw, s.side, s.swaps]);
+  const gaps = useMemo(() => (selRaw ? analyzeGaps(selRaw, s.side, s.swaps, s.gapLimit) : []), [selRaw, s.side, s.swaps, s.gapLimit]);
+  const stats = useMemo(() => (selRaw ? trackStats(selRaw, s.side, s.swaps, s.gapLimit) : null), [selRaw, s.side, s.swaps, s.gapLimit]);
+  const status = useMemo(() => (selRaw ? frameStatus(selRaw, s.side, s.swaps, s.gapLimit) : null), [selRaw, s.side, s.swaps, s.gapLimit]);
+  const fallbackFrames = useMemo(() => selRaw?.filter((f) => f.hands.length && f.hands.every((h) => h.source?.startsWith("mediapipe-crop"))).length ?? 0, [selRaw]);
 
   const duration = video ? clipDuration(video, s.start, s.end) : 0;
   const relErrors = useMemo(
@@ -217,10 +226,10 @@ export function App() {
   };
 
   // ---------- 추적 ----------
-  const runTrack = async (v: VideoMeta, start: number, end: number) => {
+  const runTrack = async (v: VideoMeta, start: number, end: number, backend: api.Backend = s.backend) => {
     setTrackError(null);
     try {
-      let info = await api.startTrack(v.id, start, end);
+      let info = await api.startTrack(v.id, start, end, backend);
       jobId.current = info.id;
       setJob(info);
       while (info.status === "running") {
@@ -230,7 +239,7 @@ export function App() {
       }
       if (info.status === "error") throw new Error(info.error ?? "추적 중 오류");
       if (info.status === "cancelled") return;
-      const frames = await api.getRaw(v.id, start, end);
+      const frames = await api.getRaw(v.id, start, end, backend);
       setRawAll({ start, end, frames });
       const { suggest } = detectedSides(frames, s.side);
       if (suggest) {
@@ -350,7 +359,7 @@ export function App() {
 
   // ---------- 결과 계산 (보정) ----------
   const clipBody = useCallback(
-    (smoothing: number, gap: GapPolicy, withComposite = true): api.Clip | null => {
+    (smoothing: number, gap: GapPolicy, withComposite = true, tuned = true): api.Clip | null => {
       if (!video || !rig) return null;
       return {
         video: video.id,
@@ -363,13 +372,17 @@ export function App() {
         selected,
         smoothing,
         gap,
+        backend: s.backend,
+        outliers: tuned ? s.outliers : 0,
+        denoise: tuned ? s.denoise : 0,
+        gap_limit_ms: tuned ? s.gapLimit : 80,
         ...(s.reference != null ? { reference: s.reference } : {}),
         ...(s.swaps.length ? { swaps: s.swaps } : {}),
         ...(s.anyHand ? { any_hand: true } : {}),
         ...(withComposite && s.composite && mode !== "numeric" ? { composite: s.composite } : {}),
       };
     },
-    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.composite, mode, effMapping, selected],
+    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, mode, effMapping, selected],
   );
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -385,7 +398,7 @@ export function App() {
         if (!live) return;
         setAxes(a);
         setAxesError(null);
-        const raw = await api.computeAxes(clipBody(0, null, false)!).catch(() => null);
+        const raw = await api.computeAxes(clipBody(0, null, false, false)!).catch(() => null);
         if (live) setRawAxes(raw);
       } catch (e) {
         if (live) {
@@ -398,7 +411,7 @@ export function App() {
       live = false;
       clearTimeout(id);
     };
-  }, [ready, clipBody, s.smoothing, s.gap]);
+  }, [ready, clipBody, s.smoothing, s.gap, s.outliers, s.denoise, s.gapLimit]);
 
   const shown = compare === "raw" && rawAxes ? rawAxes : axes;
   const axesIndex =
@@ -545,7 +558,7 @@ export function App() {
   };
   const exportRaw = () =>
     busyGuard("원본 관측 내보내는 중…", async () => {
-      const frames = await api.getRaw(video!.id, s.start, s.end);
+      const frames = await api.getRaw(video!.id, s.start, s.end, s.backend);
       saveJson(
         { video: video!.id, start: s.start, end: s.end, space: { image: "normalized screen xyz", world: "hand-centered meters" }, frames },
         `${stem}_raw.json`,
@@ -609,7 +622,7 @@ export function App() {
         setLoop(p.ui.loop);
         setSpeed(p.ui.speed);
       }
-      if (p.tracked) await runTrack(v, p.tracked.start, p.tracked.end);
+      if (p.tracked) await runTrack(v, p.tracked.start, p.tracked.end, p.settings?.backend ?? "auto");
       setNotice(`프로젝트 "${pid}" 를 복원했습니다. 영상 재분석 없이 저장된 추적 캐시를 사용합니다.`);
     });
   useEffect(() => {
@@ -635,9 +648,9 @@ export function App() {
         : ROLES.filter((r) => r === role || s.selected.includes(r)),
     });
   const presets: [string, Partial<Settings>][] = [
-    ["무보정", { smoothing: 0 }],
-    ["자연스러운 동작", { smoothing: 0.2 }],
-    ["빠른 탭", { smoothing: 0.05 }],
+    ["무보정", { smoothing: 0, outliers: 0, denoise: 0 }],
+    ["자연스러운 동작", { smoothing: 0.2, outliers: 0.5, denoise: 0.4 }],
+    ["빠른 탭", { smoothing: 0.05, outliers: 0.3, denoise: 0.15 }],
     ["1인칭 손가락 전용", { smoothing: 0.2, selected: s.selected.filter((r) => r !== "wrist") }],
   ];
 
@@ -706,6 +719,13 @@ export function App() {
                 ))}
               </div>
               <p className="muted">한 번에 한 손씩 분석·출력합니다.</p>
+              <label>추적 방식
+                <select value={s.backend} onChange={(e) => update({ backend: e.target.value as api.Backend })}>
+                  <option value="auto">자동 (영상 추적 + 실패 프레임 재검출)</option>
+                  <option value="mediapipe">MediaPipe 영상 추적만</option>
+                  <option value="legacy">이전 방식 (프레임별 독립 검출)</option>
+                </select>
+              </label>
               <label><input type="checkbox" checked={s.anyHand} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
               <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
               <div className="calc">
@@ -840,6 +860,7 @@ export function App() {
                 <dt>최장 연속 누락</dt><dd>{Math.round(stats.longestMissingMs)}ms</dd>
                 <dt>보간 대상</dt><dd>{stats.interp}곳 (≤80ms, 양쪽 관측 유효)</dd>
                 <dt>80ms 초과</dt><dd>{stats.long}곳</dd>
+                <dt>보조 재검출</dt><dd>{fallbackFrames}프레임</dd>
                 <dt>경계 누락</dt><dd>{stats.edge}곳</dd>
               </dl>
               <p className="muted">검출률은 동작 정확도를 보장하지 않습니다. 가려진 손끝과 손가락 비틀림은 수동 보정이 필요할 수 있습니다.</p>
@@ -958,6 +979,17 @@ export function App() {
             <input type="range" min={0} max={1} step={0.05} value={s.smoothing} onChange={(e) => update({ smoothing: +e.target.value }, "smooth")} />
           </label>
           <p className="muted">빠른 탭이 뭉개지면 강도를 낮추세요.</p>
+          <label className="slider">속도 적응 필터 {s.denoise.toFixed(2)}
+            <input type="range" min={0} max={1} step={0.05} value={s.denoise} onChange={(e) => update({ denoise: +e.target.value }, "denoise")} />
+          </label>
+          <label className="slider">이상치 제거 {s.outliers.toFixed(2)}
+            <input type="range" min={0} max={1} step={0.05} value={s.outliers} onChange={(e) => update({ outliers: +e.target.value }, "outliers")} />
+          </label>
+          <p className="muted">한두 프레임만 튀는 자세를 찾아 앞뒤 프레임으로 다시 보간합니다. 0이면 끕니다.</p>
+          <label className="slider">누락 보간 최대 길이 {s.gapLimit}ms
+            <input type="range" min={80} max={1000} step={20} value={s.gapLimit} onChange={(e) => update({ gapLimit: +e.target.value }, "gapLimit")} />
+          </label>
+          <p className="muted">80ms 초과 누락도 앞뒤 검출이 모두 있으면 보간합니다. 길수록 오차가 커집니다(약 0.3초까지는 대체로 안전, 0.5초 이상은 신뢰 낮음).</p>
           <div className="row">
             <label>출력 FPS
               <select value={s.fps} onChange={(e) => update({ fps: +e.target.value as Fps })}>

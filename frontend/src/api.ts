@@ -16,11 +16,14 @@ export interface VideoMeta {
   times: number[];
   codec: string;
 }
+export type Backend = "auto" | "mediapipe" | "legacy";
 export interface Hand {
   side: Side;
   score: number;
   image: number[][];
   world: number[][];
+  /** 어느 방법이 검출했는지: mediapipe-video, mediapipe-image, mediapipe-crop-previous, mediapipe-crop-rtmdet */
+  source?: string;
 }
 export interface RawFrame {
   frame: number;
@@ -104,12 +107,18 @@ export interface Clip {
   reference?: number;
   smoothing?: number;
   gap?: GapPolicy;
+  backend?: Backend;
+  outliers?: number;
+  denoise?: number;
+  gap_limit_ms?: number;
 }
 export interface AxesFrame {
   time: number;
   rotations: Record<string, number[]> | null;
   missing?: boolean;
   interpolated?: boolean;
+  uncertain?: boolean;
+  rejected?: boolean;
 }
 export interface AxesResult {
   duration: number;
@@ -179,13 +188,13 @@ async function upload<T>(path: string, file: File): Promise<T> {
 
 export const uploadVideo = (file: File) => upload<VideoMeta>("/videos", file);
 export const getVideo = async (id: string): Promise<VideoMeta> => (await request(`/videos/${id}`)).json();
-export const startTrack = async (video: string, start: number, end: number): Promise<JobInfo> =>
-  (await request("/track", json({ video, start, end }))).json();
+export const startTrack = async (video: string, start: number, end: number, backend: Backend = "auto"): Promise<JobInfo> =>
+  (await request("/track", json({ video, start, end, backend }))).json();
 export const getJob = async (id: string): Promise<JobInfo> => (await request(`/jobs/${id}`)).json();
 export const cancelJob = async (id: string): Promise<JobInfo> =>
   (await request(`/jobs/${id}`, { method: "DELETE" })).json();
-export const getRaw = async (video: string, start: number, end: number): Promise<RawFrame[]> =>
-  (await request(`/raw/${video}?start=${start}&end=${end}`)).json().then((b) => b.frames);
+export const getRaw = async (video: string, start: number, end: number, backend: Backend = "auto"): Promise<RawFrame[]> =>
+  (await request(`/raw/${video}?start=${start}&end=${end}&backend=${backend}`)).json().then((b) => b.frames);
 
 export const getRig = async (id: string): Promise<RigInfo> => (await request(`/rigs/${id}`)).json();
 export const uploadRig = (file: File) => upload<RigInfo>("/rigs", file);
