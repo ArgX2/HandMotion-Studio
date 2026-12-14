@@ -230,3 +230,16 @@ export function compositeFits(insert: number, clipDur: number, animDur: number):
 export function normalizeSwaps(swaps: Swaps): Swaps {
   return swaps.filter(([a, b]) => Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a <= b);
 }
+
+/** 시작/끝 숫자 입력 → 범위. 반대쪽 끝을 밀어내므로 입력 순서와 무관하게 의도한 범위가 된다. */
+export function setRangeEdge(
+  edge: "start" | "end",
+  value: number,
+  range: { start: number; end: number },
+  lastFrame: number,
+): { start: number; end: number } {
+  const v = Math.max(0, Math.min(Number.isFinite(value) ? Math.round(value) : 0, lastFrame));
+  return edge === "start"
+    ? { start: v, end: Math.max(range.end, v) }
+    : { start: Math.min(range.start, v), end: v };
+}
