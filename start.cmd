@@ -18,11 +18,8 @@ if /i "%~1"=="test" (
   .venv\Scripts\python.exe -m pytest -q
   exit /b
 )
-if exist frontend\package.json if not exist frontend\dist\index.html (
-  pushd frontend
-  if not exist node_modules call npm install --no-audit --no-fund || goto fail
-  call npm run build || goto fail
-  popd
+if exist frontend\package.json (
+  .venv\Scripts\python.exe build_editor.py || goto fail
 )
 set "HANDMOTION_OPEN="
 if /i not "%~1"=="server" (
@@ -32,6 +29,6 @@ if /i not "%~1"=="server" (
 .venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1
 exit /b
 :fail
-echo Installation or checksum failed. Check Python 3.13, network and hand.task.
+echo Setup failed. Check Python 3.13, Node.js and npm, network and hand.task.
 pause
 exit /b 1

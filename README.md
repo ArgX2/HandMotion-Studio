@@ -1,6 +1,20 @@
 # HandMotion Studio · Windows 로컬 P0
 
-Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\start.cmd test`로 설치 및 테스트합니다. 처음에만 Python 패키지와 Google Hand Landmarker float16 v1을 내려받고 모델 SHA-256을 검사합니다. `frontend/package.json`이 있으면 npm으로 화면을 빌드합니다. Node.js는 화면 빌드에만 필요합니다. `.\start.cmd`는 브라우저를 열고 `.\start.cmd server`는 서버만 실행합니다. http://127.0.0.1:8000 에서 실행하며 Ctrl+C로 종료합니다. 화면 빌드가 없을 때 루트는 JSON 안내를 반환합니다. [API 계약](API.md)을 참고하세요.
+## Windows에서 편집기 실행
+
+Python 3.13과 Windows Python Launcher, Node.js 24와 npm을 설치합니다. PowerShell에서 통합 브랜치를 한 번만 내려받습니다.
+
+```powershell
+git clone --branch codex/p0 https://github.com/ArgX2/HandMotion-Studio.git
+cd HandMotion-Studio
+.\start.cmd
+```
+
+이미 `codex/p0`를 내려받았다면 저장소 루트에서 `.\start.cmd`만 실행합니다. 첫 실행은 Python 패키지와 Google Hand Landmarker float16 v1을 내려받고 모델 SHA-256을 확인한 뒤 npm으로 편집기를 설치·빌드합니다. 편집기 소스가 바뀌면 다음 실행에서 다시 빌드하며 변경이 없으면 기존 빌드를 사용합니다. 설치와 빌드가 끝나면 브라우저에서 http://127.0.0.1:8000 이 열립니다. 종료하려면 콘솔에서 Ctrl+C를 누릅니다.
+
+브라우저를 자동으로 열지 않으려면 `.\start.cmd server`를 실행합니다. 다른 포트를 쓰려면 실행 전에 PowerShell에서 `$env:UVICORN_PORT = '8010'`을 설정하고 http://127.0.0.1:8010 을 엽니다. [API 계약](API.md)을 참고하세요.
+
+60fps 영상의 120~239번을 선택할 때 키보드로는 끝값 239를 먼저 입력한 뒤 시작값 120을 입력하세요. 시작값부터 한 자리씩 입력하면 끝값을 쓰는 동안 시작값이 바뀔 수 있습니다. 분석 전에 2초, 120표본인지 확인하세요.
 
 ## 로컬 변환
 
@@ -33,7 +47,7 @@ Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\s
 
 ## 검증
 
-`.\start.cmd test`로 14개 시험을 수행합니다. Starlette TestClient의 httpx 지원 중단 예정 경고가 발생합니다. Blender 검사는 아래처럼 실행합니다. sample.py는 기존 sample.glb를 덮어쓰지 않습니다.
+`.\start.cmd test`로 백엔드와 빌드 캐시 시험 15개를 수행합니다. 첫 편집기 빌드 후 `npm.cmd --prefix frontend test`로 화면 로직 시험을 실행합니다. Starlette TestClient의 httpx 지원 중단 예정 경고가 발생합니다. Blender 검사는 아래처럼 실행합니다. sample.py는 기존 sample.glb를 덮어쓰지 않습니다.
 
 ```powershell
 .venv\Scripts\python sample.py
