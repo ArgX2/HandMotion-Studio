@@ -52,3 +52,47 @@ def test_cache(client, monkeypatch):
         ).status_code
         == 403
     )
+
+
+import rig
+from scipy.spatial.transform import Rotation as R
+
+
+def points(angle=0):
+    p = [[0.0, 0.0, 0.0]]
+    for j in range(5):
+        p.append([(j - 2) * 0.02, 0.08, 0])
+        for n in range(1, 4):
+            p.append(
+                np.asarray(p[-1])
+                + R.from_euler("x", angle * n if j == 1 else 0, degrees=True).apply(
+                    [0, 0.03, 0]
+                )
+            )
+    return (np.array(p) * [1, -1, -1]).tolist()
+
+
+def test_T03_T07():
+    r = rig.Rig(rig.standard())
+    m = r.auto()
+    assert len(m) == 16
+    solver = rig.Solver(r, m, m, points())
+    for name, q in solver.solve(points(90)).items():
+        expected = R.from_euler(
+            "x", 90 if name.startswith("index") else 0, degrees=True
+        )
+        assert np.degrees((expected.inv() * R.from_quat(q)).magnitude()) < 0.1
+
+
+def test_T04(client):
+    doc = rig.standard()
+    doc["nodes"][6]["name"] = "renamed"
+    info = client.post("/api/rigs", files={"file": ("rig.glb", rig.pack(doc))}).json()
+    assert "index2" not in info["mapping"]
+    data = client.post(
+        "/api/map", json=dict(rig=info["id"], mapping={"index2": 6}, locked=["index2"])
+    ).json()
+    assert data["errors"] == {} and data["mapping"]["index2"] == 6
+    r = rig.Rig(doc)
+    for i in [5, 8]:
+        assert r.errors(dict(data["mapping"], index2=i), "Right")

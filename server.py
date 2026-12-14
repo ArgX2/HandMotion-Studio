@@ -287,3 +287,100 @@ def raw(video: ID, start: int, end: int):
         image="normalized screen xyz",
         world="hand-centered meters",
     )
+
+
+import rig
+from typing import Literal
+
+Side = Literal["Right", "Left"]
+
+
+def load_rig(key):
+    path = DATA / (key + ".glb")
+    if key == "standard" and not path.exists():
+        DATA.mkdir(exist_ok=True)
+        path.write_bytes(rig.pack(rig.standard()))
+    if not path.exists():
+        raise HTTPException(404, "Rig missing")
+    try:
+        doc, blob = rig.unpack(path.read_bytes())
+        return rig.Rig(doc), doc, blob
+    except (IndexError, KeyError, AttributeError, TypeError) as e:
+        raise ValueError("Invalid GLB hierarchy") from e
+
+
+@app.get("/api/rigs/{id}")
+def rig_info(id: ID):
+    r, _, _ = load_rig(id)
+    return dict(id=id, url=f"/api/files/{id}.glb", nodes=r.info, mapping=r.auto())
+
+
+@app.post("/api/rigs")
+def upload_rig(file: UploadFile):
+    key, _ = ingest(file, [".glb"])
+    return rig_info(key)
+
+
+class Mapping(BaseModel):
+    rig: ID = "standard"
+    mapping: dict[str, int] = {}
+    locked: list[str] = []
+    side: Side = "Right"
+
+
+@app.post("/api/map")
+def remap(req: Mapping):
+    r, _, _ = load_rig(req.rig)
+    m = r.auto(req.side, req.mapping, req.locked)
+    return dict(mapping=m, errors=r.errors(m, req.side))
+
+
+class Clip(Span):
+    side: Side = "Right"
+    rig: ID = "standard"
+    mapping: dict[str, int] | None = None
+    selected: list[str] = Field(default=["index1", "index2", "index3"], min_length=1)
+    reference: int | None = None
+    fps: Literal[24, 30, 60] = 60
+    smoothing: float = Field(default=0.2, ge=0, le=1)
+    gap: Literal["hold", "rest"] | None = None
+
+
+def poses(clip, r):
+    m = clip.mapping if clip.mapping is not None else r.auto(clip.side)
+    if errors := r.errors(m, clip.side, clip.selected):
+        raise HTTPException(422, errors)
+    frames = raw(clip.video, clip.start, clip.end)["frames"]
+
+    def points(row):
+        hand = max(
+            (h for h in row["hands"] if h["side"] == clip.side),
+            key=lambda h: h["score"],
+            default=None,
+        )
+        return hand["world"] if hand else None
+
+    warnings = []
+    if clip.reference is None:
+        ref = next((points(f) for f in frames if points(f)), None)
+        warnings.append("Using first detection as reference")
+    else:
+        ref = points(raw(clip.video, clip.reference, clip.reference)["frames"][0])
+    if ref is None:
+        raise ValueError("No detected hand at reference")
+    solver = rig.Solver(r, m, clip.selected, ref)
+    for row in frames:
+        p = points(row)
+        try:
+            row["rotations"] = solver.solve(p) if p else None
+        except ValueError:
+            warnings.append(f"Invalid axes at {row['frame']}")
+            row["rotations"] = None
+        del row["hands"]
+    return m, frames, warnings
+
+
+@app.post("/api/poses")
+def preview(clip: Clip):
+    m, frames, warnings = poses(clip, load_rig(clip.rig)[0])
+    return dict(mapping=m, frames=frames, warnings=warnings)

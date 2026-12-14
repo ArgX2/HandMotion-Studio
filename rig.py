@@ -1,0 +1,264 @@
+import json, struct, re
+import numpy as np
+from scipy.spatial.transform import Rotation as R
+
+FINGERS = ["thumb", "index", "middle", "ring", "pinky"]
+ROLES = ["wrist"] + [f + str(i) for f in FINGERS for i in range(1, 4)]
+
+
+def pack(doc, blob=b""):
+    data = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
+    data += b" " * (-len(data) % 4)
+    blob += b"\0" * (-len(blob) % 4)
+    chunks = struct.pack("<I4s", len(data), b"JSON") + data
+    if blob:
+        chunks += struct.pack("<I4s", len(blob), b"BIN\0") + blob
+    return struct.pack("<4sII", b"glTF", 2, len(chunks) + 12) + chunks
+
+
+def unpack(data):
+    if len(data) < 20 or data[:8] != b"glTF\x02\0\0\0":
+        raise ValueError("Expected GLB 2")
+    n = int.from_bytes(data[12:16], "little")
+    doc = json.loads(data[20 : 20 + n])
+    if any("uri" in a for k in ("buffers", "images") for a in doc.get(k, [])):
+        raise ValueError("Embed all GLB assets")
+    return doc, data[28 + n :]
+
+
+def standard():
+    nodes = [dict(name="hand_r", children=[])]
+    for finger, x in zip(FINGERS, [-0.047, -0.024, 0, 0.022, 0.042]):
+        parent = 0
+        for i in range(1, 5):
+            nodes[parent]["children"].append(len(nodes))
+            parent = len(nodes)
+            nodes.append(
+                dict(
+                    name=f"{finger}_{i:02}_r",
+                    translation=[x, 0.034 if finger == "thumb" else 0.08, 0]
+                    if i == 1
+                    else [0, [0, 0, 0.04, 0.027, 0.02][i], 0],
+                    children=[],
+                )
+            )
+    for node in nodes:
+        if not node["children"]:
+            del node["children"]
+    return dict(asset={"version": "2.0"}, scene=0, scenes=[{"nodes": [0]}], nodes=nodes)
+
+
+def names(name):
+    tokens = re.findall(
+        "[a-z]+|[0-9]+", re.sub("([a-z])([A-Z])", r"\1 \2", name).lower()
+    )
+    label = "".join(tokens)
+    side = (
+        "Left"
+        if "left" in label or "l" in tokens
+        else "Right"
+        if "right" in label or "r" in tokens
+        else None
+    )
+    if any(
+        w in label
+        for w in ("twist", "helper", "meta", "socket", "ik", "end", "tip", "aux")
+    ):
+        return side, None
+    for f in FINGERS:
+        if f in label.replace("little", "pinky"):
+            nums = [int(t) for t in tokens if t.isdigit()]
+            return side, f + str(nums[-1]) if nums else None
+    return (
+        side,
+        "wrist"
+        if "wrist" in label or "hand" in label and "finger" not in label
+        else None,
+    )
+
+
+class Rig:
+    def __init__(self, doc):
+        self.nodes = nodes = doc.get("nodes", [])
+        self.parents = {}
+        self.info = []
+        self.labels = []
+        self.world = []
+        self.local = []
+        for i, node in enumerate(nodes):
+            for child in node.get("children", []):
+                if child in self.parents or not 0 <= child < len(nodes):
+                    raise ValueError("Invalid hierarchy")
+                self.parents[child] = i
+            self.labels.append(names(node.get("name", "")))
+            m = np.eye(4)
+            if "matrix" in node:
+                m = np.array(node["matrix"], float).reshape(4, 4).T
+            else:
+                m[:3, :3] = R.from_quat(
+                    node.get("rotation", [0, 0, 0, 1])
+                ).as_matrix() @ np.diag(node.get("scale", [1] * 3))
+                m[:3, 3] = node.get("translation", [0] * 3)
+            self.local.append(m)
+        for i, node in enumerate(nodes):
+            path = self.chain(i)
+            world = np.eye(4)
+            for j in path:
+                world = world @ self.local[j]
+            self.world.append(world)
+            self.info.append(
+                dict(
+                    id=i,
+                    name=node.get("name", str(i)),
+                    parent=self.parents.get(i),
+                    path="/".join(nodes[j].get("name", str(j)) for j in path),
+                )
+            )
+
+    def chain(self, i):
+        path = [i]
+        while i in self.parents:
+            i = self.parents[i]
+            if i in path:
+                raise ValueError("Cycle in rig")
+            path.append(i)
+        return path[::-1]
+
+    def auto(self, side="Right", mapping=None, locked=()):
+        out = {k: v for k, v in (mapping or {}).items() if k in locked}
+        for role in ROLES:
+            if role in locked:
+                continue
+            prev = (
+                "wrist"
+                if role.endswith("1")
+                else role[:-1] + str(int(role[-1]) - 1)
+                if role != "wrist"
+                else None
+            )
+            candidates = [
+                i
+                for i, (s, r) in enumerate(self.labels)
+                if r == role
+                and s in (None, side)
+                and (prev not in out or out[prev] in self.chain(i)[:-1])
+            ]
+            if len(candidates) == 1:
+                out[role] = candidates[0]
+        return out
+
+    def errors(self, m, side, required=ROLES):
+        errors = {}
+        for role in set(required) | set(m) | {"wrist"}:
+            i = m.get(role)
+            if role not in ROLES or i is None or not 0 <= i < len(self.nodes):
+                errors[role] = "Missing or invalid bone"
+            elif list(m.values()).count(i) > 1:
+                errors[role] = "Duplicate target"
+            elif self.labels[i][0] not in (None, side):
+                errors[role] = "Wrong side"
+            elif role != "wrist":
+                chain = self.chain(i)[:-1]
+                if m.get("wrist") not in chain:
+                    errors[role] = "Wrong wrist"
+                for n in range(1, int(role[-1])):
+                    prev = role[:-1] + str(n)
+                    if prev in m and m[prev] not in chain:
+                        errors[role] = "Reversed or unrelated parent"
+        return errors
+
+
+def unit(v):
+    length = np.linalg.norm(v)
+    if length < 1e-8:
+        raise ValueError("Degenerate axis")
+    return v / length
+
+
+def basis(x, y):
+    y = unit(y)
+    z = unit(np.cross(x, y))
+    return np.column_stack((np.cross(y, z), y, z))
+
+
+def frames(p):
+    p = np.asarray(p) * [1, -1, -1]
+    palm = basis(p[17] - p[5], p[9] - p[0])
+    result = {"wrist": palm}
+    for j, f in enumerate(FINGERS):
+        x = palm[:, 0]
+        for n in range(1, 4):
+            i = j * 4 + n
+            direction = p[i + 1] - p[i]
+            if f == "thumb" and n == 1:
+                x = np.cross(direction, palm[:, 2])
+            mat = basis(x, direction)
+            result[f + str(n)] = mat
+            x = mat[:, 0]
+    return result
+
+
+def orientation(m):
+    a = m[:3, :3]
+    b = a / np.linalg.norm(a, axis=0)
+    if not np.allclose(b.T @ b, np.eye(3), atol=1e-4) or np.linalg.det(b) < 0:
+        raise ValueError("Unsupported shear or mirrored scale")
+    return b
+
+
+class Solver:
+    def __init__(self, rig, m, selected, reference):
+        self.reference = frames(reference)
+        self.transforms = {}
+
+        def point(role):
+            return rig.world[m[role]][:3, 3]
+
+        wrist = orientation(rig.world[m["wrist"]])
+        palm = wrist
+        if all(k in m for k in ("index1", "middle1", "pinky1")):
+            try:
+                palm = basis(
+                    point("pinky1") - point("index1"), point("middle1") - point("wrist")
+                )
+            except ValueError:
+                pass
+        for role in selected:
+            i = m[role]
+            rest = orientation(rig.local[i])
+            world = orientation(rig.world[i])
+            target = palm
+            parent = None
+            if role != "wrist":
+                f, n = role[:-1], int(role[-1])
+                parent = "wrist" if n == 1 else f + str(n - 1)
+                child = m.get(f + str(n + 1))
+                children = rig.nodes[i].get("children", [])
+                if child is None and len(children) == 1:
+                    child = children[0]
+                y = (
+                    rig.world[child][:3, 3] - point(role)
+                    if child is not None
+                    else point(role) - point(parent)
+                    if parent in m
+                    else world[:, 1]
+                )
+                x = np.cross(y, palm[:, 2]) if f == "thumb" else palm[:, 0]
+                try:
+                    target = basis(x, y)
+                except ValueError:
+                    target = world
+            self.transforms[role] = (rest, world.T @ target, parent)
+
+    def solve(self, points):
+        now = frames(points)
+        result = {}
+        for role, (rest, change, parent) in self.transforms.items():
+            delta = self.reference[role].T
+            if parent:
+                delta = delta @ self.reference[parent] @ now[parent].T
+            delta = delta @ now[role]
+            result[role] = (
+                R.from_matrix(rest @ change @ delta @ change.T).as_quat().tolist()
+            )
+        return result
