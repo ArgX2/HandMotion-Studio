@@ -29,6 +29,7 @@ import {
   translateMapError,
   commitRangeText,
   followSingleHand,
+  detectedSides,
 } from "./logic";
 
 interface Settings {
@@ -224,7 +225,15 @@ export function App() {
       }
       if (info.status === "error") throw new Error(info.error ?? "추적 중 오류");
       if (info.status === "cancelled") return;
-      setRawAll({ start, end, frames: await api.getRaw(v.id, start, end) });
+      const frames = await api.getRaw(v.id, start, end);
+      setRawAll({ start, end, frames });
+      const { suggest } = detectedSides(frames, s.side);
+      if (suggest) {
+        changeSide(suggest);
+        setNotice(
+          `검출된 손이 모두 ${suggest === "Right" ? "오른손" : "왼손"} 라벨이라 기본 손 선택을 ${suggest === "Right" ? "오른손" : "왼손"}으로 바꿨습니다.`,
+        );
+      }
     } catch (e) {
       setTrackError(errText(e));
     } finally {

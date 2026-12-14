@@ -92,4 +92,4 @@ curl.exe -fsSL https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg -
 
 편집기의 "애니메이션 FBX 저장"과 `POST /api/fbx`는 GLB를 만든 뒤 Blender를 백그라운드로 실행해 FBX로 변환합니다. Blender 3.6 이상이 필요하며 `C:\Program Files\Blender Foundation\Blender *\blender.exe`나 PATH의 `blender`를 찾습니다. 다른 위치라면 환경 변수 `HANDMOTION_BLENDER`에 blender.exe 경로를 지정하세요. Blender가 없으면 501을 반환하고 GLB 출력은 영향을 받지 않습니다. FBX는 지정한 출력 fps로 키를 굽습니다.
 
-MediaPipe의 좌우 라벨은 거울상이 아닌 일반 촬영본에서 뒤집히거나 프레임마다 깜박입니다. 이 때문에 한 손만 찍어도 누락처럼 보일 수 있습니다. 편집기의 "좌우 라벨 무시하고 한 손 따라가기"(기본 켜짐, API `any_hand`)는 선택한 쪽 라벨이 없는 프레임에서 점수가 가장 높은 손을 사용합니다. 두 손이 함께 나오는 영상에서는 끄세요.
+MediaPipe의 좌우 라벨은 거울상이 아닌 일반 촬영본에서 뒤집히거나 프레임마다 깜박입니다. 이 때문에 한 손만 찍어도 누락처럼 보일 수 있습니다. 편집기의 "좌우 라벨 무시하고 한 손 따라가기"(기본 켜짐, API `any_hand`)는 선택한 쪽 라벨이 없는 프레임에서, 직전/직후에 추적한 손목과 위치가 이어지는 손을 같은 손으로 이어 붙입니다. 라벨이 맞는 프레임과 수동 교환 구간은 그대로이며, 두 손이 함께 나오면 위치가 이어지는 손만 인정합니다. 검출된 손이 모두 선택한 쪽과 다른 라벨이면 검출된 쪽으로 자동 전환하고 안내합니다.

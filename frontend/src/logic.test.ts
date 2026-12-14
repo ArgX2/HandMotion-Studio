@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RawFrame, Hand } from "./api";
 import {
   followSingleHand,
+  detectedSides,
   analyzeGaps,
   setRangeEdge,
   commitRangeText,
@@ -184,14 +185,32 @@ describe("commitRangeText (타이핑 중 임시 문자열 → 확정)", () => {
 });
 
 describe("followSingleHand", () => {
-  const hand = (side: "Left" | "Right", score: number) => ({ side, score, image: [], world: [] });
+  const hand = (side: "Left" | "Right", score: number, x = 0.5) => ({ side, score, image: [[x, 0.5, 0]], world: [] });
   const f = (frame: number, hands: ReturnType<typeof hand>[]) => ({ frame, time: frame / 60, duration: 1 / 60, hands });
-  it("라벨이 맞지 않는 프레임에서 최고 점수 손을 선택한 쪽으로 읽는다", () => {
-    const out = followSingleHand([f(0, [hand("Left", 0.9)]), f(1, [hand("Right", 0.8)]), f(2, [])], "Right");
+  it("라벨이 뒤집힌 프레임도 위치가 이어지면 같은 손으로 읽는다", () => {
+    const out = followSingleHand([f(0, [hand("Right", 0.9)]), f(1, [hand("Left", 0.8)]), f(2, [])], "Right");
     expect(out.map((r) => handOf(r, "Right")?.score)).toEqual([0.9, 0.8, undefined]);
   });
   it("선택한 쪽 라벨이 있으면 그대로 둔다", () => {
     const row = f(0, [hand("Left", 0.99), hand("Right", 0.6)]);
     expect(handOf(followSingleHand([row], "Right")[0], "Right")?.score).toBe(0.6);
+  });
+  it("이어지지 않는 위치의 손은 같은 손으로 보지 않는다", () => {
+    const out = followSingleHand([f(0, [hand("Right", 0.9, 0.2)]), f(1, [hand("Left", 0.8, 0.9)])], "Right");
+    expect(handOf(out[1], "Right")).toBeUndefined();
+  });
+  it("수동 교환 구간은 따라가지 않는다", () => {
+    const out = followSingleHand([f(0, [hand("Right", 0.9)]), f(1, [hand("Right", 0.9)])], "Right", [[1, 1]]);
+    expect(handOf(out[1], "Right", [[1, 1]])).toBeUndefined();
+  });
+});
+
+describe("detectedSides", () => {
+  const hand = (side: "Left" | "Right") => ({ side, score: 1, image: [], world: [] });
+  const f = (frame: number, hands: ReturnType<typeof hand>[]) => ({ frame, time: frame / 60, duration: 1 / 60, hands });
+  it("선택한 쪽이 전혀 없고 반대쪽만 있으면 반대쪽을 제안한다", () => {
+    expect(detectedSides([f(0, [hand("Left")]), f(1, [])], "Right").suggest).toBe("Left");
+    expect(detectedSides([f(0, [hand("Left")]), f(1, [hand("Right")])], "Right").suggest).toBeNull();
+    expect(detectedSides([f(0, [])], "Right").suggest).toBeNull();
   });
 });

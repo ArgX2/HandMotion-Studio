@@ -23,6 +23,7 @@ from scipy.spatial.transform import Rotation as R
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import composition
+import follow
 import motion
 import rig
 
@@ -311,6 +312,11 @@ def cancel_job(id: ID):
     return job(id)
 
 
+def suggested(frames):
+    seen = follow.counts(frames)
+    return max(("Right", "Left"), key=lambda k: seen[k]) if any(seen.values()) else None
+
+
 @app.get("/api/raw/{video}")
 def raw(video: ID, start: int, end: int):
     if start < 0:
@@ -336,6 +342,8 @@ def raw(video: ID, start: int, end: int):
     return {
         "video": video,
         "frames": frames,
+        "sides": follow.counts(frames),
+        "suggested_side": suggested(frames),
         "image": "normalized screen xyz",
         "world": "hand-centered meters",
     }
@@ -405,7 +413,7 @@ class Clip(Span):
     smoothing: float = Field(default=0.2, ge=0, le=1)
     gap: Literal["hold", "rest"] | None = None
     swaps: list[tuple[int, int]] = []
-    any_hand: bool = False
+    any_hand: bool = True
 
 
 def poses(clip, r):
@@ -417,23 +425,34 @@ def poses(clip, r):
         raise HTTPException(422, errors)
     frames = raw(clip.video, clip.start, clip.end)["frames"]
 
+    side_used, warnings = clip.side, []
+    seen = follow.counts(frames)
+    other = "Left" if clip.side == "Right" else "Right"
+    if not seen[clip.side] and seen[other]:
+        side_used = other
+        warnings.append(
+            f"No {clip.side} hand detected; using the detected {other} hand"
+        )
+    picked = {
+        f["frame"]: h
+        for f, h in zip(
+            frames, follow.pick(frames, side_used, clip.swaps, clip.any_hand)
+        )
+    }
+
     def points(row):
-        swap = any(a <= row["frame"] <= b for a, b in clip.swaps)
-        pool = [h for h in row["hands"] if (h["side"] == clip.side) != swap]
-        if not pool and clip.any_hand:
-            # MediaPipe labels flip on unmirrored footage and flicker between frames.
-            pool = row["hands"]
-        hand = max(pool, key=lambda h: h["score"], default=None)
+        hand = picked.get(row["frame"])
         return hand["world"] if hand else None
 
-    warnings = []
     if clip.reference is None:
         ref = next((points(f) for f in frames if points(f)), None)
         if ref:
             ref = rig.neutral(ref)
         warnings.append("Using a straightened hand as reference")
     else:
-        ref = points(raw(clip.video, clip.reference, clip.reference)["frames"][0])
+        one = raw(clip.video, clip.reference, clip.reference)["frames"]
+        hand = follow.pick(one, side_used, clip.swaps, clip.any_hand)[0]
+        ref = hand["world"] if hand else None
     if ref is None:
         raise ValueError("No detected hand at reference")
     solver = rig.Solver(r, m, clip.selected, ref)

@@ -1,3 +1,4 @@
+import itertools
 import json
 import time
 from contextlib import closing
@@ -315,8 +316,9 @@ def test_any_hand_follows_flipped_labels(client, monkeypatch):
                 "UPDATE observations SET hands=? WHERE i=?", (json.dumps(hands), i)
             )
     db.close()
-    strict = TestClient(s.app, raise_server_exceptions=False)
-    assert not strict.post("/api/axes", json=clip).is_success
+    # Every label is now Left: the Right default switches to the detected side.
+    detected = client.post("/api/axes", json=dict(clip, any_hand=False))
+    assert detected.is_success and detected.json()["frames"][0]["rotations"]
     flipped = client.post("/api/axes", json=dict(clip, any_hand=True)).json()
     assert flipped["frames"][0]["rotations"]
 
@@ -341,6 +343,75 @@ def test_neutral_hand_has_straight_fingers():
     flat = np.array(rig.neutral(pts))
     for j in range(1, 5):
         d = [flat[j * 4 + 1 + n + 1] - flat[j * 4 + 1 + n] for n in range(3)]
-        for a, b in zip(d, d[1:]):
+        for a, b in itertools.pairwise(d):
             assert a @ b / (np.linalg.norm(a) * np.linalg.norm(b)) == pytest.approx(1)
     assert np.allclose(flat[[0, 5, 9, 13, 17]], pts[[0, 5, 9, 13, 17]])
+
+
+def relabel(sides, near=0.5, far=None):
+    """Rewrite stored labels (and wrist positions) frame by frame."""
+    db = s.database("a" * 64)
+    with db:
+        for i, h in db.execute("SELECT i, hands FROM observations").fetchall():
+            hands = json.loads(h)
+            for hand in hands:
+                hand["side"] = sides(i)
+                hand["image"] = [[near if far is None or i not in far else 0.9, 0.5, 0]]
+            db.execute(
+                "UPDATE observations SET hands=? WHERE i=?", (json.dumps(hands), i)
+            )
+    db.close()
+
+
+def test_flipped_labels_are_one_hand(client):
+    clip = dict(seed(), start=120, end=239, selected=["index1"], side="Left")
+    relabel(lambda i: "Right" if 140 <= i < 150 or i == 200 else "Left")
+    res = client.post("/api/axes", json=clip).json()
+    assert not any("Missing" in w for w in res["warnings"])
+    assert not any(f["missing"] for f in res["frames"])
+    # explicit opt-out keeps the plain side filter
+    strict = client.post("/api/axes", json=dict(clip, any_hand=False)).json()
+    assert any(f["missing"] for f in strict["frames"])
+
+
+def test_flip_rejects_discontinuous_hand(client):
+    clip = dict(seed(), start=120, end=239, selected=["index1"], side="Left")
+    relabel(lambda i: "Right" if 140 <= i < 150 else "Left", far=set(range(140, 150)))
+    res = client.post("/api/axes", json=clip).json()
+    assert any(f["missing"] for f in res["frames"])
+
+
+def test_two_hands_keep_side_filter(client):
+    clip = dict(seed(), start=120, end=239, selected=["index1"], side="Left")
+    db = s.database("a" * 64)
+    with db:
+        for i, h in db.execute("SELECT i, hands FROM observations").fetchall():
+            hand = json.loads(h)[0]
+            mine = dict(hand, side="Left", image=[[0.3, 0.5, 0]])
+            other = dict(hand, side="Right", score=2, image=[[0.7, 0.5, 0]])
+            db.execute(
+                "UPDATE observations SET hands=? WHERE i=?",
+                (json.dumps([mine, other] if i % 2 else [other, mine]), i),
+            )
+    db.close()
+    res = client.post("/api/axes", json=clip).json()
+    assert not any(f["missing"] for f in res["frames"])
+    raw = client.get(f"/api/raw/{clip['video']}?start=120&end=121").json()
+    assert raw["sides"] == {"Left": 2, "Right": 2}
+
+
+def test_single_hand_video_default_side(client):
+    clip = dict(seed(), start=120, end=239, selected=["index1"])  # default Right
+    relabel(lambda i: "Left")
+    raw = client.get(f"/api/raw/{clip['video']}?start=120&end=239").json()
+    assert raw["suggested_side"] == "Left" and raw["sides"]["Right"] == 0
+    for strict in (True, False):
+        res = client.post("/api/axes", json=dict(clip, any_hand=not strict))
+        assert res.is_success, res.text
+        assert not any(f["missing"] for f in res.json()["frames"])
+    assert any(
+        "detected Left" in w
+        for w in client.post("/api/axes", json=dict(clip, any_hand=False)).json()[
+            "warnings"
+        ]
+    )

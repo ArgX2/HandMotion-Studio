@@ -66,17 +66,49 @@ export function handOf(frame: RawFrame | undefined, side: Side, swaps: Swaps = [
   return best;
 }
 
+/** 같은 손으로 이어 붙일 수 있는 인접 프레임 손목 최대 이동(정규화 화면 좌표). 백엔드 follow.LINK와 같다. */
+export const LINK_DISTANCE = 0.2;
+const wristOf = (h: Hand): number[] | null => (h.image?.[0] ? h.image[0].slice(0, 2) : null);
+const wristDist = (a: number[] | null, b: number[] | null) => (a && b ? Math.hypot(a[0] - b[0], a[1] - b[1]) : 0);
+
 /**
- * 좌우 라벨을 무시하고 한 손을 따라가는 보기. 선택한 쪽 라벨이 없는 프레임에서는
- * 점수가 가장 높은 손을 선택한 쪽으로 읽는다(MediaPipe 라벨은 비거울 영상에서 뒤집히거나 깜박인다).
+ * 한 손을 따라가는 보기(백엔드 follow.pick과 같은 규칙). 선택한 쪽 라벨이 있으면 그대로 두고,
+ * 없는 프레임에서는 직전(없으면 직후) 추적 손목과 이어지는 손을 같은 손으로 보고 선택한 쪽 라벨로 읽는다
+ * (MediaPipe 라벨은 손목이 돌거나 비거울 영상에서 뒤집힌다). 수동 교환 구간은 건드리지 않는다.
  */
 export function followSingleHand(frames: RawFrame[], side: Side, swaps: Swaps = []): RawFrame[] {
-  return frames.map((f) => {
-    const want: Side = isSwapped(f.frame, swaps) ? (side === "Right" ? "Left" : "Right") : side;
-    if (!f.hands.length || f.hands.some((h) => h.side === want)) return f;
-    const best = f.hands.reduce((a, h) => (h.score > a.score ? h : a));
-    return { ...f, hands: [{ ...best, side: want }] };
+  const wantOf = (f: RawFrame): Side => (isSwapped(f.frame, swaps) ? (side === "Right" ? "Left" : "Right") : side);
+  const matched = frames.map((f) => handOf(f, side, swaps));
+  let last: number[] | null = null;
+  return frames.map((f, i) => {
+    const m = matched[i];
+    if (m) {
+      last = wristOf(m) ?? last;
+      return f;
+    }
+    if (!f.hands.length || isSwapped(f.frame, swaps)) return f;
+    let ref = last;
+    if (!ref) {
+      const next = matched.findIndex((h, j) => j > i && h);
+      ref = next >= 0 ? wristOf(matched[next] as Hand) : null;
+    }
+    let pick = f.hands.reduce((a, h) => (h.score > a.score ? h : a));
+    if (ref) {
+      const r = ref;
+      pick = f.hands.reduce((a, h) => (wristDist(wristOf(h), r) < wristDist(wristOf(a), r) ? h : a));
+      if (wristDist(wristOf(pick), r) > LINK_DISTANCE) return f;
+    }
+    last = wristOf(pick) ?? last;
+    return { ...f, hands: [{ ...pick, side: wantOf(f) }] };
   });
+}
+
+/** 선택 구간에서 검출된 손의 라벨 수와, 선택한 쪽이 전혀 없을 때 대신 쓸 쪽. */
+export function detectedSides(frames: RawFrame[], side: Side): { counts: Record<Side, number>; suggest: Side | null } {
+  const counts: Record<Side, number> = { Left: 0, Right: 0 };
+  for (const f of frames) for (const h of f.hands) counts[h.side] += 1;
+  const other: Side = side === "Right" ? "Left" : "Right";
+  return { counts, suggest: counts[side] === 0 && counts[other] > 0 ? other : null };
 }
 
 export type GapKind = "interp" | "long" | "edge";
