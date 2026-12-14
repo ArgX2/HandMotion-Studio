@@ -1,0 +1,971 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as api from "./api";
+import type { AxesResult, Fps, GapPolicy, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
+import { Hand3D } from "./hand3d";
+import { saveBlob, saveJson } from "./download";
+import { Timeline } from "./Timeline";
+import type { Swaps } from "./logic";
+import {
+  FINGER_KO,
+  ROLES,
+  analyzeGaps,
+  applyExclusions,
+  clipDuration,
+  compositeFits,
+  diagnoseRig,
+  explainVideoError,
+  fmtTime,
+  fpsText,
+  frameAt,
+  frameStatus,
+  gapText,
+  handOf,
+  relevantErrors,
+  roleLabel,
+  safeProjectId,
+  sampleCount,
+  trackStats,
+  normalizeSwaps,
+  translateMapError,
+} from "./logic";
+
+interface Settings {
+  start: number;
+  end: number;
+  side: Side;
+  fps: Fps;
+  smoothing: number;
+  gap: GapPolicy;
+  reference: number | null;
+  selected: string[];
+  swaps: Swaps;
+  composite: Required<api.Composite> | null;
+}
+const DEFAULTS: Settings = {
+  start: 0,
+  end: 0,
+  side: "Right",
+  fps: 60,
+  smoothing: 0.2,
+  gap: null,
+  reference: null,
+  selected: ["index1", "index2", "index3"],
+  swaps: [],
+  composite: null,
+};
+type Mode = "numeric" | "standard" | "custom";
+
+const HAND_LINES = [
+  [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
+const FINGER_OF_POINT = (i: number) =>
+  i === 0 ? "wrist" : ["thumb", "index", "middle", "ring", "pinky"][Math.floor((i - 1) / 4)];
+
+function useHistory(initial: Settings) {
+  const [h, setH] = useState({ past: [] as Settings[], present: initial, future: [] as Settings[] });
+  const last = useRef({ key: "", at: 0 });
+  const update = useCallback((patch: Partial<Settings>, key = "") => {
+    setH((s) => {
+      const now = Date.now();
+      const coalesce = key !== "" && last.current.key === key && now - last.current.at < 900;
+      last.current = { key, at: now };
+      return {
+        past: coalesce ? s.past : [...s.past.slice(-49), s.present],
+        present: { ...s.present, ...patch },
+        future: [],
+      };
+    });
+  }, []);
+  const undo = () =>
+    setH((s) =>
+      s.past.length ? { past: s.past.slice(0, -1), present: s.past[s.past.length - 1], future: [s.present, ...s.future] } : s,
+    );
+  const redo = () =>
+    setH((s) =>
+      s.future.length ? { past: [...s.past, s.present], present: s.future[0], future: s.future.slice(1) } : s,
+    );
+  const reset = (v: Settings) => setH({ past: [], present: v, future: [] });
+  return { s: h.present, update, undo, redo, reset, canUndo: h.past.length > 0, canRedo: h.future.length > 0 };
+}
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export function App() {
+  const { s, update, undo, redo, reset, canUndo, canRedo } = useHistory(DEFAULTS);
+  const [video, setVideo] = useState<VideoMeta | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const [job, setJob] = useState<JobInfo | null>(null);
+  const [trackError, setTrackError] = useState<string | null>(null);
+  const [rawAll, setRawAll] = useState<{ start: number; end: number; frames: RawFrame[] } | null>(null);
+  const jobId = useRef<string | null>(null);
+
+  const [mode, setMode] = useState<Mode>("standard");
+  const [rig, setRig] = useState<RigInfo | null>(null);
+  const [mapping, setMapping] = useState<Record<string, number>>({});
+  const [mapErrors, setMapErrors] = useState<Record<string, string>>({});
+  const [locked, setLocked] = useState<string[]>([]);
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const [rigError, setRigError] = useState<string | null>(null);
+  const [nodeFilter, setNodeFilter] = useState("");
+  const [activeRole, setActiveRole] = useState<string | null>(null);
+
+  const [axes, setAxes] = useState<AxesResult | null>(null);
+  const [rawAxes, setRawAxes] = useState<AxesResult | null>(null);
+  const [axesError, setAxesError] = useState<string | null>(null);
+  const [compare, setCompare] = useState<"corrected" | "raw">("corrected");
+
+  const [time, setTime] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [loop, setLoop] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [layers, setLayers] = useState({ video: true, joints: true, mesh: true });
+  const [fixedCam, setFixedCam] = useState(false);
+  const [projectId, setProjectId] = useState("project1");
+  const [projects, setProjects] = useState<string[]>([]);
+
+  const videoEl = useRef<HTMLVideoElement>(null);
+  const overlay = useRef<HTMLCanvasElement>(null);
+  const host3d = useRef<HTMLDivElement>(null);
+  const viewer = useRef<Hand3D | null>(null);
+  const rigReady = useRef<Promise<void>>(Promise.resolve());
+  const [viewerReady, setViewerReady] = useState(false);
+  const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+
+  const times = useMemo(() => video?.times ?? [], [video]);
+  const frame = video ? frameAt(times, time) : 0;
+  const effMapping = useMemo(() => applyExclusions(mapping, excluded), [mapping, excluded]);
+  const selected = useMemo(() => s.selected.filter((r) => !excluded.includes(r)), [s.selected, excluded]);
+
+  const selRaw = useMemo(() => {
+    if (!rawAll || !video || s.start < rawAll.start || s.end > rawAll.end) return null;
+    return rawAll.frames.slice(s.start - rawAll.start, s.end - rawAll.start + 1);
+  }, [rawAll, s.start, s.end, video]);
+  const gaps = useMemo(() => (selRaw ? analyzeGaps(selRaw, s.side, s.swaps) : []), [selRaw, s.side, s.swaps]);
+  const stats = useMemo(() => (selRaw ? trackStats(selRaw, s.side, s.swaps) : null), [selRaw, s.side, s.swaps]);
+  const status = useMemo(() => (selRaw ? frameStatus(selRaw, s.side, s.swaps) : null), [selRaw, s.side, s.swaps]);
+
+  const duration = video ? clipDuration(video, s.start, s.end) : 0;
+  const relErrors = useMemo(
+    () => relevantErrors(mapErrors, effMapping, selected, excluded),
+    [mapErrors, effMapping, selected, excluded],
+  );
+  const diagnosis = rig ? diagnoseRig(rig) : "ok";
+  const mappingOk =
+    mode === "numeric" || (Object.keys(relErrors).length === 0 && selected.length > 0 && "wrist" in effMapping);
+
+  // ---------- 영상 가져오기 ----------
+  const adoptVideo = (v: VideoMeta, settings?: Settings) => {
+    setVideo(v);
+    setRawAll(null);
+    setJob(null);
+    setAxes(null);
+    setRawAxes(null);
+    setTime(v.times[0] ?? 0);
+    reset(settings ?? { ...DEFAULTS, end: Math.min(v.times.length - 1, Math.round(v.fps * 2) - 1) });
+  };
+  const openVideo = async (file: File) => {
+    setBusy("영상 분석 중 (프레임 시각 읽기)…");
+    setVideoError(null);
+    try {
+      adoptVideo(await api.uploadVideo(file));
+    } catch (e) {
+      setVideo(null);
+      setVideoError(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // ---------- 추적 ----------
+  const runTrack = async (v: VideoMeta, start: number, end: number) => {
+    setTrackError(null);
+    try {
+      let info = await api.startTrack(v.id, start, end);
+      jobId.current = info.id;
+      setJob(info);
+      while (info.status === "running") {
+        await new Promise((r) => setTimeout(r, 250));
+        info = await api.getJob(info.id);
+        setJob(info);
+      }
+      if (info.status === "error") throw new Error(info.error ?? "추적 중 오류");
+      if (info.status === "cancelled") return;
+      setRawAll({ start, end, frames: await api.getRaw(v.id, start, end) });
+    } catch (e) {
+      setTrackError(errText(e));
+    } finally {
+      jobId.current = null;
+    }
+  };
+  const cancelTrack = async () => {
+    if (jobId.current) await api.cancelJob(jobId.current).catch(() => undefined);
+  };
+  const tracking = job?.status === "running";
+
+  // ---------- 리그 · 매핑 ----------
+  const remap = useCallback(async (rigId: string, m: Record<string, number>, l: string[], side: Side) => {
+    try {
+      const r = await api.mapRig(rigId, m, l, side);
+      setMapping(r.mapping);
+      setMapErrors(r.errors);
+      setRigError(null);
+    } catch (e) {
+      setRigError(errText(e));
+    }
+  }, []);
+  const adoptRig = useCallback(
+    async (r: RigInfo, side: Side) => {
+      setRig(r);
+      setLocked([]);
+      setExcluded([]);
+      setMapping(r.mapping);
+      await remap(r.id, r.mapping, [], side);
+    },
+    [remap],
+  );
+  useEffect(() => {
+    api.getRig("standard").then((r) => adoptRig(r, "Right")).catch((e) => setRigError(errText(e)));
+    api.listProjects().then(setProjects).catch(() => undefined);
+  }, [adoptRig]);
+
+  const openRig = async (file: File) => {
+    setBusy("모델 검사 중…");
+    try {
+      await adoptRig(await api.uploadRig(file), s.side);
+      setMode("custom");
+    } catch (e) {
+      setRigError(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const chooseMode = async (m: Mode) => {
+    setMode(m);
+    if (m !== "custom" && rig?.id !== "standard") await adoptRig(await api.getRig("standard"), s.side);
+  };
+  const replaceBone = (role: string, id: number) => {
+    if (!rig) return;
+    const l = locked.includes(role) ? locked : [...locked, role];
+    setLocked(l);
+    setExcluded((x) => x.filter((r) => r !== role));
+    void remap(rig.id, { ...mapping, [role]: id }, l, s.side);
+  };
+  const toggleLock = (role: string) => {
+    if (!rig) return;
+    const l = locked.includes(role) ? locked.filter((r) => r !== role) : [...locked, role];
+    setLocked(l);
+    void remap(rig.id, mapping, l, s.side);
+  };
+  const excludeRole = (role: string) => {
+    setExcluded((x) => [...x, role]);
+    update({ selected: s.selected.filter((r) => r !== role) });
+  };
+  const includeRole = (role: string) => {
+    setExcluded((x) => x.filter((r) => r !== role));
+    if (rig) void remap(rig.id, mapping, locked, s.side);
+  };
+  const changeSide = (side: Side) => {
+    update({ side });
+    if (rig) void remap(rig.id, mapping, locked, side);
+  };
+
+  // ---------- 3D 뷰어 ----------
+  useEffect(() => {
+    const v = new Hand3D(host3d.current!);
+    viewer.current = v;
+    v.onPick = (role) => {
+      setActiveRole(role);
+      if (role) rowRefs.current[role]?.scrollIntoView({ block: "nearest" });
+    };
+    setViewerReady(true);
+    return () => v.dispose();
+  }, []);
+  useEffect(() => {
+    if (!viewerReady || !rig) return;
+    rigReady.current = viewer.current!
+      .load(rig.url, rig.nodes, effMapping)
+      .catch((e) => setRigError("3D 모델을 불러오지 못했습니다: " + errText(e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rig, viewerReady]);
+  useEffect(() => {
+    viewer.current?.setMapping(effMapping, selected);
+  }, [effMapping, selected, rig]);
+  useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
+  useEffect(
+    () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints }),
+    [layers.mesh, layers.joints, rig],
+  );
+  useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
+
+  // ---------- 결과 계산 (보정) ----------
+  const clipBody = useCallback(
+    (smoothing: number, gap: GapPolicy, withComposite = true): api.Clip | null => {
+      if (!video || !rig) return null;
+      return {
+        video: video.id,
+        start: s.start,
+        end: s.end,
+        side: s.side,
+        fps: s.fps,
+        rig: rig.id,
+        mapping: effMapping,
+        selected,
+        smoothing,
+        gap,
+        ...(s.reference != null ? { reference: s.reference } : {}),
+        ...(s.swaps.length ? { swaps: s.swaps } : {}),
+        ...(withComposite && s.composite && mode !== "numeric" ? { composite: s.composite } : {}),
+      };
+    },
+    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.composite, mode, effMapping, selected],
+  );
+  const ready = !!selRaw && mappingOk && !!rig;
+  useEffect(() => {
+    if (!ready) {
+      setAxes(null);
+      setRawAxes(null);
+      return;
+    }
+    let live = true;
+    const id = setTimeout(async () => {
+      try {
+        const a = await api.computeAxes(clipBody(s.smoothing, s.gap)!);
+        if (!live) return;
+        setAxes(a);
+        setAxesError(null);
+        const raw = await api.computeAxes(clipBody(0, null, false)!).catch(() => null);
+        if (live) setRawAxes(raw);
+      } catch (e) {
+        if (live) {
+          setAxes(null);
+          setAxesError(errText(e));
+        }
+      }
+    }, 300);
+    return () => {
+      live = false;
+      clearTimeout(id);
+    };
+  }, [ready, clipBody, s.smoothing, s.gap]);
+
+  const shown = compare === "raw" && rawAxes ? rawAxes : axes;
+  const axesIndex =
+    video && shown
+      ? Math.max(0, Math.min(shown.count - 1, Math.floor((time - (times[s.start] ?? 0)) * shown.fps + 1e-6)))
+      : 0;
+  const poseInfo = useMemo(() => {
+    if (!shown) return { rot: null as Record<string, number[]> | null, missing: false };
+    let i = axesIndex;
+    const missing = shown.frames[i]?.rotations == null;
+    while (i > 0 && !shown.frames[i]?.rotations) i--;
+    return { rot: shown.frames[i]?.rotations ?? null, missing };
+  }, [shown, axesIndex]);
+  const comp = compare === "corrected" ? axes?.composite : undefined;
+  const compTime = comp && shown ? comp.insert + (shown.frames[axesIndex]?.time ?? 0) : 0;
+  useEffect(() => {
+    void rigReady.current.then(() => {
+      if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
+      else if (poseInfo.rot) viewer.current?.setPose(poseInfo.rot, effMapping);
+      else viewer.current?.resetPose();
+    });
+  }, [poseInfo, effMapping, rig, comp, compTime]);
+
+  // ---------- 재생 ----------
+  useEffect(() => {
+    const v = videoEl.current;
+    if (!v || !video) return;
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      if (loop && !v.paused && v.currentTime >= (times[s.end + 1] ?? video.duration) - 1e-3)
+        v.currentTime = times[s.start];
+      setTime(v.currentTime);
+    };
+    tick();
+    return () => cancelAnimationFrame(raf);
+  }, [video, loop, s.start, s.end, times]);
+  useEffect(() => {
+    if (videoEl.current) videoEl.current.playbackRate = speed;
+  }, [speed, video]);
+  const seek = useCallback(
+    (f: number) => {
+      if (!video) return;
+      const c = Math.max(0, Math.min(video.times.length - 1, f));
+      const gapToNext = (video.times[c + 1] ?? video.duration) - video.times[c];
+      const t = video.times[c] + Math.min(1e-4, gapToNext / 2);
+      if (videoEl.current) videoEl.current.currentTime = t;
+      setTime(t);
+    },
+    [video],
+  );
+  const togglePlay = () => {
+    const v = videoEl.current;
+    if (!v) return;
+    if (v.paused) {
+      if (loop && (frame < s.start || frame > s.end)) seek(s.start);
+      void v.play();
+    } else v.pause();
+  };
+
+  // 영상 위 21점 표시
+  useEffect(() => {
+    const c = overlay.current;
+    if (!c || !video) return;
+    c.width = video.width;
+    c.height = video.height;
+    const g = c.getContext("2d")!;
+    g.clearRect(0, 0, c.width, c.height);
+    if (!layers.joints || !rawAll || frame < rawAll.start || frame > rawAll.end) return;
+    const row = rawAll.frames[frame - rawAll.start];
+    for (const h of row?.hands ?? []) {
+      const main = h.side === s.side;
+      const col = main ? "#10b89d" : "#9aa6b2";
+      g.strokeStyle = col;
+      g.lineWidth = Math.max(2, video.width / 400);
+      for (const [a, b] of HAND_LINES) {
+        g.beginPath();
+        g.moveTo(h.image[a][0] * c.width, h.image[a][1] * c.height);
+        g.lineTo(h.image[b][0] * c.width, h.image[b][1] * c.height);
+        g.stroke();
+      }
+      h.image.forEach((p, i) => {
+        const hot =
+          main && activeRole && (FINGER_OF_POINT(i) === activeRole.slice(0, -1) || (i === 0 && activeRole === "wrist"));
+        g.fillStyle = hot ? "#ff9a1a" : col;
+        g.beginPath();
+        g.arc(p[0] * c.width, p[1] * c.height, Math.max(3, video.width / 300) * (hot ? 1.6 : 1), 0, 7);
+        g.fill();
+      });
+    }
+  }, [frame, rawAll, layers.joints, s.side, video, activeRole]);
+
+  // 키보드
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) || !video) return;
+      const step = e.shiftKey ? 10 : 1;
+      if (e.key === "i" || e.key === "I") update({ start: frame, end: Math.max(frame, s.end) });
+      else if (e.key === "o" || e.key === "O") update({ end: frame, start: Math.min(frame, s.start) });
+      else if (e.key === "ArrowLeft") seek(frame - step);
+      else if (e.key === "ArrowRight") seek(frame + step);
+      else if (e.key === " ") togglePlay();
+      else if (e.key === "l" || e.key === "L") setLoop((x) => !x);
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  const jumpGap = (dir: 1 | -1) => {
+    const list = gaps.map((g) => g.firstFrame);
+    const target = dir > 0 ? list.find((f) => f > frame) : [...list].reverse().find((f) => f < frame);
+    if (target != null) seek(target);
+  };
+
+  // ---------- 출력 ----------
+  const stem = video ? `HandMotion_${video.id.slice(0, 8)}_${s.start}-${s.end}_${s.side === "Right" ? "R" : "L"}` : "";
+  const firstMissing = !!stats?.firstMissing;
+  useEffect(() => {
+    if (firstMissing && s.gap === "hold") update({ gap: null });
+  }, [firstMissing, s.gap, update]);
+  const glbBlockers: string[] = [];
+  if (mode === "numeric") glbBlockers.push("수치 모드에서는 GLB를 만들지 않습니다. 기본 손 또는 내 모델을 선택하세요.");
+  if (!selRaw) glbBlockers.push("선택한 구간을 먼저 분석하세요.");
+  if (!mappingOk) glbBlockers.push("본 매핑 오류가 있어 리그 출력이 차단됩니다. 오류 행을 교체하거나 제외하세요.");
+  if (stats?.unresolved && s.gap == null)
+    glbBlockers.push("남은 누락 구간의 처리 방식(이전 포즈 유지 · 기준 자세 혼합)을 먼저 확정하세요.");
+  const anim = rig?.animations?.find((x) => x.index === s.composite?.animation);
+  if (s.composite && mode !== "numeric" && anim && !compositeFits(s.composite.insert, duration, anim.duration))
+    glbBlockers.push(`합성 구간(삽입 ${s.composite.insert}초 + 길이 ${duration.toFixed(3)}초)이 기존 애니메이션 길이 ${anim.duration.toFixed(3)}초를 넘습니다.`);
+  if (axesError) glbBlockers.push("결과 계산 오류: " + axesError);
+  const busyGuard = async (label: string, fn: () => Promise<void>) => {
+    setBusy(label);
+    setNotice(null);
+    try {
+      await fn();
+    } catch (e) {
+      setNotice(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const exportRaw = () =>
+    busyGuard("원본 관측 내보내는 중…", async () => {
+      const frames = await api.getRaw(video!.id, s.start, s.end);
+      saveJson(
+        { video: video!.id, start: s.start, end: s.end, space: { image: "normalized screen xyz", world: "hand-centered meters" }, frames },
+        `${stem}_raw.json`,
+      );
+    });
+  const exportAxes = () =>
+    busyGuard("축·회전 JSON 만드는 중…", async () => {
+      saveJson(await api.computeAxes(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps_axes.json`);
+    });
+  const exportGlb = () =>
+    busyGuard("GLB 만드는 중…", async () => {
+      saveBlob(await api.buildGlb(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps.glb`);
+    });
+
+  // ---------- 프로젝트 ----------
+  const projectState = () => ({
+    version: 1,
+    video: video?.id,
+    settings: s,
+    mode,
+    rig: rig?.id,
+    mapping,
+    locked,
+    excluded,
+    tracked: rawAll ? { start: rawAll.start, end: rawAll.end } : null,
+    ui: { layers, fixedCam, loop, speed },
+  });
+  const pid = safeProjectId(projectId);
+  const saveProj = () =>
+    busyGuard("프로젝트 저장 중…", async () => {
+      await api.saveProject(pid!, projectState());
+      setProjects(await api.listProjects());
+      setNotice(`프로젝트 "${pid}" 를 저장했습니다.`);
+    });
+  const loadProj = () =>
+    busyGuard("프로젝트 불러오는 중…", async () => {
+      const p = (await api.loadProject(pid!)) as ReturnType<typeof projectState>;
+      const v = await api.getVideo(p.video!);
+      adoptVideo(v, { ...DEFAULTS, ...p.settings });
+      const r = await api.getRig(p.rig ?? "standard");
+      const m = p.mapping ?? r.mapping;
+      setMode(p.mode ?? "standard");
+      setRig(r);
+      setLocked(p.locked ?? []);
+      setExcluded(p.excluded ?? []);
+      try {
+        const res = await api.mapRig(r.id, m, p.locked ?? [], p.settings?.side ?? "Right");
+        setMapErrors(res.errors);
+      } catch {
+        /* 오류 표시는 다음 매핑 갱신에서 */
+      }
+      setMapping(m);
+      if (p.ui) {
+        setLayers(p.ui.layers);
+        setFixedCam(p.ui.fixedCam);
+        setLoop(p.ui.loop);
+        setSpeed(p.ui.speed);
+      }
+      if (p.tracked) await runTrack(v, p.tracked.start, p.tracked.end);
+      setNotice(`프로젝트 "${pid}" 를 복원했습니다. 영상 재분석 없이 저장된 추적 캐시를 사용합니다.`);
+    });
+  useEffect(() => {
+    if (!video) return;
+    const id = setTimeout(() => {
+      api.saveProject("autosave", projectState()).catch(() => undefined);
+    }, 2000);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s, mapping, locked, excluded, mode, video]);
+
+  const videoErr = videoError ? explainVideoError(videoError) : null;
+  const outSamples = video ? sampleCount(duration, s.fps) : 0;
+  const nodesById = useMemo(() => new Map((rig?.nodes ?? []).map((n) => [n.id, n])), [rig]);
+  useEffect(() => {
+    if (s.composite && rig && !(rig.animations ?? []).some((x) => x.index === s.composite!.animation)) update({ composite: null });
+  }, [rig, s.composite, update]);
+  const needle = nodeFilter.trim().toLowerCase();
+  const toggleSel = (role: string) =>
+    update({
+      selected: s.selected.includes(role)
+        ? s.selected.filter((r) => r !== role)
+        : ROLES.filter((r) => r === role || s.selected.includes(r)),
+    });
+  const presets: [string, Partial<Settings>][] = [
+    ["무보정", { smoothing: 0 }],
+    ["자연스러운 동작", { smoothing: 0.2 }],
+    ["빠른 탭", { smoothing: 0.05 }],
+    ["1인칭 손가락 전용", { smoothing: 0.2, selected: s.selected.filter((r) => r !== "wrist") }],
+  ];
+
+  return (
+    <div className="app">
+      <header>
+        <b className="logo">HandMotion Studio</b>
+        <span className="muted">로컬 처리 · 외부 업로드 없음</span>
+        <span className="spacer" />
+        <button onClick={undo} disabled={!canUndo}>실행 취소</button>
+        <button onClick={redo} disabled={!canRedo}>다시 실행</button>
+        <button
+          onClick={() => video && reset({ ...DEFAULTS, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) })}
+          disabled={!video}
+        >
+          설정 초기화
+        </button>
+        <span className="sep" />
+        <input className="pid" value={projectId} onChange={(e) => setProjectId(e.target.value)} list="projlist" aria-label="프로젝트 이름" />
+        <datalist id="projlist">{projects.map((p) => <option key={p} value={p} />)}</datalist>
+        <button onClick={saveProj} disabled={!video || !pid}>프로젝트 저장</button>
+        <button onClick={loadProj} disabled={!pid || !projects.includes(projectId)}>불러오기</button>
+      </header>
+      {(busy || notice) && <div className={busy ? "banner" : "banner ok"}>{busy ?? notice}</div>}
+
+      <aside className="left">
+        <section>
+          <h3>1 · 가져오기</h3>
+          <label className="drop">
+            MP4 / MOV 영상 선택
+            <input type="file" accept=".mp4,.mov,video/mp4,video/quicktime" hidden onChange={(e) => e.target.files?.[0] && openVideo(e.target.files[0])} />
+          </label>
+          {videoErr && (
+            <div className="error" role="alert">
+              <b>영상을 디코딩하지 못했습니다.</b>
+              <div>코덱: {videoErr.codec}</div>
+              <div>실패 위치: {videoErr.position}</div>
+              <div>원인: {videoErr.reason}</div>
+              <div>{videoErr.guide}</div>
+            </div>
+          )}
+          {video && (
+            <dl className="meta">
+              <dt>크기</dt><dd>{video.width}×{video.height}</dd>
+              <dt>길이</dt><dd>{video.duration.toFixed(3)}초 · {video.times.length}프레임</dd>
+              <dt>원본 FPS</dt><dd>{fpsText(video)}</dd>
+              <dt>코덱</dt><dd>{video.codec}</dd>
+              <dt>디코딩</dt><dd>✓ 가능</dd>
+            </dl>
+          )}
+          {video?.vfr && <p className="warn">⚠ 가변 프레임률 영상입니다. 프레임 번호가 아닌 디코더의 표시 시각을 사용합니다.</p>}
+        </section>
+
+        <section>
+          <h3>2 · 구간 · 손</h3>
+          {video ? (
+            <>
+              <div className="row">
+                <label>시작<input type="number" min={0} max={video.times.length - 1} value={s.start} onChange={(e) => update({ start: Math.max(0, Math.min(+e.target.value, s.end)) }, "s")} /></label>
+                <label>끝<input type="number" min={0} max={video.times.length - 1} value={s.end} onChange={(e) => update({ end: Math.min(video.times.length - 1, Math.max(+e.target.value, s.start)) }, "e")} /></label>
+              </div>
+              <div className="muted">양 끝 프레임 포함 · 0부터 · {fmtTime(times[s.start])} ~ {fmtTime(times[s.end + 1] ?? video.duration)}</div>
+              <div className="seg" role="radiogroup" aria-label="손 선택">
+                {(["Right", "Left"] as Side[]).map((x) => (
+                  <button key={x} className={s.side === x ? "on" : ""} onClick={() => changeSide(x)}>{x === "Right" ? "오른손" : "왼손"}</button>
+                ))}
+              </div>
+              <p className="muted">한 번에 한 손씩 분석·출력합니다.</p>
+              <div className="calc">
+                선택 {s.end - s.start + 1}프레임 · {duration.toFixed(3)}초<br />
+                원본 {fpsText(video)} → 출력 {s.fps}fps · 표본 <b>{outSamples}개</b>
+              </div>
+              <div className="row">
+                {!tracking ? (
+                  <button className="primary" onClick={() => runTrack(video, s.start, s.end)}>
+                    {selRaw ? "다시 분석 (캐시 사용)" : "분석 시작"}
+                  </button>
+                ) : (
+                  <button className="danger" onClick={cancelTrack}>취소</button>
+                )}
+              </div>
+              {job && (
+                <div className="progress">
+                  <progress value={job.done} max={job.total} />
+                  <div className="muted">
+                    {job.status === "running" && `분석 중 ${job.done}/${job.total}`}
+                    {job.status === "complete" && `완료 ${job.done}/${job.total}`}
+                    {job.status === "cancelled" && `취소됨 (${job.done}/${job.total}). 완료분은 캐시에 남아 재사용됩니다.`}
+                    {job.cached > 0 && job.status !== "running" && ` · 캐시 재사용 ${job.cached}프레임`}
+                  </div>
+                </div>
+              )}
+              {trackError && <div className="error" role="alert">{trackError}</div>}
+              {!selRaw && !tracking && <p className="muted">선택 구간을 분석하면 관절과 3D 손이 표시됩니다.</p>}
+            </>
+          ) : (
+            <p className="muted">영상을 먼저 가져오세요.</p>
+          )}
+        </section>
+
+        <section>
+          <h3>3 · 대상 선택</h3>
+          <div className="seg" role="radiogroup" aria-label="대상 모드">
+            <button className={mode === "numeric" ? "on" : ""} onClick={() => chooseMode("numeric")}>수치만 받기</button>
+            <button className={mode === "standard" ? "on" : ""} onClick={() => chooseMode("standard")}>기본 손</button>
+            <button className={mode === "custom" ? "on" : ""} onClick={() => setMode("custom")} disabled={rig?.id === "standard"}>내 모델</button>
+          </div>
+          <label className="drop small">
+            내 GLB 모델 불러오기
+            <input type="file" accept=".glb" hidden onChange={(e) => e.target.files?.[0] && openRig(e.target.files[0])} />
+          </label>
+          {rigError && <div className="error" role="alert">{rigError}</div>}
+          {mode === "custom" && diagnosis === "no-bones" && (
+            <div className="error" role="alert">
+              이 모델에는 본(리그)이 없습니다. 본이 없는 메시는 매핑할 수 없습니다. 수치 모드 또는 기본 손을 선택하세요.
+              <div className="row">
+                <button onClick={() => chooseMode("numeric")}>수치 모드로 전환</button>
+                <button onClick={() => chooseMode("standard")}>기본 손 사용</button>
+              </div>
+            </div>
+          )}
+          {mode === "custom" && diagnosis === "no-candidates" && (
+            <p className="warn">⚠ 손 본 후보를 자동으로 찾지 못했습니다. 오른쪽 표에서 본을 직접 지정하거나 수치 모드를 사용하세요.</p>
+          )}
+          {mode === "numeric" && <p className="muted">매핑 없이 관절 회전·축 수치(JSON)만 내보냅니다.</p>}
+        </section>
+      </aside>
+
+      <main>
+        <div className="toolbar">
+          <label><input type="checkbox" checked={layers.video} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
+          <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
+          <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
+          <span className="sep" />
+          <div className="seg">
+            <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
+            <button className={fixedCam ? "on" : ""} onClick={() => setFixedCam(true)}>1인칭 고정</button>
+          </div>
+          <span className="sep" />
+          <div className="seg" title="같은 시점에서 비교">
+            <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정본</button>
+            <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!rawAxes}>원본(무보정)</button>
+          </div>
+        </div>
+        <div className="stage">
+          <div className="pane video-pane">
+            {video ? (
+              <div className="vwrap" style={{ aspectRatio: `${video.width}/${video.height}` }}>
+                <video ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onSeeked={() => setTime(videoEl.current!.currentTime)} />
+                <canvas ref={overlay} />
+              </div>
+            ) : (
+              <div className="empty">원본 영상이 여기에 표시됩니다</div>
+            )}
+          </div>
+          <div className="pane three-pane">
+            <div ref={host3d} className="host3d" />
+            {poseInfo.missing && axes && <span className="badge bad">⚠ 이 시점은 누락 · 직전 포즈 표시</span>}
+            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : "분석 후 3D 결과가 표시됩니다"}</span>}
+          </div>
+        </div>
+        <div className="transport">
+          <button onClick={togglePlay} disabled={!video}>{playing ? "정지 (Space)" : "재생 (Space)"}</button>
+          <button onClick={() => seek(frame - 1)} disabled={!video}>◀</button>
+          <button onClick={() => seek(frame + 1)} disabled={!video}>▶</button>
+          <label><input type="checkbox" checked={loop} onChange={(e) => setLoop(e.target.checked)} /> 선택 범위 반복 (L)</label>
+          <select value={speed} onChange={(e) => setSpeed(+e.target.value)} aria-label="재생 속도">
+            <option value={0.25}>0.25배속</option><option value={0.5}>0.5배속</option><option value={1}>1배속</option>
+          </select>
+          <span className="muted">미리보기에만 적용</span>
+          <span className="spacer" />
+          <span className="mono">프레임 {frame} · {fmtTime(time)}</span>
+          <button onClick={() => update({ start: frame, end: Math.max(frame, s.end) })} disabled={!video}>시작 지정 (I)</button>
+          <button onClick={() => update({ end: frame, start: Math.min(frame, s.start) })} disabled={!video}>끝 지정 (O)</button>
+        </div>
+        <div className="tlwrap">
+          {video ? (
+            <Timeline count={video.times.length} start={s.start} end={s.end} frame={frame} status={status} statusStart={s.start} onSeek={seek} onRange={(a, b) => update({ start: a, end: b }, "drag")} />
+          ) : (
+            <div className="empty small">타임라인</div>
+          )}
+          <div className="legend">
+            <i style={{ background: "#2fb59b" }} />검출 <i style={{ background: "#e0b43c" }} />보간 대상(≤80ms) <i style={{ background: "#d9534f" }} />80ms 초과 <i style={{ background: "#8a56c9" }} />경계 누락
+            <span className="spacer" />
+            <button onClick={() => jumpGap(-1)} disabled={!gaps.length}>◀ 이전 문제 구간</button>
+            <button onClick={() => jumpGap(1)} disabled={!gaps.length}>다음 문제 구간 ▶</button>
+          </div>
+        </div>
+      </main>
+
+      <aside className="right">
+        <section>
+          <h3>분석 결과 · 신뢰도</h3>
+          {stats ? (
+            <>
+              <dl className="meta">
+                <dt>검출 프레임</dt><dd>{(stats.detectedRatio * 100).toFixed(1)}%</dd>
+                <dt>최장 연속 누락</dt><dd>{Math.round(stats.longestMissingMs)}ms</dd>
+                <dt>보간 대상</dt><dd>{stats.interp}곳 (≤80ms, 양쪽 관측 유효)</dd>
+                <dt>80ms 초과</dt><dd>{stats.long}곳</dd>
+                <dt>경계 누락</dt><dd>{stats.edge}곳</dd>
+              </dl>
+              <p className="muted">검출률은 동작 정확도를 보장하지 않습니다. 가려진 손끝과 손가락 비틀림은 수동 보정이 필요할 수 있습니다.</p>
+              {gaps.length > 0 && (
+                <ul className="gaps">
+                  {gaps.map((g) => (
+                    <li key={g.firstFrame} className={g.kind} onClick={() => seek(g.firstFrame)}>
+                      {g.kind === "interp" ? "△" : "✕"} {gapText(g)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {stats.edge > 0 && (
+                <p className="muted">경계 누락은 선택 구간의 처음 또는 끝에 걸려 한쪽에만 관측이 있으므로 보간하지 않습니다. 구간을 조정하거나 누락 처리 방식을 정하세요.</p>
+              )}
+            </>
+          ) : (
+            <p className="muted">분석 후 표시됩니다.</p>
+          )}
+        </section>
+
+        {mode !== "numeric" && (
+          <section>
+            <h3>본 매핑</h3>
+            {Object.keys(relErrors).length > 0 && (
+              <p className="warn">⚠ 오류 {Object.keys(relErrors).length}개 — 해당 행에서 교체하거나 제외하세요. 리그 출력이 차단됩니다.</p>
+            )}
+            <input placeholder="본 이름·경로 검색" value={nodeFilter} onChange={(e) => setNodeFilter(e.target.value)} />
+            <table className="map">
+              <thead><tr><th>적용</th><th>소스</th><th>대상 본</th><th>상태</th><th /></tr></thead>
+              <tbody>
+                {ROLES.map((role) => {
+                  const isEx = excluded.includes(role);
+                  const err = relErrors[role];
+                  const id = effMapping[role];
+                  const options = (rig?.nodes ?? []).filter((n) => n.id === id || !needle || (n.name + n.path).toLowerCase().includes(needle));
+                  return (
+                    <tr key={role} ref={(el) => { rowRefs.current[role] = el; }} className={(activeRole === role ? "active " : "") + (err ? "err" : "")} onClick={() => setActiveRole(role)}>
+                      <td>{role !== "wrist" && <input type="checkbox" disabled={isEx} checked={s.selected.includes(role) && !isEx} onChange={() => toggleSel(role)} aria-label={`${roleLabel(role)} 적용`} />}</td>
+                      <td>{roleLabel(role)}</td>
+                      <td>
+                        {isEx ? <span className="muted">제외됨</span> : (
+                          <select value={id ?? ""} onChange={(e) => replaceBone(role, +e.target.value)} title={id != null ? nodesById.get(id)?.path : ""}>
+                            <option value="" disabled>미연결</option>
+                            {options.map((n) => <option key={n.id} value={n.id}>{n.path}</option>)}
+                          </select>
+                        )}
+                      </td>
+                      <td className="st">
+                        {isEx ? "– 제외" : err ? <span className="bad" title={translateMapError(err)}>⚠ 오류</span> : id != null ? <span className="good">✓ 정상</span> : <span className="muted">– 미연결</span>}
+                      </td>
+                      <td className="act">
+                        <button className={locked.includes(role) ? "on" : ""} title="잠금: 자동 매핑을 다시 해도 유지" onClick={(e) => { e.stopPropagation(); toggleLock(role); }}>{locked.includes(role) ? "잠김" : "잠금"}</button>
+                        {role !== "wrist" && (isEx
+                          ? <button onClick={(e) => { e.stopPropagation(); includeRole(role); }}>포함</button>
+                          : <button onClick={(e) => { e.stopPropagation(); excludeRole(role); }}>제외</button>)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {Object.entries(relErrors).map(([role, msg]) => (
+              <div className="error" key={role}><b>{roleLabel(role)}</b>: {translateMapError(msg)}</div>
+            ))}
+            <p className="muted">본을 직접 교체하면 그 행은 자동으로 잠깁니다. 3D 뷰의 관절 점을 클릭하면 해당 행이 강조됩니다.</p>
+          </section>
+        )}
+
+        <section>
+          <h3>보정</h3>
+          <div className="row wrap">
+            {presets.map(([name, patch]) => (
+              <button key={name} onClick={() => update(patch)}>{name}</button>
+            ))}
+          </div>
+          <label className="slider">떨림 완화 {s.smoothing.toFixed(2)}
+            <input type="range" min={0} max={1} step={0.05} value={s.smoothing} onChange={(e) => update({ smoothing: +e.target.value }, "smooth")} />
+          </label>
+          <p className="muted">빠른 탭이 뭉개지면 강도를 낮추세요.</p>
+          <div className="row">
+            <label>출력 FPS
+              <select value={s.fps} onChange={(e) => update({ fps: +e.target.value as Fps })}>
+                <option value={24}>24fps</option><option value={30}>30fps</option><option value={60}>60fps</option>
+              </select>
+            </label>
+          </div>
+          <div className="muted">
+            원본 {video ? fpsText(video) : "—"} → 출력 {s.fps}fps
+            {video && video.fps < s.fps - 0.5 && " · 출력률이 원본보다 높아 보간된 표본이 생길 수 있습니다"}
+            {axes && axes.interpolated > 0 && ` · 실제 보간 표본 ${axes.interpolated}개`}
+          </div>
+          <div className="row">
+            <span>기준 자세: <span className="muted">{s.reference == null ? "첫 검출 프레임" : `프레임 ${s.reference}`}</span></span>
+            <button disabled={!selRaw || frame < s.start || frame > s.end || !handOf(selRaw[frame - s.start], s.side, s.swaps)} onClick={() => update({ reference: frame })}>현재 프레임으로</button>
+            <button disabled={s.reference == null} onClick={() => update({ reference: null })}>자동</button>
+          </div>
+          <fieldset>
+            <legend>남은 누락 처리 (80ms 초과·경계)</legend>
+            <label><input type="radio" name="gap" checked={s.gap == null} onChange={() => update({ gap: null })} /> 결측으로 둠 (GLB 출력 불가)</label>
+            <label><input type="radio" name="gap" disabled={firstMissing} checked={s.gap === "hold"} onChange={() => update({ gap: "hold" })} /> 이전 포즈 유지{firstMissing && " — 첫 포즈가 누락되어 선택 불가"}</label>
+            <label><input type="radio" name="gap" checked={s.gap === "rest"} onChange={() => update({ gap: "rest" })} /> 기준 자세로 혼합</label>
+          </fieldset>
+          <div className="fingers">
+            <b>적용할 본</b>
+            {Object.entries(FINGER_KO).map(([f, ko]) => (
+              <div key={f}>
+                {ko}
+                {[1, 2, 3].map((n) => (
+                  <label key={n}><input type="checkbox" disabled={excluded.includes(f + n)} checked={selected.includes(f + n)} onChange={() => toggleSel(f + n)} />{n}</label>
+                ))}
+              </div>
+            ))}
+            <label><input type="checkbox" checked={s.selected.includes("wrist")} onChange={() => toggleSel("wrist")} /> 손목 회전 포함</label>
+            <p className="muted">선택하지 않은 본은 기존 애니메이션을 그대로 둡니다.</p>
+          </div>
+        </section>
+
+        <section>
+          <h3>좌우 라벨 교환 구간</h3>
+          <p className="muted">잘못 분류된 구간만 소스 좌우 라벨을 바꿉니다(양 끝 프레임 포함). 구간 밖은 유지됩니다.</p>
+          {s.swaps.map(([x, y], i) => (
+            <div className="row" key={i}>
+              <span className="mono">프레임 {x}~{y}</span>
+              <button onClick={() => update({ swaps: s.swaps.filter((_, j) => j !== i) })}>삭제</button>
+            </div>
+          ))}
+          <button disabled={!video} onClick={() => update({ swaps: normalizeSwaps([...s.swaps, [s.start, s.end]]) })}>선택 구간 {video ? `(${s.start}~${s.end})` : ""} 교환 추가</button>
+        </section>
+
+        {mode !== "numeric" && (rig?.animations?.length ?? 0) > 0 && (
+          <section>
+            <h3>기존 동작에 합성</h3>
+            <label><input type="checkbox" checked={!!s.composite} onChange={(e) => update({ composite: e.target.checked ? { animation: rig!.animations![0].index, insert: 0, weight: 1, fadeIn: 0.1, fadeOut: 0.1 } : null })} /> 모델의 기존 애니메이션 위에 선택한 본만 합성</label>
+            {s.composite && (
+              <>
+                <label>애니메이션
+                  <select value={s.composite.animation} onChange={(e) => update({ composite: { ...s.composite!, animation: +e.target.value } })}>
+                    {rig!.animations!.map((x) => <option key={x.index} value={x.index}>{x.index}: {x.name || "이름 없음"} ({x.duration.toFixed(2)}초)</option>)}
+                  </select>
+                </label>
+                {([["insert", "삽입 시각(초)", 0, 0.01], ["fadeIn", "진입 시간(초)", 0, 0.01], ["fadeOut", "이탈 시간(초)", 0, 0.01]] as const).map(([k, label, min, step]) => (
+                  <label key={k}>{label}
+                    <input type="number" min={min} step={step} value={s.composite![k]} onChange={(e) => update({ composite: { ...s.composite!, [k]: Math.max(0, +e.target.value) } }, k)} />
+                  </label>
+                ))}
+                <label className="slider">혼합 강도 {s.composite.weight.toFixed(2)} (0 기존 · 1 새 동작)
+                  <input type="range" min={0} max={1} step={0.05} value={s.composite.weight} onChange={(e) => update({ composite: { ...s.composite!, weight: +e.target.value } }, "weight")} />
+                </label>
+                {anim && !compositeFits(s.composite.insert, duration, anim.duration) && (
+                  <p className="warn">⚠ 삽입 구간 전체가 기존 애니메이션({anim.duration.toFixed(2)}초) 안에 들어가야 합니다.</p>
+                )}
+                <p className="muted">적용 본 외의 트랙과 구간 밖 포즈는 기존 동작을 유지합니다. 남은 누락이 있으면 합성할 수 없으니 위에서 처리 방식을 정하세요. 원본 애니메이션도 GLB에 그대로 남고 합성 결과가 마지막에 추가됩니다.</p>
+              </>
+            )}
+          </section>
+        )}
+
+        <section>
+          <h3>출력</h3>
+          <dl className="meta">
+            <dt>원본 구간</dt><dd>{video ? `프레임 ${s.start}~${s.end} (${duration.toFixed(3)}초)` : "—"}</dd>
+            <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
+            <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
+            <dt>적용 본</dt><dd>{selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
+            <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
+            {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
+            {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}
+            <dt>파일명</dt><dd className="mono">{stem ? `${stem}_${s.fps}fps.*` : "—"}</dd>
+          </dl>
+          {axes?.warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
+          {axesError && <div className="error" role="alert">{axesError}</div>}
+          <div className="col">
+            <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
+            <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
+            <button className="primary" disabled={glbBlockers.length > 0} onClick={exportGlb}>애니메이션 GLB 저장</button>
+          </div>
+          {glbBlockers.length > 0 && <ul className="muted blockers">{glbBlockers.map((b) => <li key={b}>{b}</li>)}</ul>}
+          <p className="muted">저장 위치: 브라우저 다운로드 폴더(같은 이름은 브라우저가 번호를 붙임). 원본 영상과 모델은 수정하지 않습니다.</p>
+        </section>
+      </aside>
+    </div>
+  );
+}
