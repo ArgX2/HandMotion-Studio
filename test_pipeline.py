@@ -158,7 +158,7 @@ def test_T02(client):
     assert out["count"] == 5
     assert np.degrees(
         R.from_quat(out["frames"][-1]["rotations"]["index1"]).magnitude()
-    ) == pytest.approx(1)
+    ) == pytest.approx(2)  # absolute curl: the straight reference is the rest pose
     clip.update(start=3, end=3)
     assert client.post("/api/glb", json=clip).is_success
 
@@ -332,3 +332,15 @@ def test_fbx_export_through_blender(client):
 def test_fbx_without_blender(client, monkeypatch):
     monkeypatch.setattr(s, "find_blender", lambda: None)
     assert client.post("/api/fbx", json=dict(seed(), start=120)).status_code == 501
+
+
+def test_neutral_hand_has_straight_fingers():
+    import numpy as np
+
+    pts = np.random.default_rng(1).normal(0, 0.05, (21, 3))
+    flat = np.array(rig.neutral(pts))
+    for j in range(1, 5):
+        d = [flat[j * 4 + 1 + n + 1] - flat[j * 4 + 1 + n] for n in range(3)]
+        for a, b in zip(d, d[1:]):
+            assert a @ b / (np.linalg.norm(a) * np.linalg.norm(b)) == pytest.approx(1)
+    assert np.allclose(flat[[0, 5, 9, 13, 17]], pts[[0, 5, 9, 13, 17]])

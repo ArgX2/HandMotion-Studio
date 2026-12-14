@@ -916,7 +916,7 @@ export function App() {
             {axes && axes.interpolated > 0 && ` · 실제 보간 표본 ${axes.interpolated}개`}
           </div>
           <div className="row">
-            <span>기준 자세: <span className="muted">{s.reference == null ? "첫 검출 프레임" : `프레임 ${s.reference}`}</span></span>
+            <span>기준 자세: <span className="muted">{s.reference == null ? "자동(손가락을 편 자세)" : `프레임 ${s.reference}`}</span></span>
             <button disabled={!selRaw || frame < s.start || frame > s.end || !handOf(selRaw[frame - s.start], s.side, s.swaps)} onClick={() => update({ reference: frame })}>현재 프레임으로</button>
             <button disabled={s.reference == null} onClick={() => update({ reference: null })}>자동</button>
           </div>

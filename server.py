@@ -429,7 +429,9 @@ def poses(clip, r):
     warnings = []
     if clip.reference is None:
         ref = next((points(f) for f in frames if points(f)), None)
-        warnings.append("Using first detection as reference")
+        if ref:
+            ref = rig.neutral(ref)
+        warnings.append("Using a straightened hand as reference")
     else:
         ref = points(raw(clip.video, clip.reference, clip.reference)["frames"][0])
     if ref is None:

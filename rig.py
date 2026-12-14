@@ -208,6 +208,25 @@ def hinge(fallback, before, after):
     return mixed if np.linalg.norm(mixed) > 1e-6 else fallback
 
 
+def neutral(points):
+    """Open flat-hand version of a detected hand: same palm, every finger straightened.
+
+    The rig's rest pose is a straight hand. Using it as the reference makes the output
+    the absolute finger curl instead of the change from whatever pose frame 0 had.
+    """
+    p = np.array(points, float)
+    out = p.copy()
+    for j in range(5):
+        base = j * 4 + 1
+        # Thumb joints start at the CMC, so aim the straight thumb at its MCP.
+        tip = p[base + 1] if j == 0 else p[base]
+        direction = unit((tip if j == 0 else p[9]) - p[0])
+        lengths = [np.linalg.norm(p[base + n + 1] - p[base + n]) for n in range(3)]
+        for n in range(3):
+            out[base + n + 1] = out[base + n] + direction * lengths[n]
+    return out.tolist()
+
+
 def frames(p):
     p = np.asarray(p) * [1, -1, -1]
     palm = basis(p[17] - p[5], p[9] - p[0])
