@@ -12,6 +12,25 @@ export const FINGER_KO: Record<string, string> = {
   ring: "약지",
   pinky: "소지",
 };
+const ARM_KO: Record<string, string> = { clavicle: "쇄골", deltoid: "삼각근", upperarm: "상완", forearm: "전완" };
+export const ARM_ROLES = ["clavicle", "deltoid", "upperarm", "forearm"] as const;
+export function armLabel(role: string): string {
+  return ARM_KO[role] ?? role;
+}
+
+/** 손 가지와 팔 가지의 연결 관계를 사용자에게 보여 줄 문장. */
+export function structureText(
+  st: { hand_under_arm: boolean; shared_parent_name: string | null } | undefined,
+  armFound: boolean,
+): string {
+  if (!st) return "";
+  if (!armFound) return "팔·어깨 본을 찾지 못했습니다. 손 본만 사용합니다.";
+  if (st.hand_under_arm) return "손이 어깨→팔 체인의 자손으로 이어져 있습니다.";
+  return st.shared_parent_name
+    ? `손 가지는 ${st.shared_parent_name} 아래 별도 가지입니다 (팔 체인의 자손이 아님).`
+    : "손 가지는 팔 체인과 이어져 있지 않은 별도 가지입니다.";
+}
+
 export function roleLabel(role: string): string {
   if (role === "wrist") return "손목";
   const f = role.slice(0, -1);

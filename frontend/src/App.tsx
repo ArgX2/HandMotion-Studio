@@ -22,6 +22,8 @@ import {
   handOf,
   relevantErrors,
   roleLabel,
+  armLabel,
+  structureText,
   safeProjectId,
   sampleCount,
   trackStats,
@@ -133,6 +135,9 @@ export function App() {
   const [mode, setMode] = useState<Mode>("standard");
   const [rig, setRig] = useState<RigInfo | null>(null);
   const [mapping, setMapping] = useState<Record<string, number>>({});
+  const [rigMeta, setRigMeta] = useState<api.RigMeta>({});
+  const [armPick, setArmPick] = useState<Record<string, number>>({});
+  const [armOff, setArmOff] = useState<string[]>([]);
   const [mapErrors, setMapErrors] = useState<Record<string, string>>({});
   const [locked, setLocked] = useState<string[]>([]);
   const [excluded, setExcluded] = useState<string[]>([]);
@@ -251,6 +256,7 @@ export function App() {
       const r = await api.mapRig(rigId, m, l, side);
       setMapping(r.mapping);
       setMapErrors(r.errors);
+      setRigMeta({ arm: r.arm, ambiguous: r.ambiguous, structure: r.structure });
       setRigError(null);
     } catch (e) {
       setRigError(errText(e));
@@ -261,6 +267,8 @@ export function App() {
       setRig(r);
       setLocked([]);
       setExcluded([]);
+      setArmPick({});
+      setArmOff([]);
       setMapping(r.mapping);
       await remap(r.id, r.mapping, [], side);
     },
@@ -881,7 +889,7 @@ export function App() {
                         )}
                       </td>
                       <td className="st">
-                        {isEx ? "– 제외" : err ? <span className="bad" title={translateMapError(err)}>⚠ 오류</span> : id != null ? <span className="good">✓ 정상</span> : <span className="muted">– 미연결</span>}
+                        {isEx ? "– 제외" : err ? <span className="bad" title={translateMapError(err)}>⚠ 오류</span> : id != null ? <span className="good">✓ 정상</span> : rigMeta.ambiguous?.[role] ? <span className="bad" title={rigMeta.ambiguous[role].map((n) => nodesById.get(n)?.path).join("\n")}>⚠ 모호 · 후보 {rigMeta.ambiguous[role].length}개</span> : <span className="muted">– 미연결</span>}
                       </td>
                       <td className="act">
                         <button className={locked.includes(role) ? "on" : ""} title="잠금: 자동 매핑을 다시 해도 유지" onClick={(e) => { e.stopPropagation(); toggleLock(role); }}>{locked.includes(role) ? "잠김" : "잠금"}</button>
@@ -898,6 +906,44 @@ export function App() {
               <div className="error" key={role}><b>{roleLabel(role)}</b>: {translateMapError(msg)}</div>
             ))}
             <p className="muted">본을 직접 교체하면 그 행은 자동으로 잠깁니다. 3D 뷰의 관절 점을 클릭하면 해당 행이 강조됩니다.</p>
+            {rig?.id !== "standard" && rigMeta.arm && (
+              <div className="armchain">
+                <h4>팔·어깨 구조</h4>
+                <p className="muted">{structureText(rigMeta.structure, rigMeta.arm.some((a) => a.candidates.length > 0))}</p>
+                {rigMeta.structure?.wrist_path && <p className="muted">손목 경로: {rigMeta.structure.wrist_path}</p>}
+                <table className="map">
+                  <thead><tr><th>역할</th><th>본</th><th>상태</th><th /></tr></thead>
+                  <tbody>
+                    {rigMeta.arm.map((a) => {
+                      const off = armOff.includes(a.role);
+                      const id = armPick[a.role] ?? a.id ?? undefined;
+                      return (
+                        <tr key={a.role}>
+                          <td>{armLabel(a.role)}</td>
+                          <td>
+                            {off ? <span className="muted">제외됨</span> : (
+                              <select value={id ?? ""} onChange={(e) => setArmPick({ ...armPick, [a.role]: +e.target.value })}>
+                                <option value="" disabled>미연결</option>
+                                {(rig?.nodes ?? []).filter((n) => n.id === id || a.candidates.includes(n.id)).map((n) => (
+                                  <option key={n.id} value={n.id}>{n.path}{n.id === rigMeta.structure?.wrist_parent ? " (손 가지)" : ""}</option>
+                                ))}
+                              </select>
+                            )}
+                          </td>
+                          <td className="st">
+                            {off ? "– 제외" : id != null ? <span className="good">✓ 보존</span> : a.ambiguous ? <span className="bad">⚠ 모호 · 후보 {a.candidates.length}개 — 교체하거나 제외하세요</span> : <span className="muted">– 없음</span>}
+                          </td>
+                          <td className="act">
+                            <button onClick={() => setArmOff(off ? armOff.filter((r) => r !== a.role) : [...armOff, a.role])}>{off ? "포함" : "제외"}</button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                <p className="muted">팔·어깨 본은 손목 위치를 보존하기 위한 정보이며 출력에서 회전이 바뀌지 않습니다. 손목 회전을 팔에 적용하지 않습니다.</p>
+              </div>
+            )}
           </section>
         )}
 

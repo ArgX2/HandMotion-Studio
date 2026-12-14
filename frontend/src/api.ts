@@ -47,14 +47,32 @@ export interface RigAnimation {
   name: string;
   duration: number;
 }
-export interface RigInfo {
+export interface ArmRow {
+  role: "clavicle" | "deltoid" | "upperarm" | "forearm";
+  id: number | null;
+  candidates: number[];
+  ambiguous: boolean;
+}
+export interface RigStructure {
+  hand_under_arm: boolean;
+  shared_parent: number | null;
+  shared_parent_name: string | null;
+  wrist_parent: number | null;
+  wrist_path: string | null;
+}
+export interface RigMeta {
+  arm?: ArmRow[];
+  ambiguous?: Record<string, number[]>;
+  structure?: RigStructure;
+}
+export interface RigInfo extends RigMeta {
   id: string;
   animations?: RigAnimation[];
   url: string;
   nodes: RigNode[];
   mapping: Record<string, number>;
 }
-export interface MapResult {
+export interface MapResult extends RigMeta {
   mapping: Record<string, number>;
   errors: Record<string, string>;
 }

@@ -7,6 +7,9 @@ from scipy.spatial.transform import Rotation as R
 
 FINGERS = ["thumb", "index", "middle", "ring", "pinky"]
 ROLES = ["wrist"] + [f + str(i) for f in FINGERS for i in range(1, 4)]
+# Shoulder-to-forearm chain. These are never animated; they only describe the rig and
+# the wrist position the output keeps.
+ARM_ROLES = ["clavicle", "deltoid", "upperarm", "forearm"]
 
 
 def pack(doc, blob=b""):
@@ -56,7 +59,54 @@ def standard():
     }
 
 
+# Blender/Sketchfab style: "f_index.02.R_013", "hand.L_031", "forearm.R.001_09",
+# "thumb.03.R_end_056". The numeric tail is the exporter's node counter, not a bone number.
+EXPORTED = re.compile(
+    r"^(?P<base>.+?)\.(?P<side>[RL])(?P<dup>\.\d+)?(?P<end>_end)?(?:_\d+)?$"
+)
+ARM_NAMES = {
+    "clavicle": "clavicle",
+    "shoulder": "clavicle",
+    "deltoid": "deltoid",
+    "upper_arm": "upperarm",
+    "upperarm": "upperarm",
+    "forearm": "forearm",
+    "lowerarm": "forearm",
+}
+
+
+def exported(name):
+    """Role of a side-suffixed (.R/.L) name, or None when the name is not in that style."""
+    m = EXPORTED.match(name.strip())
+    if not m:
+        return None
+    side = "Right" if m["side"] == "R" else "Left"
+    base = m["base"].lower()
+    if m["end"] or base.endswith("_end"):
+        return side, None
+    found = re.fullmatch(r"(?:f_)?(thumb|index|middle|ring|pinky)\.0?([1-3])", base)
+    if found:
+        return side, found[1] + found[2]
+    if base == "hand":
+        return side, "wrist"
+    if base in ARM_NAMES:
+        return side, ARM_NAMES[base]
+    # Remaining known parts (palm_*, forearm twist, ...) are skipped, never guessed.
+    return side, None
+
+
+def arm_role(name):
+    """(side, arm role) for a clavicle/deltoid/upper arm/forearm bone, else None."""
+    found = exported(name)
+    if found and found[1] in ARM_ROLES:
+        return found
+    return None
+
+
 def names(name):
+    found = exported(name)
+    if found:
+        return found
     tokens = re.findall(
         "[a-z]+|[0-9]+", re.sub("([a-z])([A-Z])", r"\1 \2", name).lower()
     )
@@ -80,7 +130,7 @@ def names(name):
     return (
         side,
         "wrist"
-        if "wrist" in label or "hand" in label and "finger" not in label
+        if "wrist" in label or "hand" in tokens and "finger" not in label
         else None,
     )
 
@@ -131,6 +181,72 @@ class Rig:
                 raise ValueError("Cycle in rig")
             path.append(i)
         return path[::-1]
+
+    def candidates(self, role, side, out):
+        prev = (
+            "wrist"
+            if role.endswith("1")
+            else role[:-1] + str(int(role[-1]) - 1)
+            if role != "wrist"
+            else None
+        )
+        return [
+            i
+            for i, (s, r) in enumerate(self.labels)
+            if r == role
+            and s in (None, side)
+            and (prev not in out or out[prev] in self.chain(i)[:-1])
+        ]
+
+    def ambiguous(self, side, mapping):
+        """Roles with several equally plausible bones, so auto left them empty."""
+        found = {}
+        for role in ROLES:
+            if role not in mapping:
+                c = self.candidates(role, side, mapping)
+                if len(c) > 1:
+                    found[role] = c
+        return found
+
+    def arm(self, side):
+        """Clavicle/deltoid/upper arm/forearm of one side, with every candidate bone."""
+        rows = []
+        for role in ARM_ROLES:
+            c = [
+                i
+                for i, n in enumerate(self.nodes)
+                if (a := arm_role(n.get("name", ""))) and a == (side, role)
+            ]
+            rows.append(
+                {
+                    "role": role,
+                    "id": c[0] if len(c) == 1 else None,
+                    "candidates": c,
+                    "ambiguous": len(c) > 1,
+                }
+            )
+        return rows
+
+    def structure(self, side, mapping):
+        """How the hand chain connects to the arm chain, as plain facts for the UI."""
+        wrist = mapping.get("wrist")
+        arm = [r["id"] for r in self.arm(side) if r["id"] is not None]
+        shared = None
+        under = False
+        if wrist is not None:
+            up = self.chain(wrist)[:-1]
+            under = any(i in up for i in arm)
+            if arm and not under:
+                chains = [set(self.chain(i)[:-1]) for i in arm]
+                common = set(up).intersection(*chains)
+                shared = max(common, key=lambda i: len(self.chain(i)), default=None)
+        return {
+            "hand_under_arm": under,
+            "shared_parent": shared,
+            "shared_parent_name": None if shared is None else self.info[shared]["name"],
+            "wrist_parent": None if wrist is None else self.parents.get(wrist),
+            "wrist_path": None if wrist is None else self.info[wrist]["path"],
+        }
 
     def auto(self, side="Right", mapping=None, locked=()):
         out = {k: v for k, v in (mapping or {}).items() if k in locked}

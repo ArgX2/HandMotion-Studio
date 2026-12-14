@@ -366,15 +366,26 @@ def load_rig(key):
         raise ValueError("Invalid GLB hierarchy") from e
 
 
+def describe(r, m, side):
+    """Arm chain, ambiguous roles and hand/arm connection for the mapping UI."""
+    return {
+        "arm": r.arm(side),
+        "ambiguous": r.ambiguous(side, m),
+        "structure": r.structure(side, m),
+    }
+
+
 @app.get("/api/rigs/{id}")
 def rig_info(id: ID):
     r, doc, _ = load_rig(id)
+    m = r.auto()
     return {
         "animations": composition.animations(doc),
         "id": id,
         "url": f"/api/files/{id}.glb",
         "nodes": r.info,
-        "mapping": r.auto(),
+        "mapping": m,
+        **describe(r, m, "Right"),
     }
 
 
@@ -396,7 +407,7 @@ def remap(req: Mapping):
     r, _, _ = load_rig(req.rig)
     side = "Right" if req.rig == "standard" else req.side
     m = r.auto(side, req.mapping, req.locked)
-    return {"mapping": m, "errors": r.errors(m, side)}
+    return {"mapping": m, "errors": r.errors(m, side), **describe(r, m, side)}
 
 
 FINGER_ROLES = [f + str(n) for f in rig.FINGERS for n in (1, 2, 3)]

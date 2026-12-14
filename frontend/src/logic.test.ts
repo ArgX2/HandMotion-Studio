@@ -9,6 +9,8 @@ import {
   applyExclusions,
   clipDuration,
   compositeFits,
+  armLabel,
+  structureText,
   handOf,
   diagnoseRig,
   explainVideoError,
@@ -212,5 +214,14 @@ describe("detectedSides", () => {
     expect(detectedSides([f(0, [hand("Left")]), f(1, [])], "Right").suggest).toBe("Left");
     expect(detectedSides([f(0, [hand("Left")]), f(1, [hand("Right")])], "Right").suggest).toBeNull();
     expect(detectedSides([f(0, [])], "Right").suggest).toBeNull();
+  });
+});
+
+describe("arm structure text", () => {
+  it("states that the hand branch is separate from the arm chain", () => {
+    expect(structureText({ hand_under_arm: false, shared_parent_name: "_rootJoint" }, true)).toContain("_rootJoint 아래 별도 가지");
+    expect(structureText({ hand_under_arm: true, shared_parent_name: null }, true)).toContain("자손");
+    expect(structureText({ hand_under_arm: false, shared_parent_name: null }, false)).toContain("찾지 못했습니다");
+    expect(armLabel("upperarm")).toBe("상완");
   });
 });

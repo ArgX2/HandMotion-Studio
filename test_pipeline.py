@@ -415,3 +415,105 @@ def test_single_hand_video_default_side(client):
             "warnings"
         ]
     )
+
+
+def exported_fps_rig():
+    """Bone names of a Sketchfab-exported first-person arm rig (names only, no mesh)."""
+    nodes = [{"name": "Sketchfab_model", "children": [1]}]
+
+    def add(name, parent, **extra):
+        nodes.append({"name": name, **extra})
+        i = len(nodes) - 1
+        if parent is not None:
+            nodes[parent].setdefault("children", []).append(i)
+        return i
+
+    nodes[0]["children"] = []
+    nodes.clear()
+    top = add("Sketchfab_model", None)
+    fbx = add("fps-hands.fbx", top)
+    root = add("_rootJoint", fbx)
+    count = [8]
+
+    def tag(base, side, extra=""):
+        count[0] += 1
+        return f"{base}.{side}{extra}_{count[0]:02}"
+
+    for side in "RL":
+        parent = root
+        for base in ("clavicle", "deltoid", "upper_arm", "forearm"):
+            parent = add(tag(base, side), parent)
+        add(tag("forearm", side, "_end"), parent)
+        fore = add(tag("forearm", side, ".001"), root)
+        hand = add(tag("hand", side), fore)
+        for f in ("pinky", "middle", "ring", "index"):
+            p = add(tag("palm_" + f, side), hand)
+            for n in (1, 2, 3):
+                p = add(tag(f"f_{f}.0{n}", side), p, translation=[0, 0.03, 0])
+            add(tag("f_" + f + ".03", side, "_end"), p)
+        p = hand
+        for n in (1, 2, 3):
+            p = add(tag(f"thumb.0{n}", side), p, translation=[0, 0.03, 0])
+        add(tag("thumb.03", side, "_end"), p)
+    return {"asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}], "nodes": nodes}
+
+
+def test_exported_rig_names_are_mapped_per_side():
+    doc = exported_fps_rig()
+    r = rig.Rig(doc)
+    name = lambda i: doc["nodes"][i]["name"]
+    for side, tag in (("Right", "R"), ("Left", "L")):
+        m = r.auto(side)
+        assert set(m) == set(rig.ROLES)
+        assert r.errors(m, side) == {}
+        assert name(m["wrist"]).startswith(f"hand.{tag}_")
+        for f in rig.FINGERS:
+            for n in (1, 2, 3):
+                bone = name(m[f"{f}{n}"])
+                assert bone.startswith(
+                    f"thumb.0{n}.{tag}_" if f == "thumb" else f"f_{f}.0{n}.{tag}_"
+                )
+        # The other hand is never picked, and mixing sides is rejected.
+        other = "Left" if side == "Right" else "Right"
+        assert r.errors(m, other)
+        assert r.ambiguous(side, m) == {}
+
+
+def test_exported_rig_arm_chain_and_ambiguous_forearm():
+    doc = exported_fps_rig()
+    r = rig.Rig(doc)
+    m = r.auto("Right")
+    arm = {row["role"]: row for row in r.arm("Right")}
+    assert [
+        doc["nodes"][arm[k]["id"]]["name"][:5] for k in ("clavicle", "deltoid")
+    ] == [
+        "clavi",
+        "delto",
+    ]
+    assert doc["nodes"][arm["upperarm"]["id"]]["name"].startswith("upper_arm.R")
+    # forearm.R and forearm.R.001 both match: shown as ambiguous, never silently picked.
+    assert arm["forearm"]["ambiguous"] and arm["forearm"]["id"] is None
+    assert len(arm["forearm"]["candidates"]) == 2
+    st = r.structure("Right", m)
+    assert st["hand_under_arm"] is False
+    assert st["shared_parent_name"] == "_rootJoint"
+    assert st["wrist_parent"] in arm["forearm"]["candidates"]
+    # Bone-name edge cases
+    assert rig.names("palm_index.R_026") == ("Right", None)
+    assert rig.names("f_index.03.R_end_057") == ("Right", None)
+    assert rig.names("fps-hands.fbx") == (None, None)
+    # Standard names keep working
+    assert rig.names("index_02_r") == ("Right", "index2")
+    assert rig.names("LeftHandThumb3") == ("Left", "thumb3")
+    assert rig.names("mixamorig:RightHand") == ("Right", "wrist")
+
+
+def test_exported_rig_output_adds_only_finger_tracks(client):
+    doc = exported_fps_rig()
+    up = client.post("/api/rigs", files={"file": ("a.glb", rig.pack(doc))}).json()
+    assert len(up["mapping"]) == len(rig.ROLES)
+    assert up["structure"]["hand_under_arm"] is False and up["ambiguous"] == {}
+    left = client.post(
+        "/api/map", json={"rig": up["id"], "mapping": {}, "locked": [], "side": "Left"}
+    ).json()
+    assert left["errors"] == {} and left["mapping"]["wrist"] != up["mapping"]["wrist"]
