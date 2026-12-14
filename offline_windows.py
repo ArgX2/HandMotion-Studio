@@ -9,6 +9,20 @@ import uuid
 from ctypes import wintypes as w
 from pathlib import Path
 
+RUNTIME = [
+    "server.py",
+    "armrig.py",
+    "composition.py",
+    "errors.py",
+    "fbxio.py",
+    "follow.py",
+    "motion.py",
+    "outputs.py",
+    "rig.py",
+    "tracking.py",
+    "validate.py",
+]
+
 
 class Startup(c.Structure):
     _fields_ = [
@@ -156,13 +170,12 @@ def run():
                 root / "Lib/site-packages",
                 ignore=shutil.ignore_patterns("__pycache__"),
             )
+            # Every runtime module the server imports, plus the optional detector model.
             for file in [
                 "offline_case.py",
-                "server.py",
-                "motion.py",
-                "composition.py",
-                "rig.py",
                 "hand.task",
+                *RUNTIME,
+                *(["rtmdet_hand.onnx"] if (src / "rtmdet_hand.onnx").is_file() else []),
             ]:
                 shutil.copyfile(src / file, root / file)
             shutil.copyfile(src / ".data/T11-hand.jpg", root / "fixture.jpg")

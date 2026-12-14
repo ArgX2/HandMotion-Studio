@@ -261,7 +261,7 @@ export function App() {
   };
 
   // ---------- 추적 ----------
-  const runTrack = async (v: VideoMeta, start: number, end: number, backend: api.Backend = s.backend) => {
+  const runTrack = async (v: VideoMeta, start: number, end: number, backend: api.Backend = s.backend, adoptSide = true) => {
     setTrackError(null);
     try {
       let info = await api.startTrack(v.id, start, end, backend);
@@ -277,7 +277,7 @@ export function App() {
       const frames = await api.getRaw(v.id, start, end, backend);
       setRawAll({ start, end, frames });
       const { suggest } = detectedSides(frames, s.side);
-      if (suggest) {
+      if (adoptSide && suggest) {
         changeSide(suggest);
         setNotice(
           `검출된 손이 모두 ${suggest === "Right" ? "오른손" : "왼손"} 라벨이라 기본 손 선택을 ${suggest === "Right" ? "오른손" : "왼손"}으로 바꿨습니다.`,
@@ -693,7 +693,7 @@ export function App() {
         setLoop(p.ui.loop);
         setSpeed(p.ui.speed);
       }
-      if (p.tracked) await runTrack(v, p.tracked.start, p.tracked.end, p.settings?.backend ?? "auto");
+      if (p.tracked) await runTrack(v, p.tracked.start, p.tracked.end, p.settings?.backend ?? "auto", false);
       setNotice(`프로젝트 "${pid}" 를 복원했습니다. 영상 재분석 없이 저장된 추적 캐시를 사용합니다.`);
     });
   useEffect(() => {

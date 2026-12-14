@@ -126,12 +126,14 @@ def run(stage):
         assert output.is_success, output.text
         Path("motion.glb").write_bytes(output.content)
         doc, _ = rig.unpack(Path("motion.glb").read_bytes())
-        assert len(doc["animations"][-1]["channels"]) == 3
+        assert len(doc["animations"][-1]["channels"]) == len(s.FINGER_ROLES)
         assert (s.DATA / "projects/project-offline.json").read_bytes() == expected[
             "saved"
         ].encode()
         assert poll(api, api.post("/api/track", json=clip).json()["id"])["cached"] == 36
-        print("36/36 measured, 36 cached, 3 GLB channels, saved project unchanged")
+        print(
+            "36/36 measured, 36 cached, all finger GLB channels, saved project unchanged"
+        )
 
 
 if __name__ == "__main__":
