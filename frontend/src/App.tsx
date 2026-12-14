@@ -27,7 +27,7 @@ import {
   trackStats,
   normalizeSwaps,
   translateMapError,
-  setRangeEdge,
+  commitRangeText,
 } from "./logic";
 
 interface Settings {
@@ -62,6 +62,28 @@ const HAND_LINES = [
 ];
 const FINGER_OF_POINT = (i: number) =>
   i === 0 ? "wrist" : ["thumb", "index", "middle", "ring", "pinky"][Math.floor((i - 1) / 4)];
+
+/** 편집 중에는 임시 문자열만 유지하고 blur/Enter에서만 확정한다. */
+function RangeEdgeInput({ label, edge, range, last, onCommit }: {
+  label: string; edge: "start" | "end"; range: { start: number; end: number }; last: number;
+  onCommit: (r: { start: number; end: number }) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const draftRef = useRef<string | null>(null);
+  const set = (v: string | null) => { draftRef.current = v; setDraft(v); };
+  const commit = () => {
+    const t = draftRef.current;
+    if (t === null) return; // Enter 뒤 이어지는 blur 등 중복 확정 방지
+    set(null);
+    const next = commitRangeText(edge, t, range, last);
+    if (next.start !== range.start || next.end !== range.end) onCommit(next);
+  };
+  return (
+    <label>{label}<input type="number" min={0} max={last} value={draft ?? String(range[edge])}
+      onChange={(e) => set(e.target.value)} onBlur={commit}
+      onKeyDown={(e) => { if (e.key === "Enter") commit(); else if (e.key === "Escape") set(null); }} /></label>
+  );
+}
 
 function useHistory(initial: Settings) {
   const [h, setH] = useState({ past: [] as Settings[], present: initial, future: [] as Settings[] });
@@ -644,8 +666,8 @@ export function App() {
           {video ? (
             <>
               <div className="row">
-                <label>시작<input type="number" min={0} max={video.times.length - 1} value={s.start} onChange={(e) => update(setRangeEdge("start", +e.target.value, s, video.times.length - 1), "s")} /></label>
-                <label>끝<input type="number" min={0} max={video.times.length - 1} value={s.end} onChange={(e) => update(setRangeEdge("end", +e.target.value, s, video.times.length - 1), "e")} /></label>
+                <RangeEdgeInput label="시작" edge="start" range={s} last={video.times.length - 1} onCommit={(r) => update(r, "s")} />
+                <RangeEdgeInput label="끝" edge="end" range={s} last={video.times.length - 1} onCommit={(r) => update(r, "e")} />
               </div>
               <div className="muted">양 끝 프레임 포함 · 0부터 · {fmtTime(times[s.start])} ~ {fmtTime(times[s.end + 1] ?? video.duration)}</div>
               <div className="seg" role="radiogroup" aria-label="손 선택">

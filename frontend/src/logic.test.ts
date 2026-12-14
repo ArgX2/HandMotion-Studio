@@ -3,6 +3,7 @@ import type { RawFrame, Hand } from "./api";
 import {
   analyzeGaps,
   setRangeEdge,
+  commitRangeText,
   applyExclusions,
   clipDuration,
   compositeFits,
@@ -147,5 +148,36 @@ describe("setRangeEdge", () => {
     expect(setRangeEdge("end", 9999, def, last).end).toBe(last);
     expect(setRangeEdge("start", 9999, def, last)).toEqual({ start: last, end: last });
     expect(setRangeEdge("end", -1, def, last)).toEqual({ start: 0, end: 0 });
+  });
+});
+
+describe("commitRangeText (타이핑 중 임시 문자열 → 확정)", () => {
+  const last = 299;
+  it("한 자리씩 타이핑해도 중간값은 확정되지 않고 최종 120~239", () => {
+    let r = { start: 0, end: last };
+    r = commitRangeText("start", "120", r, last);
+    // 끝 필드는 "2","23","239"가 draft일 뿐 — 확정은 마지막 한 번
+    expect(r).toEqual({ start: 120, end: last });
+    r = commitRangeText("end", "239", r, last);
+    expect(r).toEqual({ start: 120, end: 239 });
+    expect(r.end - r.start + 1).toBe(120);
+  });
+  it("끝→시작 순서", () => {
+    let r = commitRangeText("end", "239", { start: 0, end: last }, last);
+    r = commitRangeText("start", "120", r, last);
+    expect(r).toEqual({ start: 120, end: 239 });
+  });
+  it("빈/비숫자 입력은 이전 값 유지", () => {
+    const r = { start: 120, end: 239 };
+    expect(commitRangeText("end", "", r, last)).toBe(r);
+    expect(commitRangeText("start", "  ", r, last)).toBe(r);
+    expect(commitRangeText("start", "abc", r, last)).toBe(r);
+  });
+  it("단일 프레임과 영상 경계", () => {
+    expect(commitRangeText("end", "120", { start: 120, end: 239 }, last)).toEqual({ start: 120, end: 120 });
+    expect(commitRangeText("start", "0", { start: 5, end: 9 }, last)).toEqual({ start: 0, end: 9 });
+    expect(commitRangeText("end", "299", { start: 5, end: 9 }, last)).toEqual({ start: 5, end: 299 });
+    expect(commitRangeText("end", "999", { start: 5, end: 9 }, last).end).toBe(last);
+    expect(commitRangeText("start", "299", { start: 5, end: 9 }, last)).toEqual({ start: 299, end: 299 });
   });
 });

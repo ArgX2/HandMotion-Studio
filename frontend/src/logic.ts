@@ -243,3 +243,18 @@ export function setRangeEdge(
     ? { start: v, end: Math.max(range.end, v) }
     : { start: Math.min(range.start, v), end: v };
 }
+
+/**
+ * 편집 중이던 임시 문자열을 확정(blur/Enter). 비어 있거나 숫자가 아니면 이전 범위를 그대로 둔다(복구).
+ * 확정 시점에만 setRangeEdge로 범위를 보정한다.
+ */
+export function commitRangeText(
+  edge: "start" | "end",
+  text: string,
+  range: { start: number; end: number },
+  lastFrame: number,
+): { start: number; end: number } {
+  const t = text.trim();
+  if (t === "" || !Number.isFinite(Number(t))) return range;
+  return setRangeEdge(edge, Number(t), range, lastFrame);
+}
