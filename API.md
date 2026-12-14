@@ -1,0 +1,8 @@
+# P0 localhost contract
+http://127.0.0.1:8000/api (Vite port 5173 allowed). JSON except uploads. Frames zero-based inclusive, seconds. HTTP errors use detail.
+- POST /videos multipart file -> {id,url,width,height,fps,vfr,duration,times:number[],codec}. url includes /api. GET /videos/{id} same metadata.
+- POST /track {video:string,start,end} -> {id,status,done,total,cached}. Poll GET /jobs/{id} until status complete, cancelled or error (error string). DELETE /jobs/{id} cancels.
+- GET /raw/{video}?start=0&end=59 -> {frames:[{frame,time,duration,hands:[{side:"Right"|"Left",score,image:number[][],world:number[][]}]}]}. 21 xyz triples. Empty hands on miss.
+- POST /rigs multipart file GLB or GET /rigs/{id} (id standard for built-in) -> {id,url,nodes:[{id:number,name,parent:number|null,path}],mapping:Record<string,number>}. Roles wrist, thumb1..3,index1..3,middle1..3,ring1..3,pinky1..3. Right hand default. POST /map {rig, mapping, locked:string[],side:"Right"} -> {mapping,errors:Record<string,string>}.
+- POST /axes JSON Clip -> {duration,fps,count,frames:[{time,rotations:Record<string,number[]>|null}],warnings:string[],interpolated:number}. XYZW local absolute keyed by role. POST /glb same body -> binary GLB with selected animation appended last. Clip = {video,start,end,side?:"Right"|"Left",fps?:24|30|60,rig?:string,mapping?:Record<string,number>,selected?:string[],reference?:number,smoothing?:number,gap?:"hold"|"rest"|null}. Defaults Right,60,standard,auto,index1..3,first valid,0.2,null. Smoothing 0..1. Unresolved gaps block GLB.
+- PUT /projects/{id} arbitrary JSON object -> same, GET /projects/{id} restores, GET /projects -> string[]. IDs ASCII letters digits _ - up to 64. Save Clip plus locked and UI settings.
