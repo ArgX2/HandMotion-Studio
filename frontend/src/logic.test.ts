@@ -19,6 +19,9 @@ import {
   relevantErrors,
   sampleCount,
   trackStats,
+  frameStatus,
+  poseNotice,
+  droppedByHand,
 } from "./logic";
 
 const hand: Hand = { side: "Right", score: 1, image: [], world: [] };
@@ -213,6 +216,16 @@ describe("followSingleHand", () => {
     const out = followSingleHand([f(0, [hand("Right", 0.9, 0.2)]), f(1, [hand("Left", 0.8, 0.9)])], "Right");
     expect(handOf(out[1], "Right")).toBeUndefined();
   });
+  it("오래된 기준 손목(6프레임 초과)과 멀어도 영상에 보이는 손은 쓴다", () => {
+    const rows = [f(0, [hand("Right", 0.9, 0.1)]), ...Array.from({ length: 10 }, (_, i) => f(i + 1, [hand("Left", 0.8, 0.9)]))];
+    const out = followSingleHand(rows, "Right");
+    expect(handOf(out[1], "Right")).toBeUndefined(); // 직전 프레임과 갑자기 멀어짐
+    expect(out.slice(8).every((r) => handOf(r, "Right"))).toBe(true); // 기준이 오래되면 가장 가까운 손
+  });
+  it("앞쪽 프레임이 뒤쪽 기준과 멀어도 기준이 멀리 있으면 쓴다", () => {
+    const rows = [...Array.from({ length: 10 }, (_, i) => f(i, [hand("Left", 0.8, 0.9)])), f(10, [hand("Right", 0.9, 0.1)])];
+    expect(handOf(followSingleHand(rows, "Right")[0], "Right")).toBeDefined();
+  });
   it("수동 교환 구간은 따라가지 않는다", () => {
     const out = followSingleHand([f(0, [hand("Right", 0.9)]), f(1, [hand("Right", 0.9)])], "Right", [[1, 1]]);
     expect(handOf(out[1], "Right", [[1, 1]])).toBeUndefined();
@@ -301,3 +314,42 @@ describe("팔 자세·출력 보고", () => {
     expect(reportLines(null)).toEqual([]);
   });
 });
+
+describe("경계 누락 · 검출 좌표 사용", () => {
+  it("맨 앞/뒤 누락은 edge(유지), 검출이 전혀 없으면 none", () => {
+    const g = analyzeGaps(frames("xxooxx"), "Right");
+    expect(g.map((x) => x.kind)).toEqual(["edge", "edge"]);
+    expect(gapKinds(frames("xxxx"))).toEqual(["none"]);
+  });
+  it("긴 누락도 앞뒤 검출이 있고 기본 2000ms 안이면 보간", () => {
+    const f = frames("o" + "x".repeat(60) + "o");
+    expect(analyzeGaps(f, "Right", [], 2000)[0]).toMatchObject({ kind: "interp", extended: true });
+    expect(analyzeGaps(f, "Right", [], 500)[0].kind).toBe("long");
+  });
+  it("프레임 상태와 비율 요약", () => {
+    const f = frames("xxoooxxoxxxxxxxxxxxxxxxxxxxxxxxxo" + "xx");
+    const st = frameStatus(f, "Right", [], 2000);
+    expect(Array.from(st.slice(0, 3))).toEqual([3, 3, 0]);
+    expect(st[5]).toBe(1);
+    expect(st[9]).toBe(2);
+    expect(st[st.length - 1]).toBe(3);
+    const t = trackStats(f, "Right", [], 2000);
+    expect(t.detectedFrames + t.interpFrames + t.heldFrames + t.noneFrames).toBe(f.length);
+    expect(t.noneFrames).toBe(0);
+    expect(t.unresolved).toBe(false);
+  });
+  it("3D 문구는 상태별로 다르다", () => {
+    expect(poseNotice(0)).toBeNull();
+    expect(poseNotice(3)?.text).toContain("경계 누락");
+    expect(poseNotice(1)?.text).toContain("보간");
+    expect(poseNotice(5)?.level).toBe("bad");
+  });
+  it("손이 보이는데 쓰지 않은 프레임을 센다", () => {
+    const f = frames("ooo");
+    f[1].hands = [{ ...hand, side: "Left" }];
+    expect(droppedByHand(f, "Right").count).toBe(1);
+  });
+});
+function gapKinds(f: RawFrame[]) {
+  return analyzeGaps(f, "Right").map((x) => x.kind);
+}

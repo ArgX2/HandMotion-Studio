@@ -144,6 +144,7 @@ export interface Clip {
   outliers?: number;
   denoise?: number;
   gap_limit_ms?: number;
+  edge_hold?: boolean;
 }
 export interface AxesFrame {
   time: number;
@@ -311,6 +312,14 @@ async function built(path: string, clip: Clip): Promise<BuiltFile> {
 }
 export const buildFbx = (clip: Clip) => built("/fbx", clip);
 export const buildGlb = (clip: Clip) => built("/glb", clip);
+export interface BuildInfo {
+  ok: boolean;
+  sha: string;
+  dirty: boolean;
+  folder: string;
+  backend_default: Backend;
+}
+export const getBuild = async (): Promise<BuildInfo> => (await request("/health")).json();
 export const getCapabilities = async (): Promise<Capabilities> => (await request("/capabilities")).json();
 
 export const saveProject = async (id: string, state: Record<string, unknown>): Promise<void> => {

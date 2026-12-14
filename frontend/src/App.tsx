@@ -38,6 +38,9 @@ import {
   commitRangeText,
   followSingleHand,
   detectedSides,
+  droppedByHand,
+  poseNotice,
+  DEFAULT_GAP_LIMIT_MS,
 } from "./logic";
 
 interface Settings {
@@ -78,7 +81,7 @@ const DEFAULTS: Settings = {
   backend: "auto",
   outliers: 0.5,
   denoise: 0.4,
-  gapLimit: 80,
+  gapLimit: DEFAULT_GAP_LIMIT_MS,
   composite: null,
   arm: { enabled: false, strength: 1 },
   armForearm: null,
@@ -163,6 +166,7 @@ export function App() {
   const [mapping, setMapping] = useState<Record<string, number>>({});
   const [rigMeta, setRigMeta] = useState<api.RigMeta>({});
   const [caps, setCaps] = useState<Capabilities | null>(null);
+  const [build, setBuild] = useState<api.BuildInfo | null>(null);
   const [report, setReport] = useState<ExportReport | null>(null);
   const [rigIssue, setRigIssue] = useState<Issue | null>(null);
   const [rigWarnings, setRigWarnings] = useState<Issue[]>([]);
@@ -218,6 +222,7 @@ export function App() {
   const gaps = useMemo(() => (selRaw ? analyzeGaps(selRaw, s.side, s.swaps, s.gapLimit) : []), [selRaw, s.side, s.swaps, s.gapLimit]);
   const stats = useMemo(() => (selRaw ? trackStats(selRaw, s.side, s.swaps, s.gapLimit) : null), [selRaw, s.side, s.swaps, s.gapLimit]);
   const status = useMemo(() => (selRaw ? frameStatus(selRaw, s.side, s.swaps, s.gapLimit) : null), [selRaw, s.side, s.swaps, s.gapLimit]);
+  const dropped = useMemo(() => (selRaw ? droppedByHand(selRaw, s.side, s.swaps) : null), [selRaw, s.side, s.swaps]);
   const fallbackFrames = useMemo(() => selRaw?.filter((f) => f.hands.length && f.hands.every((h) => h.source?.startsWith("mediapipe-crop"))).length ?? 0, [selRaw]);
 
   const duration = video ? clipDuration(video, s.start, s.end) : 0;
@@ -330,6 +335,7 @@ export function App() {
     api.getRig("standard").then((r) => adoptRig(r, "Right")).catch((e) => setRigError(errText(e)));
     api.listProjects().then(setProjects).catch(() => undefined);
     api.getCapabilities().then(setCaps).catch(() => undefined);
+    api.getBuild().then(setBuild).catch(() => undefined);
   }, [adoptRig]);
 
   const openRig = async (file: File) => {
@@ -423,6 +429,7 @@ export function App() {
         outliers: tuned ? s.outliers : 0,
         denoise: tuned ? s.denoise : 0,
         gap_limit_ms: tuned ? s.gapLimit : 80,
+        edge_hold: true,
         ...(s.reference != null ? { reference: s.reference } : {}),
         ...(s.swaps.length ? { swaps: s.swaps } : {}),
         ...(s.anyHand ? { any_hand: true } : {}),
@@ -483,6 +490,8 @@ export function App() {
     while (i > 0 && !shown.frames[i]?.rotations) i--;
     return { rot: shown.frames[i]?.rotations ?? null, missing };
   }, [shown, axesIndex]);
+  const frameState = status && frame >= s.start && frame <= s.end ? status[frame - s.start] : 0;
+  const notice3d = poseNotice(frameState) ?? (poseInfo.missing ? { text: "이 시점은 포즈가 없어 직전 포즈를 표시합니다", level: "bad" as const } : null);
   const armPose = useMemo(
     () => (armOn && shown?.arm ? { info: shown.arm, frame: armFrameAt(shown.arm, axesIndex) } : null),
     [armOn, shown, axesIndex],
@@ -593,10 +602,6 @@ export function App() {
 
   // ---------- 출력 ----------
   const stem = video ? `HandMotion_${video.id.slice(0, 8)}_${s.start}-${s.end}_${s.side === "Right" ? "R" : "L"}` : "";
-  const firstMissing = !!stats?.firstMissing;
-  useEffect(() => {
-    if (firstMissing && s.gap === "hold") update({ gap: null });
-  }, [firstMissing, s.gap, update]);
   const glbBlockers: string[] = [];
   if (mode === "numeric") glbBlockers.push("수치 모드에서는 GLB를 만들지 않습니다. 기본 손 또는 내 모델을 선택하세요.");
   if (!selRaw) glbBlockers.push("선택한 구간을 먼저 분석하세요.");
@@ -731,6 +736,15 @@ export function App() {
         <b className="logo">HandMotion Studio</b>
         <span className="muted">로컬 처리 · 외부 업로드 없음</span>
         <span className="spacer" />
+        {stats && (
+          <span className="summary" data-testid="summary" title="선택 구간 프레임 기준. 검출=영상에서 손이 보인 프레임, 보간=앞뒤 검출로 이어 계산, 유지=구간 맨 앞/뒤 또는 한도 초과로 가까운 포즈 유지">
+            검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
+            {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
+          </span>
+        )}
+        <span className="build mono" data-testid="build" title={build ? `실행 폴더: ${build.folder}` : ""}>
+          {build ? `빌드 ${build.sha}${build.dirty ? "+수정" : ""} · ${build.folder.split(/[\\/]/).slice(-2).join("/")} · 추적 ${s.backend}` : "빌드 확인 중…"}
+        </span>
         <button onClick={undo} disabled={!canUndo}>실행 취소</button>
         <button onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
@@ -914,7 +928,7 @@ export function App() {
           </div>
           <div className="pane three-pane">
             <div ref={host3d} className="host3d" />
-            {poseInfo.missing && axes && <span className="badge bad">⚠ 이 시점은 누락 · 직전 포즈 표시</span>}
+            {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
             {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : "분석 후 3D 결과가 표시됩니다"}</span>}
           </div>
         </div>
@@ -939,7 +953,16 @@ export function App() {
             <div className="empty small">타임라인</div>
           )}
           <div className="legend">
-            <i style={{ background: "#2fb59b" }} />검출 <i style={{ background: "#e0b43c" }} />보간 대상(≤80ms) <i style={{ background: "#d9534f" }} />80ms 초과 <i style={{ background: "#8a56c9" }} />경계 누락
+            {[
+              ["#2fb59b", "검출", "영상에서 손이 검출된 프레임"],
+              ["#e0b43c", "보간", "잠깐 안 보인 구간을 앞뒤 검출로 이어 계산"],
+              ["#e8873a", "길게 보간", "80ms보다 길게 안 보여 앞뒤 검출로 이어 계산했습니다(신뢰 낮음)"],
+              ["#9b8fd6", "경계 누락 유지", "구간 맨 앞/뒤에서 손이 안 보여 가장 가까운 검출 포즈로 유지합니다"],
+              ["#d9534f", "한도 초과", "보간 최대 길이를 넘어 직전 포즈를 유지합니다"],
+              ["#7a838c", "데이터 없음", "선택 구간에서 손이 한 번도 검출되지 않았습니다"],
+            ].map(([c, name, tip]) => (
+              <span key={name} title={tip} className="lg"><i style={{ background: c }} />{name}</span>
+            ))}
             <span className="spacer" />
             <button onClick={() => jumpGap(-1)} disabled={!gaps.length}>◀ 이전 문제 구간</button>
             <button onClick={() => jumpGap(1)} disabled={!gaps.length}>다음 문제 구간 ▶</button>
@@ -954,12 +977,13 @@ export function App() {
             <>
               <dl className="meta">
                 <dt>검출 프레임</dt><dd>{(stats.detectedRatio * 100).toFixed(1)}%</dd>
+                <dt>보간</dt><dd>{stats.interp + 0}곳 · {stats.interpFrames}프레임</dd>
+                <dt>보간 한도 초과</dt><dd>{stats.long}곳</dd>
+                <dt>경계 누락(유지)</dt><dd>{stats.edge}곳</dd>
                 <dt>최장 연속 누락</dt><dd>{Math.round(stats.longestMissingMs)}ms</dd>
-                <dt>보간 대상</dt><dd>{stats.interp}곳 (≤80ms, 양쪽 관측 유효)</dd>
-                <dt>80ms 초과</dt><dd>{stats.long}곳</dd>
                 <dt>보조 재검출</dt><dd>{fallbackFrames}프레임</dd>
-                <dt>경계 누락</dt><dd>{stats.edge}곳</dd>
               </dl>
+              {dropped && dropped.count > 0 && <p className="warn" title={dropped.reason}>⚠ 손은 보이지만 선택한 손과 이어지지 않아 제외된 프레임 {dropped.count}개. {dropped.reason}</p>}
               <p className="muted">검출률은 동작 정확도를 보장하지 않습니다. 가려진 손끝과 손가락 비틀림은 수동 보정이 필요할 수 있습니다.</p>
               {gaps.length > 0 && (
                 <ul className="gaps">
@@ -971,7 +995,7 @@ export function App() {
                 </ul>
               )}
               {stats.edge > 0 && (
-                <p className="muted">경계 누락은 선택 구간의 처음 또는 끝에 걸려 한쪽에만 관측이 있으므로 보간하지 않습니다. 구간을 조정하거나 누락 처리 방식을 정하세요.</p>
+                <p className="muted">경계 누락: 구간 맨 앞/뒤에서 손이 안 보여 앞뒤 두 점을 이을 수 없습니다. 오류가 아니며 가장 가까운 검출 포즈로 자동 유지합니다. 출력은 막지 않습니다.</p>
               )}
             </>
           ) : (
@@ -1100,9 +1124,9 @@ export function App() {
           </label>
           <p className="muted">한두 프레임만 튀는 자세를 찾아 앞뒤 프레임으로 다시 보간합니다. 0이면 끕니다.</p>
           <label className="slider">누락 보간 최대 길이 {s.gapLimit}ms
-            <input type="range" min={80} max={1000} step={20} value={s.gapLimit} onChange={(e) => update({ gapLimit: +e.target.value }, "gapLimit")} />
+            <input type="range" min={80} max={2000} step={20} value={s.gapLimit} onChange={(e) => update({ gapLimit: +e.target.value }, "gapLimit")} />
           </label>
-          <p className="muted">80ms 초과 누락도 앞뒤 검출이 모두 있으면 보간합니다. 길수록 오차가 커집니다(약 0.3초까지는 대체로 안전, 0.5초 이상은 신뢰 낮음).</p>
+          <p className="muted">앞뒤 검출이 모두 있으면 기본 2000ms까지 보간합니다. 80ms를 넘는 구간은 신뢰 낮음으로 표시합니다. 길수록 오차가 커집니다(약 0.3초까지는 대체로 안전).</p>
           <div className="row">
             <label>출력 FPS
               <select value={s.fps} onChange={(e) => update({ fps: +e.target.value as Fps })}>
@@ -1121,9 +1145,9 @@ export function App() {
             <button disabled={s.reference == null} onClick={() => update({ reference: null })}>자동</button>
           </div>
           <fieldset>
-            <legend>남은 누락 처리 (80ms 초과·경계)</legend>
+            <legend>남은 누락 처리 (보간 한도 초과·데이터 없음)</legend>
             <label><input type="radio" name="gap" checked={s.gap == null} onChange={() => update({ gap: null })} /> 자동(권장): 직전 포즈 유지로 채우고 처리 내용을 알려 줌</label>
-            <label><input type="radio" name="gap" disabled={firstMissing} checked={s.gap === "hold"} onChange={() => update({ gap: "hold" })} /> 이전 포즈 유지{firstMissing && " — 첫 포즈가 누락되어 선택 불가"}</label>
+            <label><input type="radio" name="gap" checked={s.gap === "hold"} onChange={() => update({ gap: "hold" })} /> 이전 포즈 유지</label>
             <label><input type="radio" name="gap" checked={s.gap === "rest"} onChange={() => update({ gap: "rest" })} /> 기준 자세로 혼합</label>
             <label><input type="checkbox" checked={s.strict} onChange={(e) => update({ strict: e.target.checked })} /> 엄격 모드: 누락이 남으면 출력을 막음</label>
           </fieldset>

@@ -5,13 +5,13 @@ interface Props {
   start: number;
   end: number;
   frame: number;
-  /** 추적된 구간 안 프레임별 상태 (0 검출, 1 보간 대상, 2 80ms 초과, 3 경계 누락) */
+  /** 추적된 구간 안 프레임별 상태 (0 검출, 1 보간, 2 길게 보간, 3 경계 누락 유지, 4 한도 초과, 5 데이터 없음) */
   status: Uint8Array | null;
   statusStart: number;
   onSeek: (frame: number) => void;
   onRange: (start: number, end: number) => void;
 }
-const COLORS = ["#2fb59b", "#e0b43c", "#d9534f", "#8a56c9"];
+const COLORS = ["#2fb59b", "#e0b43c", "#e8873a", "#9b8fd6", "#d9534f", "#7a838c"];
 
 export function Timeline({ count, start, end, frame, status, statusStart, onSeek, onRange }: Props) {
   const box = useRef<HTMLDivElement>(null);

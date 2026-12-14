@@ -301,6 +301,7 @@ def test_arm_gap_is_held_and_reported(client):
         "smoothing": 0,
         "selected": ["index1"],
         "arm": {"enabled": True},
+        "gap_limit_ms": 80,  # the pre-2000ms default: this gap stays unbridged and is held
     }
     res = client.post("/api/glb", json=clip)
     assert res.is_success, res.text

@@ -119,7 +119,9 @@ def gap(data, a, b):
 
 def test_gap_limit_is_opt_in_and_marks_uncertain_frames():
     data = gap(rows(), 100, 130)  # 30 frames = 500 ms
-    default = motion.process(copy.deepcopy(data), clip(), REST, [])
+    default = motion.process(
+        copy.deepcopy(data), clip(gap_limit_ms=80, edge_hold=False), REST, []
+    )
     assert default["interpolated"] == 0 and default["frames"][110]["missing"]
     assert any("Missing frames 100..129" in w for w in default["warnings"])
     longer = motion.process(copy.deepcopy(data), clip(gap_limit_ms=600), REST, [])
@@ -131,12 +133,21 @@ def test_gap_limit_is_opt_in_and_marks_uncertain_frames():
 
 
 def test_short_gap_is_bridged_without_uncertainty_and_never_across_missing_ends():
-    result = motion.process(gap(rows(), 100, 104), clip(), REST, [])
+    result = motion.process(gap(rows(), 100, 104), clip(gap_limit_ms=80), REST, [])
     assert result["interpolated"] == 4 and result["uncertain"] == 0
-    edge = motion.process(gap(rows(), 0, 20), clip(gap_limit_ms=2000), REST, [])
+    edge = motion.process(
+        gap(rows(), 0, 20), clip(gap_limit_ms=2000, edge_hold=False), REST, []
+    )
     assert edge["frames"][5][
         "missing"
     ]  # no detection before the gap: nothing to bridge from
+    # With edge_hold the leading stretch keeps the first detected pose instead.
+    held = motion.process(gap(rows(), 0, 20), clip(), REST, [])
+    assert not any(f["missing"] for f in held["frames"]) and held["held"] == 20
+    first = held["frames"][20]["rotations"]
+    assert angle(held["frames"][5]["rotations"], first) < 1e-6
+    tail = motion.process(gap(rows(), 220, 240), clip(), REST, [])
+    assert tail["held"] == 20 and not any(f["missing"] for f in tail["frames"])
 
 
 def test_rejected_frame_without_neighbours_to_bridge_keeps_its_observation():

@@ -4,6 +4,9 @@ import math
 
 # Largest wrist jump (normalized image units) between neighbouring frames that still counts as the same hand.
 LINK = 0.2
+# A reference wrist older than this many frames says little about where the hand is now,
+# so the distance limit only applies to a reference this close; otherwise the nearest hand is used.
+FRESH = 6
 
 
 def wanted(side, frame, swaps):
@@ -38,24 +41,28 @@ def pick(frames, side, swaps=(), any_hand=True):
         return chosen
     anchors = [i for i, h in enumerate(chosen) if h]
     last = None
+    last_at = None
     for i, f in enumerate(frames):
         if chosen[i]:
             last = wrist(chosen[i]) or last
+            last_at = i
             continue
         if not f["hands"] or any(a <= f["frame"] <= b for a, b in swaps):
             continue  # manual swaps are explicit: never override them
-        ref = last
+        ref, age = last, i - last_at if last_at is not None else None
         if ref is None:
             nxt = next((j for j in anchors if j > i), None)
             ref = wrist(chosen[nxt]) if nxt is not None else None
+            age = nxt - i if nxt is not None else None
         if ref is None:
             hand = best(f["hands"])
         else:
             hand = min(f["hands"], key=lambda h: dist(wrist(h), ref))
-            if dist(wrist(hand), ref) > LINK:
+            if age <= FRESH and dist(wrist(hand), ref) > LINK:
                 continue
         chosen[i] = hand
         last = wrist(hand) or last
+        last_at = i
     return chosen
 
 

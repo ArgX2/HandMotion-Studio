@@ -130,6 +130,8 @@ def process(rows, clip, rest, warnings):
     limit = max(GAP_MS, getattr(clip, "gap_limit_ms", GAP_MS)) / 1000 + 1e-8
     filled = set()
     long = set()
+    held = set()
+    edge_hold = getattr(clip, "edge_hold", False)
     i = 0
     while i < len(values):
         if values[i] is not None:
@@ -155,6 +157,18 @@ def process(rows, clip, rest, warnings):
                     values[j] = original[
                         j
                     ]  # nothing to bridge with: keep the observation
+            if (
+                edge_hold
+                and (left < 0 or i >= len(values))
+                and any(v is not None for v in values)
+            ):
+                # A stretch at the very start or end has no second pose to bridge
+                # with: keep the nearest detected pose instead of calling it lost.
+                src = values[i] if left < 0 else values[left]
+                for j in range(left + 1, i):
+                    if values[j] is None:
+                        values[j] = src
+                        held.add(j)
             if any(values[j] is None for j in range(left + 1, i)):
                 a = next(j for j in range(left + 1, i) if values[j] is None)
                 b = max(j for j in range(left + 1, i) if values[j] is None)
@@ -165,6 +179,10 @@ def process(rows, clip, rest, warnings):
     if long:
         warnings.append(
             f"{len(long)} frames in gaps longer than {GAP_MS} ms were estimated by interpolation"
+        )
+    if held:
+        warnings.append(
+            f"{len(held)} frames before the first or after the last detection keep the nearest detected pose"
         )
     values = one_euro(values, times, getattr(clip, "denoise", 0))
     smooth = values.copy()
@@ -211,6 +229,7 @@ def process(rows, clip, rest, warnings):
                 "interpolated": i in filled,
                 "uncertain": i in long,
                 "rejected": i in rejected,
+                "held": i in held,
             }
         )
     return {
@@ -222,6 +241,7 @@ def process(rows, clip, rest, warnings):
         "interpolated": sum(f["interpolated"] for f in frames),
         "uncertain": sum(f["uncertain"] for f in frames),
         "rejected": sum(f["rejected"] for f in frames),
+        "held": sum(f["held"] for f in frames),
         "settings": clip.model_dump(),
         "space": "parent-local glTF right-handed +Y up +Z forward, meters; XYZW; axes X,Y,Z in parent space",
     }

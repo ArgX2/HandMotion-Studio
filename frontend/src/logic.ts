@@ -2,6 +2,8 @@ import { ApiError } from "./api";
 import type { ArmFrame, ArmResult, ExportReport, Hand, Issue, RawFrame, RigInfo, Side, VideoMeta } from "./api";
 
 export const GAP_LIMIT_MS = 80;
+/** 앞뒤 검출이 있으면 기본으로 보간하는 최대 길이(ms). 80ms 초과분은 신뢰 낮음으로 표시한다. */
+export const DEFAULT_GAP_LIMIT_MS = 2000;
 export const ROLES = [
   "wrist",
   ...["thumb", "index", "middle", "ring", "pinky"].flatMap((f) => [1, 2, 3].map((n) => f + n)),
@@ -88,6 +90,8 @@ export function handOf(frame: RawFrame | undefined, side: Side, swaps: Swaps = [
 
 /** 같은 손으로 이어 붙일 수 있는 인접 프레임 손목 최대 이동(정규화 화면 좌표). 백엔드 follow.LINK와 같다. */
 export const LINK_DISTANCE = 0.2;
+/** 기준 손목이 이 프레임 수보다 오래됐으면 거리 제한 없이 가장 가까운 손을 쓴다(백엔드 follow.FRESH와 같다). */
+export const LINK_FRESH = 6;
 const wristOf = (h: Hand): number[] | null => (h.image?.[0] ? h.image[0].slice(0, 2) : null);
 const wristDist = (a: number[] | null, b: number[] | null) => (a && b ? Math.hypot(a[0] - b[0], a[1] - b[1]) : 0);
 
@@ -100,25 +104,30 @@ export function followSingleHand(frames: RawFrame[], side: Side, swaps: Swaps = 
   const wantOf = (f: RawFrame): Side => (isSwapped(f.frame, swaps) ? (side === "Right" ? "Left" : "Right") : side);
   const matched = frames.map((f) => handOf(f, side, swaps));
   let last: number[] | null = null;
+  let lastAt = -1;
   return frames.map((f, i) => {
     const m = matched[i];
     if (m) {
       last = wristOf(m) ?? last;
+      lastAt = i;
       return f;
     }
     if (!f.hands.length || isSwapped(f.frame, swaps)) return f;
     let ref = last;
+    let age = lastAt >= 0 ? i - lastAt : Infinity;
     if (!ref) {
       const next = matched.findIndex((h, j) => j > i && h);
       ref = next >= 0 ? wristOf(matched[next] as Hand) : null;
+      age = next >= 0 ? next - i : Infinity;
     }
     let pick = f.hands.reduce((a, h) => (h.score > a.score ? h : a));
     if (ref) {
       const r = ref;
       pick = f.hands.reduce((a, h) => (wristDist(wristOf(h), r) < wristDist(wristOf(a), r) ? h : a));
-      if (wristDist(wristOf(pick), r) > LINK_DISTANCE) return f;
+      if (age <= LINK_FRESH && wristDist(wristOf(pick), r) > LINK_DISTANCE) return f;
     }
     last = wristOf(pick) ?? last;
+    lastAt = i;
     return { ...f, hands: [{ ...pick, side: wantOf(f) }] };
   });
 }
@@ -131,22 +140,25 @@ export function detectedSides(frames: RawFrame[], side: Side): { counts: Record<
   return { counts, suggest: counts[side] === 0 && counts[other] > 0 ? other : null };
 }
 
-export type GapKind = "interp" | "long" | "edge";
+export type GapKind = "interp" | "long" | "edge" | "none";
 export interface GapRun {
   first: number; // 선택 내 인덱스
   last: number;
   firstFrame: number;
   lastFrame: number;
   ms: number;
+  /**
+   * interp: 앞뒤 검출을 이어 보간 · long: 앞뒤는 있지만 보간 한도 초과(직전 포즈 유지)
+   * edge: 구간 맨 앞/뒤라 가장 가까운 검출 포즈로 유지 · none: 선택 구간에 검출이 전혀 없음
+   */
   kind: GapKind;
-  /** 80ms를 넘지만 사용자가 늘린 한도 안이라 보간됨(신뢰 낮음) */
+  /** 80ms를 넘지만 보간 한도 안이라 보간됨(신뢰 낮음) */
   extended?: boolean;
 }
 
 /**
- * 연속 미검출 구간. 양쪽에 유효한 관측이 있고 80ms 이하이면 보간 대상(interp),
- * 더 길면 long("80ms 초과"), 선택 구간 처음/끝에 걸리면 edge(경계 누락).
- * 길이는 백엔드와 같게 첫 누락 프레임 시각부터 다음 유효 관측 시각까지로 계산한다.
+ * 연속 미검출 구간 분류. 길이는 백엔드와 같게 첫 누락 프레임 시각부터 다음 유효 관측 시각까지로 계산한다.
+ * 구간 맨 앞/뒤(edge)는 한쪽에 검출이 없어 보간할 수 없으므로 가장 가까운 검출 포즈를 유지한다(출력도 동일).
  */
 export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = [], limitMs = GAP_LIMIT_MS): GapRun[] {
   const limit = Math.max(limitMs, GAP_LIMIT_MS);
@@ -169,7 +181,7 @@ export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = [], l
       firstFrame: frames[first].frame,
       lastFrame: frames[last].frame,
       ms,
-      kind: edge ? "edge" : ms <= limit + 1e-6 ? "interp" : "long",
+      kind: first === 0 && i >= frames.length ? "none" : edge ? "edge" : ms <= limit + 1e-6 ? "interp" : "long",
       ...(!edge && ms > GAP_LIMIT_MS + 1e-6 && ms <= limit + 1e-6 ? { extended: true } : {}),
     });
   }
@@ -179,40 +191,94 @@ export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = [], l
 export function gapText(g: GapRun): string {
   const range = g.firstFrame === g.lastFrame ? `프레임 ${g.firstFrame}` : `프레임 ${g.firstFrame}~${g.lastFrame}`;
   const ms = Math.round(g.ms);
-  if (g.kind === "interp") return `${range} · ${ms}ms · ${g.extended ? "길이 연장 보간 (신뢰 낮음)" : "보간 대상"}`;
-  if (g.kind === "long") return `${range} · ${ms}ms · 80ms 초과 (자동 보간 안 함)`;
-  return `${range} · ${ms}ms · 경계 누락 (한쪽에 관측 없음, 보간 불가)`;
+  if (g.kind === "interp") return `${range} · ${ms}ms · ${g.extended ? "길게 보간 (신뢰 낮음)" : "보간"}`;
+  if (g.kind === "long") return `${range} · ${ms}ms · 보간 한도 초과 (직전 포즈 유지)`;
+  if (g.kind === "none") return `${range} · 이 구간에서는 손이 한 번도 검출되지 않았습니다`;
+  return `${range} · ${ms}ms · 경계 누락: 구간 맨 ${g.first === 0 ? "앞" : "뒤"}에서 손이 안 보여 가장 가까운 포즈로 유지`;
 }
 
 export interface TrackStats {
+  /** 영상에서 실제로 검출된 프레임 비율 */
   detectedRatio: number;
+  interpRatio: number;
+  heldRatio: number;
+  noneRatio: number;
+  detectedFrames: number;
+  interpFrames: number;
+  heldFrames: number;
+  noneFrames: number;
   longestMissingMs: number;
   interp: number;
   long: number;
   edge: number;
   firstMissing: boolean;
+  /** 보간·유지로 채울 수 없어 사실상 데이터가 없는 구간이 있는가 */
   unresolved: boolean;
 }
 export function trackStats(frames: RawFrame[], side: Side, swaps: Swaps = [], limitMs = GAP_LIMIT_MS): TrackStats {
   const gaps = analyzeGaps(frames, side, swaps, limitMs);
-  const missing = gaps.reduce((a, g) => a + (g.last - g.first + 1), 0);
+  const n = frames.length;
+  const len = (g: GapRun) => g.last - g.first + 1;
+  const sum = (f: (g: GapRun) => boolean) => gaps.filter(f).reduce((a, g) => a + len(g), 0);
+  const interpFrames = sum((g) => g.kind === "interp");
+  const heldFrames = sum((g) => g.kind === "edge" || g.kind === "long");
+  const noneFrames = sum((g) => g.kind === "none");
+  const detectedFrames = n - interpFrames - heldFrames - noneFrames;
+  const r = (x: number) => (n ? x / n : 0);
   return {
-    detectedRatio: frames.length ? (frames.length - missing) / frames.length : 0,
+    detectedRatio: r(detectedFrames),
+    interpRatio: r(interpFrames),
+    heldRatio: r(heldFrames),
+    noneRatio: r(noneFrames),
+    detectedFrames,
+    interpFrames,
+    heldFrames,
+    noneFrames,
     longestMissingMs: gaps.reduce((a, g) => Math.max(a, g.ms), 0),
     interp: gaps.filter((g) => g.kind === "interp").length,
     long: gaps.filter((g) => g.kind === "long").length,
     edge: gaps.filter((g) => g.kind === "edge").length,
     firstMissing: gaps.some((g) => g.first === 0),
-    unresolved: gaps.some((g) => g.kind !== "interp"),
+    unresolved: gaps.some((g) => g.kind === "none" || g.kind === "long"),
   };
 }
 
-/** 프레임별 상태: 0 검출, 1 보간 대상, 2 80ms 초과, 3 경계 누락 */
+/** 영상에 손이 있는데도 선택한 손/연결 규칙 때문에 쓰이지 않은 프레임 수와 이유. */
+export function droppedByHand(frames: RawFrame[], side: Side, swaps: Swaps = []): { count: number; reason: string } {
+  const count = frames.filter((f) => f.hands.length > 0 && !handOf(f, side, swaps)).length;
+  return {
+    count,
+    reason: count
+      ? "관절선은 보이지만 선택한 손(좌우 라벨)과 이어지지 않아 쓰지 않은 프레임입니다. 한 손만 나오면 반대쪽 손 선택을 시도하세요."
+      : "",
+  };
+}
+
+export const STATUS_LABELS = ["검출", "보간", "길게 보간(신뢰 낮음)", "경계 누락 · 포즈 유지", "보간 한도 초과 · 직전 포즈 유지", "데이터 없음"];
+/** 프레임별 상태: 0 검출, 1 보간, 2 길게 보간(신뢰 낮음), 3 경계 누락(맨 앞/뒤 유지), 4 보간 한도 초과(직전 유지), 5 데이터 없음 */
 export function frameStatus(frames: RawFrame[], side: Side, swaps: Swaps = [], limitMs = GAP_LIMIT_MS): Uint8Array {
   const s = new Uint8Array(frames.length);
   for (const g of analyzeGaps(frames, side, swaps, limitMs))
-    s.fill(g.kind === "interp" ? 1 : g.kind === "long" ? 2 : 3, g.first, g.last + 1);
+    s.fill(g.kind === "interp" ? (g.extended ? 2 : 1) : g.kind === "edge" ? 3 : g.kind === "long" ? 4 : 5, g.first, g.last + 1);
   return s;
+}
+
+/** 3D 창 경고 문구. 현재 프레임 상태(0~5)별로 정확하게. */
+export function poseNotice(status: number): { text: string; level: "ok" | "info" | "bad" } | null {
+  switch (status) {
+    case 1:
+      return { text: "이 시점은 보간된 포즈입니다 (앞뒤 검출을 이어 계산)", level: "info" };
+    case 2:
+      return { text: "이 시점은 길게 보간된 포즈입니다 · 신뢰 낮음", level: "info" };
+    case 3:
+      return { text: "경계 누락 · 구간 맨 앞/뒤에서 손이 안 보여 가장 가까운 검출 포즈를 유지합니다", level: "info" };
+    case 4:
+      return { text: "보간 한도를 넘은 누락 · 직전 포즈를 유지합니다", level: "bad" };
+    case 5:
+      return { text: "이 구간에서는 손이 검출되지 않아 포즈가 없습니다", level: "bad" };
+    default:
+      return null;
+  }
 }
 
 // ---------- 오류 문구 ----------
@@ -350,7 +416,7 @@ export function reportLines(r: ExportReport | null): string[] {
       `손이 없던 ${g.missing}프레임(프레임 ${where})을 ${g.mode === "rest" ? "기준 자세로 채웠습니다" : "직전 자세 유지로 채웠습니다"}${g.auto ? " (자동 처리)" : ""}.`,
     );
   }
-  if (g.interpolated > 0) out.push(`80ms 이하 누락 ${g.interpolated}개 표본을 보간했습니다.`);
+  if (g.interpolated > 0) out.push(`누락 ${g.interpolated}개 표본을 앞뒤 검출로 보간했습니다.`);
   if (r.arm) {
     out.push("팔 위치는 영상에서 추정한 값입니다.");
     if (r.arm.limited_frames > 0) out.push(`팔 도달 범위·관절 한계로 ${r.arm.limited_frames}개 프레임의 손목 위치를 제한했습니다.`);

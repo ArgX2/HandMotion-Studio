@@ -172,7 +172,7 @@ def test_T02(client):
 
 
 def test_T06(client):
-    clip = seed(30, [3, 4, 5, *range(10, 22)])
+    clip = dict(seed(30, [3, 4, 5, *range(10, 22)]), gap_limit_ms=80)
     res = client.post("/api/axes", json=clip).json()
     assert res["interpolated"] == 3 and sum(f["missing"] for f in res["frames"]) == 12
     assert not s.raw(clip["video"], 3, 3)["frames"][0]["hands"]
@@ -384,7 +384,9 @@ def relabel(sides, near=0.5, far=None):
 
 
 def test_flipped_labels_are_one_hand(client):
-    clip = dict(seed(), start=120, end=239, selected=["index1"], side="Left")
+    clip = dict(
+        seed(), start=120, end=239, selected=["index1"], side="Left", gap_limit_ms=80
+    )
     relabel(lambda i: "Right" if 140 <= i < 150 or i == 200 else "Left")
     res = client.post("/api/axes", json=clip).json()
     assert not any("Missing" in w for w in res["warnings"])
@@ -395,7 +397,9 @@ def test_flipped_labels_are_one_hand(client):
 
 
 def test_flip_rejects_discontinuous_hand(client):
-    clip = dict(seed(), start=120, end=239, selected=["index1"], side="Left")
+    clip = dict(
+        seed(), start=120, end=239, selected=["index1"], side="Left", gap_limit_ms=80
+    )
     relabel(lambda i: "Right" if 140 <= i < 150 else "Left", far=set(range(140, 150)))
     res = client.post("/api/axes", json=clip).json()
     assert any(f["missing"] for f in res["frames"])
@@ -537,3 +541,32 @@ def test_exported_rig_output_adds_only_finger_tracks(client):
         "/api/map", json={"rig": up["id"], "mapping": {}, "locked": [], "side": "Left"}
     ).json()
     assert left["errors"] == {} and left["mapping"]["wrist"] != up["mapping"]["wrist"]
+
+
+def test_follow_uses_hand_far_from_stale_reference():
+    import follow
+
+    def hand(side, x):
+        return {"side": side, "score": 0.9, "image": [[x, 0.5, 0]]}
+
+    frames = [{"frame": 0, "hands": [hand("Right", 0.1)]}] + [
+        {"frame": i, "hands": [hand("Left", 0.9)]} for i in range(1, 12)
+    ]
+    chosen = follow.pick(frames, "Right")
+    assert chosen[1] is None  # sudden jump next to a fresh reference: a different hand
+    assert all(chosen[i] for i in range(8, 12))  # reference too old to rule it out
+    lead = [{"frame": i, "hands": [hand("Left", 0.9)]} for i in range(10)] + [
+        {"frame": 10, "hands": [hand("Right", 0.1)]}
+    ]
+    assert follow.pick(lead, "Right")[0] is not None
+
+
+def test_default_clip_bridges_long_gaps_and_holds_edges(client):
+    clip = seed(60, [*range(10), *range(20, 40), *range(55, 60)])
+    res = client.post("/api/axes", json=clip).json()
+    assert not any(f["missing"] for f in res["frames"])
+    assert res["interpolated"] > 0 and res["uncertain"] > 0 and res["held"] > 0
+    out = client.post("/api/glb", json=clip)
+    assert out.is_success, out.text
+    report = json.loads(out.headers["x-handmotion-report"])
+    assert report["gaps"]["missing"] == 0

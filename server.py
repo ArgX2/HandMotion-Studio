@@ -523,7 +523,8 @@ class Clip(Span):
     fbx_preset: Literal["default", "ue5"] = "default"
     outliers: float = Field(default=0.5, ge=0, le=1)
     denoise: float = Field(default=0.4, ge=0, le=1)
-    gap_limit_ms: int = Field(default=80, ge=0, le=2000)
+    gap_limit_ms: int = Field(default=2000, ge=0, le=2000)
+    edge_hold: bool = True
 
 
 def poses(clip, r):
@@ -767,9 +768,36 @@ def projects():
     return sorted(p.stem[8:] for p in (DATA / "projects").glob("project-*.json"))
 
 
+def build_info():
+    import subprocess
+
+    def git(*args):
+        try:
+            return subprocess.run(
+                ["git", *args],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    return {
+        "sha": git("rev-parse", "--short", "HEAD") or "unknown",
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "folder": str(ROOT),
+        "backend_default": "auto",
+    }
+
+
+BUILD = build_info()
+
+
 @app.get("/api/health")
 def health():
-    return {"ok": MODEL.is_file()}
+    return {"ok": MODEL.is_file(), **BUILD}
 
 
 dist = ROOT / "frontend" / "dist"
