@@ -33,7 +33,7 @@ Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\s
 
 ## 검증
 
-`.\start.cmd test`로 13개 시험을 수행합니다. Starlette TestClient의 httpx 지원 중단 예정 경고가 발생합니다. Blender 검사는 아래처럼 실행합니다. sample.py는 기존 sample.glb를 덮어쓰지 않습니다.
+`.\start.cmd test`로 14개 시험을 수행합니다. Starlette TestClient의 httpx 지원 중단 예정 경고가 발생합니다. Blender 검사는 아래처럼 실행합니다. sample.py는 기존 sample.glb를 덮어쓰지 않습니다.
 
 ```powershell
 .venv\Scripts\python sample.py
@@ -53,9 +53,15 @@ Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\s
 |T10 합성 자료 통과|4초 중 2초간 검지 세 본 합성. Blender 5.1.2에서 241개 시점 비교 시 비선택 본 로컬 행렬 차이 0, 검지 구간 밖 최대 각도 차이 0.00695도, 구간 내 미리보기 대비 최대 0.000014도. 실제 팔 클립 추가 검증 필요|
 |T11 백엔드 통과|네트워크 권한 없는 Windows AppContainer 두 프로세스에서 실제 MediaPipe 분석, 취소·재시작, 캐시와 프로젝트 보존 및 JSON·GLB 출력 확인. 웹 브라우저와 실제 동작 품질은 시험 범위 밖|
 
+### Windows 루프백 HTTP 통합 시험
+
+아래 T11 사진과 설치를 준비한 후 `.venv\Scripts\python http_check.py`를 실행합니다. 임시 폴더에서 `start.cmd server`를 두 번 실행하며 프로세스별 UVICORN_PORT로 빈 루프백 포트를 지정합니다. 기본 앱 포트는 8000입니다. 시험 서버의 데이터와 프로세스는 종료 시 정리됩니다.
+
+60fps H.264 MP4의 120~239번 프레임을 실제 MediaPipe로 분석합니다. HTTP 파일 부분 요청, 편집기 출처의 CORS 사전 요청, 합성 스킨 GLB에서 이름을 바꾼 검지 본의 수동 연결과 잠금, 24·30·60fps 출력 수, 검지 세 마디 GLB를 검사합니다. 편집기 형식으로 저장한 프로젝트를 새 서버에서 불러와 120프레임 캐시, 원본, 축 데이터와 GLB 바이트 일치를 비교합니다. 정지 사진을 반복한 영상으로 API 계약을 확인하는 시험이며 브라우저 렌더링과 실제 굽힘 품질은 별도 검증이 필요합니다.
+
 ### T11 오프라인 회귀 시험
 
-기본 13개 시험과 별도로 실행합니다. 먼저 온라인에서 `.\start.cmd test`로 의존성과 모델을 설치하고 아래 두 명령으로 [MediaPipe 공개 시험 사진](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg)을 준비합니다. 사진과 생성 영상은 저장소에 포함하지 않습니다.
+기본 시험과 별도로 실행합니다. 먼저 온라인에서 `.\start.cmd test`로 의존성과 모델을 설치하고 아래 두 명령으로 [MediaPipe 공개 시험 사진](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg)을 준비합니다. 사진과 생성 영상은 저장소에 포함하지 않습니다.
 
 ```powershell
 New-Item -ItemType Directory -Force .data

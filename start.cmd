@@ -24,8 +24,12 @@ if exist frontend\package.json if not exist frontend\dist\index.html (
   call npm run build || goto fail
   popd
 )
-if /i not "%~1"=="server" set "HANDMOTION_OPEN=1"
-.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000
+set "HANDMOTION_OPEN="
+if /i not "%~1"=="server" (
+  set "HANDMOTION_OPEN=1"
+  set "UVICORN_PORT=8000"
+)
+.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1
 exit /b
 :fail
 echo Installation or checksum failed. Check Python 3.13, network and hand.task.

@@ -250,3 +250,27 @@ def test_overlay(client):
         frames = list(src.decode(video=0))
         assert len(frames) == 4
         assert frames[-1].to_ndarray(format="rgb24")[60:69, 12:105, 1].mean() > 75
+
+
+def test_editor_cross_site_origin(client):
+    headers = {
+        "Origin": "http://localhost:5173",
+        "Sec-Fetch-Site": "cross-site",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+    }
+    response = client.options("/api/track", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == headers["Origin"]
+    assert client.get("/api/projects", headers=headers).is_success
+    for origin in ["null", "https://example.org", "http://localhost:51730", None]:
+        denied = headers.copy()
+        if origin is None:
+            del denied["Origin"]
+        else:
+            denied["Origin"] = origin
+        assert (
+            client.put("/api/projects/denied", headers=denied, json={}).status_code
+            == 403
+        )
+    assert client.get("/api/projects").json() == []

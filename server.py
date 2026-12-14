@@ -43,7 +43,7 @@ app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
 origins = [
     f"http://{host}:{port}"
     for host in ("localhost", "127.0.0.1")
-    for port in (5173, 8000)
+    for port in {5173, 8000, int(os.environ.get("UVICORN_PORT", "8000"))}
 ]
 app.add_middleware(
     CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"]
@@ -55,9 +55,11 @@ app.add_middleware(
 
 @app.middleware("http")
 async def local(request: Request, call_next):
-    if (
-        request.headers.get("origin") not in [None, *origins]
-        or request.headers.get("sec-fetch-site") == "cross-site"
+    # localhost and 127.0.0.1 are distinct browser sites. Permit a cross-site
+    # preflight only when it names an explicitly allowed local editor origin.
+    origin = request.headers.get("origin")
+    if origin not in origins and (
+        origin is not None or request.headers.get("sec-fetch-site") == "cross-site"
     ):
         return JSONResponse({"detail": "Local clients only"}, 403)
     return await call_next(request)
