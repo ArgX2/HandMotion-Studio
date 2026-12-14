@@ -52,6 +52,8 @@ export interface ArmRow {
   id: number | null;
   candidates: number[];
   ambiguous: boolean;
+  /** 후보가 여러 개일 때 상완 아래에 있는 본(자동 추천). */
+  suggested?: number | null;
 }
 export interface RigStructure {
   hand_under_arm: boolean;
@@ -65,7 +67,25 @@ export interface RigMeta {
   ambiguous?: Record<string, number[]>;
   structure?: RigStructure;
 }
+/** 서버가 돌려주는 구조화된 문제 설명(오류 코드는 API.md 참고). */
+export interface Issue {
+  code: string;
+  message: string;
+  where?: string;
+  fix?: string;
+  fallback?: "numeric" | "standard" | "exclude" | "fingers_only" | "convert" | "glb" | "hold" | string;
+  data?: Record<string, unknown>;
+}
+export interface RigValidation {
+  ok: boolean;
+  errors: Issue[];
+  warnings: Issue[];
+  info: Record<string, number>;
+}
 export interface RigInfo extends RigMeta {
+  validation?: RigValidation;
+  source?: "glb" | "fbx";
+  conversion?: Record<string, unknown>;
   id: string;
   animations?: RigAnimation[];
   url: string;
@@ -89,7 +109,20 @@ export interface CompositeTrack {
   times: number[];
   rotations: number[][];
 }
+export interface ArmOptions {
+  enabled: boolean;
+  /** 0~1: 영상에서 추정한 손목 이동을 얼마나 반영할지 */
+  strength?: number;
+  shoulder?: number;
+  /** 모호한 전완 중 팔 체인에 쓸 본(노드 번호) */
+  forearm?: number | null;
+  skip?: ("clavicle" | "deltoid")[];
+}
+export type FbxPreset = "default" | "ue5";
 export interface Clip {
+  arm?: ArmOptions;
+  strict?: boolean;
+  fbx_preset?: FbxPreset;
   swaps?: [number, number][];
   any_hand?: boolean;
   composite?: Composite;
@@ -111,7 +144,35 @@ export interface AxesFrame {
   missing?: boolean;
   interpolated?: boolean;
 }
+export interface ArmFrame {
+  q: number[][];
+  t: number[] | null;
+}
+export interface ArmResult {
+  nodes: { node: number; role: string }[];
+  translation_node: number | null;
+  frames: (ArmFrame | null)[];
+  limited: number;
+  estimated: boolean;
+  alignment: { hand_under_arm: boolean; aligned: boolean; branch_root_name: string | null; tip_to_wrist_gap: number | null };
+}
+export interface ExportReport {
+  ok: boolean;
+  gaps: { frames: number; missing: number; ranges: [number, number][]; mode: "hold" | "rest"; auto: boolean; interpolated: number };
+  warnings: string[];
+  checked: { channels: number; keyframes: number; duration: number };
+  arm: { limited_frames: number; max_reach_error: number; estimated: boolean } | null;
+  fbx?: { preset: string; bytes: number };
+}
+export interface Capabilities {
+  blender: { available: boolean; version: string | null; install: string };
+  fbx_import: boolean;
+  fbx_export: boolean;
+  fbx_presets: FbxPreset[];
+  limits: { rig_mb: number; video_mb: number; bones: number };
+}
 export interface AxesResult {
+  arm?: ArmResult;
   duration: number;
   fps: number;
   count: number;
@@ -125,11 +186,30 @@ export interface AxesResult {
 export class ApiError extends Error {
   status: number;
   detail: unknown;
+  issue: Issue | null;
   constructor(status: number, detail: unknown) {
-    super(formatDetail(detail));
+    const issue = asIssue(detail);
+    super(issue ? issueText(issue) : formatDetail(detail));
     this.status = status;
     this.detail = detail;
+    this.issue = issue;
   }
+}
+
+export function asIssue(detail: unknown): Issue | null {
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const d = detail as Record<string, unknown>;
+    if (typeof d.code === "string" && typeof d.message === "string") return d as unknown as Issue;
+  }
+  return null;
+}
+
+/** 문제 한 건을 화면용 한국어 문장으로: 무엇이 · 어디서 · 어떻게 고칠지. */
+export function issueText(i: Issue): string {
+  const parts = [i.message];
+  if (i.where) parts.push(`위치: ${i.where}`);
+  if (i.fix) parts.push(`해결: ${i.fix}`);
+  return parts.join(" · ");
 }
 
 export function formatDetail(detail: unknown): string {
@@ -153,13 +233,20 @@ async function request(path: string, init?: RequestInit): Promise<Response> {
     throw new ApiError(0, "로컬 서버에 연결할 수 없습니다. 서버(127.0.0.1:8000)가 실행 중인지 확인하세요.");
   }
   if (!res.ok) {
-    let detail: unknown = res.statusText;
+    let detail: unknown = null;
     try {
       const body = await res.json();
       detail = body && "detail" in body ? body.detail : body;
     } catch {
-      /* 본문이 JSON 이 아님 */
+      /* 본문이 JSON 이 아님: 스택트레이스·HTML 을 화면에 내보내지 않는다 */
     }
+    if (detail == null || (res.status >= 500 && !asIssue(detail)))
+      detail = {
+        code: "SERVER_ERROR",
+        message: `서버가 요청을 처리하지 못했습니다 (HTTP ${res.status}).`,
+        fix: "잠시 후 다시 시도하세요. 반복되면 수치 모드(JSON)로 저장할 수 있습니다.",
+        fallback: "numeric",
+      } satisfies Issue;
     throw new ApiError(res.status, detail);
   }
   return res;
@@ -198,8 +285,24 @@ export const mapRig = async (
 
 export const computeAxes = async (clip: Clip): Promise<AxesResult> =>
   (await request("/axes", json(clip))).json();
-export const buildFbx = async (clip: Clip): Promise<Blob> => (await request("/fbx", json(clip))).blob();
-export const buildGlb = async (clip: Clip): Promise<Blob> => (await request("/glb", json(clip))).blob();
+export interface BuiltFile {
+  blob: Blob;
+  report: ExportReport | null;
+}
+async function built(path: string, clip: Clip): Promise<BuiltFile> {
+  const res = await request(path, json(clip));
+  let report: ExportReport | null = null;
+  try {
+    const raw = res.headers.get("X-HandMotion-Report");
+    report = raw ? (JSON.parse(raw) as ExportReport) : null;
+  } catch {
+    report = null;
+  }
+  return { blob: await res.blob(), report };
+}
+export const buildFbx = (clip: Clip) => built("/fbx", clip);
+export const buildGlb = (clip: Clip) => built("/glb", clip);
+export const getCapabilities = async (): Promise<Capabilities> => (await request("/capabilities")).json();
 
 export const saveProject = async (id: string, state: Record<string, unknown>): Promise<void> => {
   await request(`/projects/${id}`, {

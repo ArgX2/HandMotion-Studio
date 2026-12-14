@@ -589,6 +589,8 @@ def poses(clip, r):
             )
         ) from e
     size = clip.meta() if clip.arm.enabled else None
+    if size and not (size.get("width") and size.get("height")):
+        size = None
     for row in frames:
         p = points(row)
         if size:
@@ -612,7 +614,7 @@ def preview(clip: Clip):
 
 def arm_plan(clip, r, m):
     side = "Right" if clip.rig == "standard" else clip.side
-    return armrig.ArmPlan(r, m, side, clip.arm.forearm)
+    return armrig.ArmPlan(r, m, side, clip.arm.forearm, clip.arm.skip)
 
 
 def calculate(clip, r, doc, blob, with_arm=False):

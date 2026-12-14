@@ -225,3 +225,67 @@ describe("arm structure text", () => {
     expect(armLabel("upperarm")).toBe("상완");
   });
 });
+
+import { ApiError, asIssue, issueText } from "./api";
+import { armFrameAt, describeError, fallbackActions, reportLines, rolesOnNodes } from "./logic";
+
+describe("오류 대비", () => {
+  const issue = { code: "GLB_TRUNCATED", message: "GLB 파일이 잘렸습니다.", where: "GLB 파일 구조", fix: "다시 내보내세요.", fallback: "standard" };
+  it("구조화된 오류는 무엇·어디·해결 순으로 보인다", () => {
+    expect(asIssue(issue)?.code).toBe("GLB_TRUNCATED");
+    expect(issueText(issue)).toBe("GLB 파일이 잘렸습니다. · 위치: GLB 파일 구조 · 해결: 다시 내보내세요.");
+    const e = new ApiError(422, issue);
+    expect(e.issue?.code).toBe("GLB_TRUNCATED");
+    expect(describeError(e)).toContain("해결:");
+  });
+  it("옛 형식(문자열·역할별 객체)도 그대로 처리한다", () => {
+    expect(new ApiError(422, "Invalid inclusive range").message).toBe("Invalid inclusive range");
+    expect(new ApiError(422, { index1: "Duplicate target" }).message).toBe("index1: Duplicate target");
+    expect(asIssue({ index1: "x" })).toBeNull();
+  });
+  it("알 수 없는 값도 한국어 안내로 바꾼다", () => {
+    expect(describeError(undefined)).toContain("알 수 없는 오류");
+    expect(describeError("x")).toContain("알 수 없는 오류");
+  });
+  it("대체 경로는 버튼으로 줄 수 있는 것만 낸다", () => {
+    expect(fallbackActions({ fallback: "standard" })).toEqual(["standard", "numeric"]);
+    expect(fallbackActions({ fallback: "numeric" })).toEqual(["numeric", "standard"]);
+    expect(fallbackActions({ fallback: "exclude" })).toEqual(["exclude"]);
+    expect(fallbackActions({ fallback: "convert" })).toEqual([]);
+    expect(fallbackActions({})).toEqual([]);
+  });
+  it("중복 본 제외 대상 역할을 찾는다", () => {
+    expect(rolesOnNodes({ wrist: 3, index1: 7, index2: 8 }, [7, 9])).toEqual(["index1"]);
+  });
+});
+
+describe("팔 자세·출력 보고", () => {
+  const arm = {
+    nodes: [{ node: 3, role: "upperarm" }],
+    translation_node: null,
+    frames: [{ q: [[0, 0, 0, 1]], t: null }, null, null],
+    limited: 0,
+    estimated: true,
+    alignment: { hand_under_arm: false, aligned: true, branch_root_name: null, tip_to_wrist_gap: 0 },
+  };
+  it("누락 프레임은 직전 팔 자세를 쓴다", () => {
+    expect(armFrameAt(arm, 2)).toBe(arm.frames[0]);
+    expect(armFrameAt(arm, 0)).toBe(arm.frames[0]);
+    expect(armFrameAt(undefined, 0)).toBeNull();
+  });
+  it("자동 처리 내용을 문장으로 요약한다", () => {
+    const lines = reportLines({
+      ok: true,
+      gaps: { frames: 120, missing: 12, ranges: [[10, 21]], mode: "hold", auto: true, interpolated: 3 },
+      warnings: [],
+      checked: { channels: 20, keyframes: 121, duration: 2 },
+      arm: { limited_frames: 4, max_reach_error: 0.1, estimated: true },
+    });
+    expect(lines[0]).toContain("12프레임");
+    expect(lines[0]).toContain("10~21");
+    expect(lines[0]).toContain("자동 처리");
+    expect(lines.some((l) => l.includes("추정"))).toBe(true);
+    expect(lines.some((l) => l.includes("4개 프레임"))).toBe(true);
+    expect(reportLines(null)).toEqual([]);
+  });
+});

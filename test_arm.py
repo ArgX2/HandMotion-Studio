@@ -316,3 +316,14 @@ def test_arm_gap_is_held_and_reported(client):
     base = rig.Rig(arm_rig("R"))
     index = next(i for i, n in enumerate(base.nodes) if n["name"].startswith("hand.R"))
     assert np.allclose(pos[30][hand_name], base.world[index][:3, 3], atol=1e-6)
+
+
+def test_skipped_shoulder_bones_stay_out_of_the_chain():
+    doc = arm_rig("R")
+    r = rig.Rig(doc)
+    plan = armrig.ArmPlan(r, r.auto("Right"), "Right", skip=("clavicle", "deltoid"))
+    assert plan.roles()[:2] == ["upperarm", "forearm"]
+    plan.share = 0.35
+    q, _t, _tip, _limited = plan.solve(plan.w + [-0.05, 0.05, 0.02])
+    names = {doc["nodes"][n]["name"][:5] for n in q}
+    assert "clavi" not in names and "delto" not in names

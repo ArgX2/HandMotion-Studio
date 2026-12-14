@@ -13,6 +13,7 @@ track so it stays glued to the wrist the IK reached.
 """
 
 import math
+from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
@@ -37,6 +38,7 @@ class ArmOptions(BaseModel):
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
     shoulder: float = Field(default=0.35, ge=0, le=1, allow_inf_nan=False)
     forearm: int | None = None
+    skip: list[Literal["clavicle", "deltoid"]] = []
 
 
 def estimate(hand, width, height):
@@ -114,7 +116,7 @@ def reach(l1, l2, angle):
 class ArmPlan:
     """Rest-pose analysis of one side's arm and how the hand is attached to it."""
 
-    def __init__(self, r, mapping, side, forearm=None):
+    def __init__(self, r, mapping, side, forearm=None, skip=()):
         self.r = r
         self.side = side
         self.share = 0.0
@@ -155,7 +157,7 @@ class ArmPlan:
         self.ids = {
             role: rows[role]["id"]
             for role in ("clavicle", "deltoid")
-            if rows[role]["id"] is not None
+            if rows[role]["id"] is not None and role not in skip
         }
         self.ids["upperarm"] = up["id"]
         self.ids["forearm"] = fore_id

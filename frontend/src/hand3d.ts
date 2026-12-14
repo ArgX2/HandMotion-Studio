@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { CompositeTrack, RigNode } from "./api";
+import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 
 export interface Layers3D {
   mesh: boolean;
@@ -32,6 +32,8 @@ export class Hand3D {
   private bones: THREE.InstancedMesh | null = null;
   private knuckles: THREE.InstancedMesh | null = null;
   private roleOf = new Map<number, string>();
+  /** 팔 추적이 마지막으로 움직인 노드: 다음 자세 전에 기준 자세로 되돌린다. */
+  private armDriven = new Set<number>();
   private highlight: string | null = null;
   private selected = new Set<string>();
   private center = new THREE.Vector3();
@@ -88,6 +90,7 @@ export class Hand3D {
     this.restScale.clear();
     this.mixer = null;
     this.baseIndex = null;
+    this.armDriven.clear();
     const gltf = await new GLTFLoader().loadAsync(url);
     if (this.disposed) return;
     this.root = gltf.scene;
@@ -152,8 +155,29 @@ export class Hand3D {
   }
 
   /** 역할 → [x,y,z,w] 로컬 회전. null 이면 기준 자세로 복귀. */
-  setPose(rotations: Record<string, number[]> | null, mapping: Record<string, number>) {
+  setPose(
+    rotations: Record<string, number[]> | null,
+    mapping: Record<string, number>,
+    arm?: { info: ArmResult; frame: ArmFrame | null } | null,
+  ) {
     if (this.baseIndex != null) this.stopBase();
+    this.restoreArm();
+    if (arm?.frame) {
+      arm.info.nodes.forEach((n, i) => {
+        const o = this.objs.get(n.node);
+        const q = arm.frame!.q[i];
+        if (o && q?.length === 4) {
+          o.quaternion.set(q[0], q[1], q[2], q[3]);
+          this.armDriven.add(n.node);
+        }
+      });
+      const tn = arm.info.translation_node;
+      const o = tn != null ? this.objs.get(tn) : null;
+      if (o && arm.frame.t) {
+        o.position.set(arm.frame.t[0], arm.frame.t[1], arm.frame.t[2]);
+        this.armDriven.add(tn!);
+      }
+    }
     if (rotations)
       for (const [role, q] of Object.entries(rotations)) {
         const o = this.objs.get(mapping[role]);
@@ -162,8 +186,19 @@ export class Hand3D {
     this.refreshGeometry();
   }
 
+  private restoreArm() {
+    for (const id of this.armDriven) {
+      const o = this.objs.get(id);
+      if (!o) continue;
+      o.quaternion.copy(this.rest.get(id)!);
+      o.position.copy(this.restPos.get(id)!);
+    }
+    this.armDriven.clear();
+  }
+
   resetPose() {
     this.stopBase();
+    this.restoreArm();
     this.refreshGeometry();
   }
 

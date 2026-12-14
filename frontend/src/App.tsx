@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
-import type { AxesResult, Fps, GapPolicy, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
+import type { AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
 import { Hand3D } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import type { Swaps } from "./logic";
 import {
+  ARM_ESTIMATE_NOTE,
+  armFrameAt,
+  describeError,
+  fallbackActions,
+  reportLines,
+  rolesOnNodes,
   FINGER_KO,
   ROLES,
   analyzeGaps,
@@ -46,6 +52,13 @@ interface Settings {
   swaps: Swaps;
   anyHand: boolean;
   composite: Required<api.Composite> | null;
+  /** 손목 위치를 따라 어깨부터 팔을 움직일지와 반영 강도(0~1). */
+  arm: { enabled: boolean; strength: number };
+  /** 모호한 전완 중 팔 체인으로 쓸 본. null 이면 서버 추천(상완 아래). */
+  armForearm: number | null;
+  armSkip: ("clavicle" | "deltoid")[];
+  strict: boolean;
+  fbxPreset: FbxPreset;
 }
 const DEFAULTS: Settings = {
   start: 0,
@@ -59,6 +72,11 @@ const DEFAULTS: Settings = {
   swaps: [],
   anyHand: true,
   composite: null,
+  arm: { enabled: false, strength: 1 },
+  armForearm: null,
+  armSkip: [],
+  strict: false,
+  fbxPreset: "default",
 };
 type Mode = "numeric" | "standard" | "custom";
 
@@ -118,7 +136,7 @@ function useHistory(initial: Settings) {
   return { s: h.present, update, undo, redo, reset, canUndo: h.past.length > 0, canRedo: h.future.length > 0 };
 }
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = describeError;
 
 export function App() {
   const { s, update, undo, redo, reset, canUndo, canRedo } = useHistory(DEFAULTS);
@@ -136,8 +154,10 @@ export function App() {
   const [rig, setRig] = useState<RigInfo | null>(null);
   const [mapping, setMapping] = useState<Record<string, number>>({});
   const [rigMeta, setRigMeta] = useState<api.RigMeta>({});
-  const [armPick, setArmPick] = useState<Record<string, number>>({});
-  const [armOff, setArmOff] = useState<string[]>([]);
+  const [caps, setCaps] = useState<Capabilities | null>(null);
+  const [report, setReport] = useState<ExportReport | null>(null);
+  const [rigIssue, setRigIssue] = useState<Issue | null>(null);
+  const [rigWarnings, setRigWarnings] = useState<Issue[]>([]);
   const [mapErrors, setMapErrors] = useState<Record<string, string>>({});
   const [locked, setLocked] = useState<string[]>([]);
   const [excluded, setExcluded] = useState<string[]>([]);
@@ -171,6 +191,13 @@ export function App() {
   const frame = video ? frameAt(times, time) : 0;
   const effMapping = useMemo(() => applyExclusions(mapping, excluded), [mapping, excluded]);
   const selected = useMemo(() => s.selected.filter((r) => !excluded.includes(r)), [s.selected, excluded]);
+  // 팔 추적이 가능한 리그: 상완과 전완(추천 포함)이 있고 손목이 매핑된 모델.
+  const armCapable = useMemo(() => {
+    const up = rigMeta.arm?.find((a) => a.role === "upperarm")?.id;
+    const fore = rigMeta.arm?.find((a) => a.role === "forearm");
+    return rig?.id !== "standard" && mode !== "numeric" && up != null && (fore?.id != null || fore?.suggested != null || s.armForearm != null) && "wrist" in effMapping;
+  }, [rig, rigMeta.arm, mode, effMapping, s.armForearm]);
+  const armOn = s.arm.enabled && armCapable && !s.composite;
 
   const rawAll = useMemo(
     () => (rawSrc && s.anyHand ? { ...rawSrc, frames: followSingleHand(rawSrc.frames, s.side, s.swaps) } : rawSrc),
@@ -201,7 +228,15 @@ export function App() {
     setAxes(null);
     setRawAxes(null);
     setTime(v.times[0] ?? 0);
-    reset(settings ?? { ...DEFAULTS, end: Math.min(v.times.length - 1, Math.round(v.fps * 2) - 1) });
+    reset(
+      settings ?? {
+        ...DEFAULTS,
+        arm: s.arm,
+        armForearm: s.armForearm,
+        armSkip: s.armSkip,
+        end: Math.min(v.times.length - 1, Math.round(v.fps * 2) - 1),
+      },
+    );
   };
   const openVideo = async (file: File) => {
     setBusy("영상 분석 중 (프레임 시각 읽기)…");
@@ -267,25 +302,37 @@ export function App() {
       setRig(r);
       setLocked([]);
       setExcluded([]);
-      setArmPick({});
-      setArmOff([]);
+      setRigIssue(null);
+      setRigWarnings(r.validation?.warnings ?? []);
       setMapping(r.mapping);
       await remap(r.id, r.mapping, [], side);
+      // 어깨부터 이어진 팔이 있는 리그는 팔 추적을 기본으로 켠다(끌 수 있음).
+      const up = r.arm?.find((a) => a.role === "upperarm")?.id;
+      const fore = r.arm?.find((a) => a.role === "forearm");
+      update({
+        arm: { enabled: r.id !== "standard" && up != null && (fore?.id != null || fore?.suggested != null), strength: 1 },
+        armForearm: null,
+        armSkip: [],
+      });
     },
-    [remap],
+    [remap, update],
   );
   useEffect(() => {
     api.getRig("standard").then((r) => adoptRig(r, "Right")).catch((e) => setRigError(errText(e)));
     api.listProjects().then(setProjects).catch(() => undefined);
+    api.getCapabilities().then(setCaps).catch(() => undefined);
   }, [adoptRig]);
 
   const openRig = async (file: File) => {
-    setBusy("모델 검사 중…");
+    setBusy(file.name.toLowerCase().endsWith(".fbx") ? "FBX 읽는 중… (Blender 변환)" : "모델 검사 중…");
+    setRigIssue(null);
     try {
       await adoptRig(await api.uploadRig(file), s.side);
       setMode("custom");
+      setRigError(null);
     } catch (e) {
       setRigError(errText(e));
+      setRigIssue(e instanceof api.ApiError ? e.issue : null);
     } finally {
       setBusy(null);
     }
@@ -367,9 +414,20 @@ export function App() {
         ...(s.swaps.length ? { swaps: s.swaps } : {}),
         ...(s.anyHand ? { any_hand: true } : {}),
         ...(withComposite && s.composite && mode !== "numeric" ? { composite: s.composite } : {}),
+        ...(armOn
+          ? {
+              arm: {
+                enabled: true,
+                strength: s.arm.strength,
+                ...(s.armForearm != null ? { forearm: s.armForearm } : {}),
+                ...(s.armSkip.length ? { skip: s.armSkip } : {}),
+              },
+            }
+          : {}),
+        ...(s.strict ? { strict: true } : {}),
       };
     },
-    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.composite, mode, effMapping, selected],
+    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.composite, s.strict, s.arm.strength, s.armForearm, s.armSkip, armOn, mode, effMapping, selected],
   );
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -412,15 +470,19 @@ export function App() {
     while (i > 0 && !shown.frames[i]?.rotations) i--;
     return { rot: shown.frames[i]?.rotations ?? null, missing };
   }, [shown, axesIndex]);
+  const armPose = useMemo(
+    () => (armOn && shown?.arm ? { info: shown.arm, frame: armFrameAt(shown.arm, axesIndex) } : null),
+    [armOn, shown, axesIndex],
+  );
   const comp = compare === "corrected" ? axes?.composite : undefined;
   const compTime = comp && shown ? comp.insert + (shown.frames[axesIndex]?.time ?? 0) : 0;
   useEffect(() => {
     void rigReady.current.then(() => {
       if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
-      else if (poseInfo.rot) viewer.current?.setPose(poseInfo.rot, effMapping);
+      else if (poseInfo.rot) viewer.current?.setPose(poseInfo.rot, effMapping, armPose);
       else viewer.current?.resetPose();
     });
-  }, [poseInfo, effMapping, rig, comp, compTime]);
+  }, [poseInfo, effMapping, rig, comp, compTime, armPose]);
 
   // ---------- 재생 ----------
   useEffect(() => {
@@ -526,8 +588,8 @@ export function App() {
   if (mode === "numeric") glbBlockers.push("수치 모드에서는 GLB를 만들지 않습니다. 기본 손 또는 내 모델을 선택하세요.");
   if (!selRaw) glbBlockers.push("선택한 구간을 먼저 분석하세요.");
   if (!mappingOk) glbBlockers.push("본 매핑 오류가 있어 리그 출력이 차단됩니다. 오류 행을 교체하거나 제외하세요.");
-  if (stats?.unresolved && s.gap == null)
-    glbBlockers.push("남은 누락 구간의 처리 방식(이전 포즈 유지 · 기준 자세 혼합)을 먼저 확정하세요.");
+  if (stats?.unresolved && s.gap == null && s.strict)
+    glbBlockers.push("엄격 모드: 남은 누락 구간의 처리 방식(이전 포즈 유지 · 기준 자세 혼합)을 먼저 확정하세요.");
   const anim = rig?.animations?.find((x) => x.index === s.composite?.animation);
   if (s.composite && mode !== "numeric" && anim && !compositeFits(s.composite.insert, duration, anim.duration))
     glbBlockers.push(`합성 구간(삽입 ${s.composite.insert}초 + 길이 ${duration.toFixed(3)}초)이 기존 애니메이션 길이 ${anim.duration.toFixed(3)}초를 넘습니다.`);
@@ -557,13 +619,22 @@ export function App() {
     });
   const exportGlb = () =>
     busyGuard("GLB 만드는 중…", async () => {
-      saveBlob(await api.buildGlb(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps.glb`);
+      setReport(null);
+      const out = await api.buildGlb(clipBody(s.smoothing, s.gap)!);
+      saveBlob(out.blob, `${stem}_${s.fps}fps.glb`);
+      setReport(out.report);
+      setNotice("GLB를 저장했습니다. 아래 처리 내용을 확인하세요.");
     });
 
   const exportFbx = () =>
     busyGuard("FBX 만드는 중… (Blender 변환)", async () => {
-      saveBlob(await api.buildFbx(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps.fbx`);
+      setReport(null);
+      const out = await api.buildFbx({ ...clipBody(s.smoothing, s.gap)!, fbx_preset: s.fbxPreset });
+      saveBlob(out.blob, `${stem}_${s.fps}fps${s.fbxPreset === "ue5" ? "_ue5" : ""}.fbx`);
+      setReport(out.report);
+      setNotice("FBX를 저장했습니다. 아래 처리 내용을 확인하세요.");
     });
+  const fbxBlocked = caps ? !caps.blender.available : false;
 
   // ---------- 프로젝트 ----------
   const projectState = () => ({
@@ -748,10 +819,36 @@ export function App() {
             <button className={mode === "custom" ? "on" : ""} onClick={() => setMode("custom")} disabled={rig?.id === "standard"}>내 모델</button>
           </div>
           <label className="drop small">
-            내 GLB 모델 불러오기
-            <input type="file" accept=".glb" hidden onChange={(e) => e.target.files?.[0] && openRig(e.target.files[0])} />
+            내 GLB / FBX 모델 불러오기
+            <input type="file" accept=".glb,.fbx" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void openRig(f); }} />
           </label>
-          {rigError && <div className="error" role="alert">{rigError}</div>}
+          {caps && !caps.blender.available && (
+            <p className="warn" role="note">FBX 읽기·쓰기에는 <b>Blender 필요</b> — 이 PC에서 찾지 못했습니다. {caps.blender.install} GLB는 Blender 없이 사용할 수 있습니다.</p>
+          )}
+          {rigError && (
+            <div className="error" role="alert">
+              {rigError}
+              {rigIssue && fallbackActions(rigIssue).length > 0 && (
+                <div className="row wrap">
+                  {fallbackActions(rigIssue).includes("standard") && <button onClick={() => { setRigError(null); setRigIssue(null); void chooseMode("standard"); }}>기본 손 사용</button>}
+                  {fallbackActions(rigIssue).includes("numeric") && <button onClick={() => { setRigError(null); setRigIssue(null); void chooseMode("numeric"); }}>수치 모드(JSON)로 계속</button>}
+                </div>
+              )}
+            </div>
+          )}
+          {rigWarnings.length > 0 && rig?.id !== "standard" && (
+            <ul className="warn issues">
+              {rigWarnings.map((w) => (
+                <li key={w.code}>
+                  ⚠ {w.message} <span className="muted">{w.fix}</span>
+                  {w.fallback === "exclude" && Array.isArray(w.data?.exclude) && rolesOnNodes(effMapping, w.data.exclude as number[]).length > 0 && (
+                    <button onClick={() => rolesOnNodes(effMapping, w.data!.exclude as number[]).forEach(excludeRole)}>중복 본 자동 제외</button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {rig?.source === "fbx" && <p className="muted">FBX를 Blender로 읽어 본 계층을 그대로 가져왔습니다. 이후 매핑·출력은 GLB와 같습니다.</p>}
           {mode === "custom" && diagnosis === "no-bones" && (
             <div className="error" role="alert">
               이 모델에는 본(리그)이 없습니다. 본이 없는 메시는 매핑할 수 없습니다. 수치 모드 또는 기본 손을 선택하세요.
@@ -915,33 +1012,49 @@ export function App() {
                   <thead><tr><th>역할</th><th>본</th><th>상태</th><th /></tr></thead>
                   <tbody>
                     {rigMeta.arm.map((a) => {
-                      const off = armOff.includes(a.role);
-                      const id = armPick[a.role] ?? a.id ?? undefined;
+                      const skippable = a.role === "clavicle" || a.role === "deltoid";
+                      const off = skippable && s.armSkip.includes(a.role as "clavicle" | "deltoid");
+                      const id = a.role === "forearm" ? (s.armForearm ?? a.id ?? a.suggested ?? undefined) : (a.id ?? undefined);
                       return (
                         <tr key={a.role}>
                           <td>{armLabel(a.role)}</td>
                           <td>
-                            {off ? <span className="muted">제외됨</span> : (
-                              <select value={id ?? ""} onChange={(e) => setArmPick({ ...armPick, [a.role]: +e.target.value })}>
-                                <option value="" disabled>미연결</option>
-                                {(rig?.nodes ?? []).filter((n) => n.id === id || a.candidates.includes(n.id)).map((n) => (
-                                  <option key={n.id} value={n.id}>{n.path}{n.id === rigMeta.structure?.wrist_parent ? " (손 가지)" : ""}</option>
+                            {off ? <span className="muted">제외됨</span> : a.role === "forearm" && a.candidates.length > 1 ? (
+                              <select value={id ?? ""} onChange={(e) => update({ armForearm: +e.target.value })} title="팔꿈치에서 굽는 전완 본">
+                                <option value="" disabled>선택</option>
+                                {a.candidates.map((n) => (
+                                  <option key={n} value={n}>{nodesById.get(n)?.path}{n === a.suggested ? " (추천: 상완 아래)" : n === rigMeta.structure?.wrist_parent ? " (손 가지)" : ""}</option>
                                 ))}
                               </select>
-                            )}
+                            ) : <span className="mono">{id != null ? nodesById.get(id)?.name : "—"}</span>}
                           </td>
                           <td className="st">
-                            {off ? "– 제외" : id != null ? <span className="good">✓ 보존</span> : a.ambiguous ? <span className="bad">⚠ 모호 · 후보 {a.candidates.length}개 — 교체하거나 제외하세요</span> : <span className="muted">– 없음</span>}
+                            {off ? "– 제외" : id != null ? <span className="good">✓ {armOn ? "움직임" : "연결됨"}</span> : <span className="muted">– 없음</span>}
                           </td>
                           <td className="act">
-                            <button onClick={() => setArmOff(off ? armOff.filter((r) => r !== a.role) : [...armOff, a.role])}>{off ? "포함" : "제외"}</button>
+                            {skippable && a.candidates.length > 0 && (
+                              <button onClick={() => update({ armSkip: off ? s.armSkip.filter((r) => r !== a.role) : [...s.armSkip, a.role as "clavicle" | "deltoid"] })}>{off ? "포함" : "제외"}</button>
+                            )}
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
-                <p className="muted">팔·어깨 본은 손목 위치를 보존하기 위한 정보이며 출력에서 회전이 바뀌지 않습니다. 손목 회전을 팔에 적용하지 않습니다.</p>
+                {rigMeta.arm.find((a) => a.role === "forearm")?.candidates.length! > 1 && (
+                  <p className="muted">전완 후보가 둘입니다. 상완 아래의 본이 팔꿈치를 굽히고, 나머지(.001)는 손 가지로 손목 위치를 따라갑니다. 선택은 프로젝트에 저장되고 출력에 쓰입니다.</p>
+                )}
+                <label>
+                  <input type="checkbox" checked={s.arm.enabled} disabled={!armCapable} onChange={(e) => update({ arm: { ...s.arm, enabled: e.target.checked } })} />{" "}
+                  손목 위치를 따라 어깨부터 팔 움직이기 <b className="est">추정</b>
+                </label>
+                {!armCapable && <p className="warn">⚠ 상완·전완·손목 본이 모두 연결되어야 팔을 움직일 수 있습니다. 지금은 손가락만 출력하고 팔은 정지 자세를 유지합니다.</p>}
+                {s.composite && armCapable && <p className="warn">⚠ 기존 애니메이션과 합성 중에는 팔 추적을 쓰지 않습니다.</p>}
+                <label className="slider">팔 이동 반영 강도 {Math.round(s.arm.strength * 100)}%
+                  <input type="range" min={0} max={100} step={5} value={Math.round(s.arm.strength * 100)} disabled={!s.arm.enabled || !armCapable} onChange={(e) => update({ arm: { ...s.arm, strength: +e.target.value / 100 } }, "arm")} />
+                </label>
+                <p className="muted">{ARM_ESTIMATE_NOTE}</p>
+                <p className="muted">끄면(또는 0%) 팔·어깨는 정지 자세를 유지하고 손가락만 출력합니다.</p>
               </div>
             )}
           </section>
@@ -977,9 +1090,10 @@ export function App() {
           </div>
           <fieldset>
             <legend>남은 누락 처리 (80ms 초과·경계)</legend>
-            <label><input type="radio" name="gap" checked={s.gap == null} onChange={() => update({ gap: null })} /> 결측으로 둠 (GLB 출력 불가)</label>
+            <label><input type="radio" name="gap" checked={s.gap == null} onChange={() => update({ gap: null })} /> 자동(권장): 직전 포즈 유지로 채우고 처리 내용을 알려 줌</label>
             <label><input type="radio" name="gap" disabled={firstMissing} checked={s.gap === "hold"} onChange={() => update({ gap: "hold" })} /> 이전 포즈 유지{firstMissing && " — 첫 포즈가 누락되어 선택 불가"}</label>
             <label><input type="radio" name="gap" checked={s.gap === "rest"} onChange={() => update({ gap: "rest" })} /> 기준 자세로 혼합</label>
+            <label><input type="checkbox" checked={s.strict} onChange={(e) => update({ strict: e.target.checked })} /> 엄격 모드: 누락이 남으면 출력을 막음</label>
           </fieldset>
           <div className="fingers">
             <b>적용할 본</b>
@@ -1043,6 +1157,7 @@ export function App() {
             <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
             <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
             <dt>적용 본</dt><dd>{selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
+            <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지(손가락만)"}</dd>
             <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
             {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
             {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}
@@ -1054,9 +1169,24 @@ export function App() {
             <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
             <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
             <button className="primary" disabled={glbBlockers.length > 0} onClick={exportGlb}>애니메이션 GLB 저장</button>
-            <button disabled={glbBlockers.length > 0} onClick={exportFbx}>애니메이션 FBX 저장 (Blender 필요)</button>
+            <div className="row">
+              <button disabled={glbBlockers.length > 0 || fbxBlocked} onClick={exportFbx}>애니메이션 FBX 저장 (Blender 필요)</button>
+              <select value={s.fbxPreset} onChange={(e) => update({ fbxPreset: e.target.value as FbxPreset })} aria-label="FBX 축·단위" disabled={fbxBlocked}>
+                <option value="default">Y 위 · −Z 앞 (glTF 기준)</option>
+                <option value="ue5">Unreal Engine 5 (Z 위 · −Y 앞)</option>
+              </select>
+            </div>
+            {fbxBlocked && <p className="warn">FBX 저장에는 <b>Blender 필요</b>: {caps?.blender.install}</p>}
+            {caps?.blender.available && <p className="muted">FBX는 Blender {caps.blender.version ?? ""}로 변환합니다. 프레임율은 위 출력 FPS({s.fps}fps)입니다. 크기 단위는 FBX 단위 정보에 기록됩니다.</p>}
           </div>
           {glbBlockers.length > 0 && <ul className="muted blockers">{glbBlockers.map((b) => <li key={b}>{b}</li>)}</ul>}
+          {report && (
+            <div className="report" role="status">
+              <b>저장한 파일 처리 내용</b>
+              <ul>{reportLines(report).map((l, i) => <li key={i}>{l}</li>)}</ul>
+              {report.warnings.length > 0 && <ul className="warn">{report.warnings.map((w, i) => <li key={i}>⚠ {w}</li>)}</ul>}
+            </div>
+          )}
           <p className="muted">저장 위치: 브라우저 다운로드 폴더(같은 이름은 브라우저가 번호를 붙임). 원본 영상과 모델은 수정하지 않습니다.</p>
         </section>
       </aside>
