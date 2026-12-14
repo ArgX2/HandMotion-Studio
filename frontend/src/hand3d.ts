@@ -28,6 +28,9 @@ export class Hand3D {
     new THREE.BufferGeometry(),
     new THREE.PointsMaterial({ size: 9, sizeAttenuation: false, vertexColors: true }),
   );
+  private solidCap = 0;
+  private bones: THREE.InstancedMesh | null = null;
+  private knuckles: THREE.InstancedMesh | null = null;
   private roleOf = new Map<number, string>();
   private highlight: string | null = null;
   private selected = new Set<string>();
@@ -49,6 +52,7 @@ export class Hand3D {
     this.scene.add(sun);
     this.lines.frustumCulled = false;
     this.points.frustumCulled = false;
+    this.lines.visible = this.points.visible = false;
     this.scene.add(this.lines, this.points);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = false;
@@ -128,7 +132,8 @@ export class Hand3D {
     this.root?.traverse((o) => {
       if ((o as THREE.Mesh).isMesh) o.visible = l.mesh;
     });
-    this.lines.visible = this.points.visible = l.joints;
+    if (this.bones) this.bones.visible = l.joints;
+    if (this.knuckles) this.knuckles.visible = l.joints;
   }
 
   setCameraMode(fixed: boolean) {
@@ -243,6 +248,65 @@ export class Hand3D {
     };
     set(this.lines.geometry, pos, col);
     set(this.points.geometry, ppos, pcol);
+    this.refreshSolids(world, color);
+  }
+
+  /** 뼈를 음영이 있는 입체 원뿔과 구로 그려 깊이와 비틀림이 보이게 한다. */
+  private refreshSolids(world: Map<number, THREE.Vector3>, color: (id: number) => number[]) {
+    const links = this.nodes.filter((n) => n.parent != null && world.has(n.id) && world.has(n.parent));
+    const count = Math.max(this.nodes.length, 1);
+    if (!this.bones || this.solidCap !== count) {
+      this.solidCap = count;
+      for (const m of [this.bones, this.knuckles]) {
+        if (m) {
+          this.scene.remove(m);
+          m.geometry.dispose();
+          (m.material as THREE.Material).dispose();
+        }
+      }
+      const cone = new THREE.ConeGeometry(1, 1, 12).translate(0, -0.5, 0); // 꼭대기 y=0(자식), 바닥 y=-1(부모)
+      this.bones = new THREE.InstancedMesh(cone, new THREE.MeshStandardMaterial({ roughness: 0.55, metalness: 0.05 }), count);
+      this.knuckles = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 16, 12), new THREE.MeshStandardMaterial({ roughness: 0.4 }), count);
+      for (const m of [this.bones, this.knuckles]) {
+        m.frustumCulled = false;
+        m.visible = this.layers.joints;
+        this.scene.add(m);
+      }
+    }
+    const bones = this.bones;
+    const knuckles = this.knuckles!;
+    const dummy = new THREE.Object3D();
+    const up = new THREE.Vector3(0, 1, 0);
+    const c = new THREE.Color();
+    bones.count = links.length;
+    links.forEach((n, i) => {
+      const a = world.get(n.parent!)!;
+      const b = world.get(n.id)!;
+      const dir = b.clone().sub(a);
+      const len = dir.length();
+      dummy.position.copy(b);
+      dummy.quaternion.setFromUnitVectors(up, dir.lengthSq() > 1e-12 ? dir.normalize() : up);
+      const r = Math.min(len * 0.16, this.radius * 0.045);
+      dummy.scale.set(r, len, r);
+      dummy.updateMatrix();
+      bones.setMatrixAt(i, dummy.matrix);
+      bones.setColorAt(i, c.setRGB(...(color(n.id) as [number, number, number])));
+    });
+    knuckles.count = this.nodes.length;
+    this.nodes.forEach((n, i) => {
+      const p = world.get(n.id);
+      dummy.position.copy(p ?? new THREE.Vector3());
+      const r = this.radius * 0.03;
+      dummy.scale.setScalar(p ? r : 0);
+      dummy.quaternion.identity();
+      dummy.updateMatrix();
+      knuckles.setMatrixAt(i, dummy.matrix);
+      knuckles.setColorAt(i, c.setRGB(...(color(n.id) as [number, number, number])));
+    });
+    for (const m of [bones, knuckles]) {
+      m.instanceMatrix.needsUpdate = true;
+      if (m.instanceColor) m.instanceColor.needsUpdate = true;
+    }
   }
 
   private pick = (e: PointerEvent) => {

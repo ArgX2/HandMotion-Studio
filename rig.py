@@ -189,6 +189,25 @@ def basis(x, y):
     return np.column_stack((np.cross(y, z), y, z))
 
 
+def hinge(fallback, before, after):
+    """Roll axis of a finger joint: the bend-plane normal, blended in as the bend grows.
+
+    Noisy per-frame landmarks make the palm-derived roll jitter, so a bent joint
+    uses its own bend plane. Straight joints keep the palm axis, which also avoids
+    an undefined plane.
+    """
+    axis = np.cross(before, after)
+    sin = np.linalg.norm(axis) / (np.linalg.norm(before) * np.linalg.norm(after))
+    weight = np.clip((np.arcsin(min(sin, 1)) - 0.12) / 0.35, 0, 1)
+    if weight == 0:
+        return fallback
+    axis = axis / np.linalg.norm(axis)
+    if axis @ fallback < 0:
+        axis = -axis
+    mixed = (1 - weight) * fallback + weight * axis
+    return mixed if np.linalg.norm(mixed) > 1e-6 else fallback
+
+
 def frames(p):
     p = np.asarray(p) * [1, -1, -1]
     palm = basis(p[17] - p[5], p[9] - p[0])
@@ -200,6 +219,8 @@ def frames(p):
             direction = p[i + 1] - p[i]
             if f == "thumb" and n == 1:
                 x = np.cross(direction, palm[:, 2])
+            elif f != "thumb" and n > 1:
+                x = hinge(palm[:, 0], p[i] - p[i - 1], direction)
             mat = basis(x, direction)
             result[f + str(n)] = mat
             x = mat[:, 0]

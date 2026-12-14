@@ -390,12 +390,15 @@ def remap(req: Mapping):
     return {"mapping": m, "errors": r.errors(m, side)}
 
 
+FINGER_ROLES = [f + str(n) for f in rig.FINGERS for n in (1, 2, 3)]
+
+
 class Clip(Span):
     composite: composition.Composite | None = None
     side: Side = "Right"
     rig: ID = "standard"
     mapping: dict[str, int] | None = None
-    selected: list[str] = Field(default=["index1", "index2", "index3"], min_length=1)
+    selected: list[str] = Field(default=FINGER_ROLES, min_length=1)
     reference: int | None = None
     fps: Literal[24, 30, 60] = 60
     smoothing: float = Field(default=0.2, ge=0, le=1)

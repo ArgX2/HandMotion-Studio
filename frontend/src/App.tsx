@@ -50,7 +50,7 @@ const DEFAULTS: Settings = {
   smoothing: 0.2,
   gap: null,
   reference: null,
-  selected: ["index1", "index2", "index3"],
+  selected: ROLES.filter((r) => r !== "wrist"),
   swaps: [],
   composite: null,
 };

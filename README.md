@@ -24,7 +24,7 @@ cd HandMotion-Studio
 .venv\Scripts\python convert.py --project .\.data\exports\저장ID\clip.json
 ```
 
-0부터 양 끝을 포함합니다. --rig 생략 시 표준 오른손, --side 기본값은 Right입니다. --reference는 분석된 프레임만 지정하세요. 생략하면 첫 검출 자세를 사용합니다. 기본 적용 대상은 검지 세 마디입니다. 출력 폴더마다 clip.json과 raw.json을 남깁니다. --overlay는 무음 21점 관절선 영상을 추가합니다. --raw-only를 빼면 axes.json과 motion.glb도 생성합니다. 긴 누락에는 --gap rest 또는 --gap hold를 명시합니다. 첫 포즈가 없으면 hold를 사용할 수 없습니다. clip.json을 수정해 mapping과 selected, swaps 및 gap을 바꾼 뒤 --project로 재실행할 수 있습니다.
+0부터 양 끝을 포함합니다. --rig 생략 시 표준 오른손, --side 기본값은 Right입니다. --reference는 분석된 프레임만 지정하세요. 생략하면 첫 검출 자세를 사용합니다. 기본 적용 대상은 다섯 손가락 15마디이며 손목은 선택 항목입니다. 출력 폴더마다 clip.json과 raw.json을 남깁니다. --overlay는 무음 21점 관절선 영상을 추가합니다. --raw-only를 빼면 axes.json과 motion.glb도 생성합니다. 긴 누락에는 --gap rest 또는 --gap hold를 명시합니다. 첫 포즈가 없으면 hold를 사용할 수 없습니다. clip.json을 수정해 mapping과 selected, swaps 및 gap을 바꾼 뒤 --project로 재실행할 수 있습니다.
 
 입력 복사본과 프레임별 SQLite, 프로젝트 및 출력은 .data 아래에만 보관합니다. 복원하려면 이 폴더 전체와 동일 모델 및 패키지 버전을 유지하세요. 원본은 수정하지 않습니다. --animation을 생략하면 선택한 본의 회전만 포함한 독립 클립을 추가합니다. 독립 클립을 기존 동작과 함께 재생하려면 본 마스크가 필요합니다.
 

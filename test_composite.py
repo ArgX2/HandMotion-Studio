@@ -69,7 +69,11 @@ def scenario(api):
     info = api.post("/api/rigs", files={"file": ("moving.glb", data)}).json()
     assert info["animations"] == [{"index": 0, "name": "ArmBase", "duration": 4}]
     clip = dict(
-        seed(), start=120, rig=info["id"], composite={"animation": 0, "insert": 1}
+        seed(),
+        start=120,
+        selected=["index1", "index2", "index3"],
+        rig=info["id"],
+        composite={"animation": 0, "insert": 1},
     )
     return data, clip
 

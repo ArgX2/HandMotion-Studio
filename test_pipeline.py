@@ -120,7 +120,7 @@ def seed(n=240, missing=(), times=None):
 
 
 def test_T01_T08(client, monkeypatch):
-    clip = dict(seed(), start=120)
+    clip = dict(seed(), start=120, selected=["index1", "index2", "index3"])
     for fps in (24, 30, 60):
         clip.update(fps=fps)
         res = client.post("/api/axes", json=clip).json()
@@ -274,3 +274,28 @@ def test_editor_cross_site_origin(client):
             == 403
         )
     assert client.get("/api/projects").json() == []
+
+
+def test_default_selects_every_finger_bone(client):
+    res = client.post("/api/axes", json=dict(seed(), start=120)).json()
+    roles = set(res["frames"][0]["rotations"])
+    assert len(roles) == 15 and "wrist" not in roles
+
+
+def test_bent_finger_roll_ignores_palm_noise():
+    # A bent finger in its own bend plane keeps the same joint frame when the palm frame wobbles.
+    import numpy as np
+
+    pts = np.zeros((21, 3))
+    for j in range(5):
+        for n in range(4):
+            pts[j * 4 + 1 + n] = [0.02 * j - 0.04, -0.05 - 0.03 * n, 0]
+    for k, (y, z) in enumerate(
+        [(-0.08, 0), (-0.11, -0.01), (-0.125, -0.035), (-0.12, -0.065)]
+    ):
+        pts[5 + k] = [-0.02, y, z]
+    a = rig.frames(pts)["index3"]
+    tilted = pts.copy()
+    tilted[17] += [0, 0, 0.02]  # noisy pinky knuckle changes the palm x axis
+    b = rig.frames(tilted)["index3"]
+    assert np.degrees(np.arccos(np.clip((a[:, 0] * b[:, 0]).sum(), -1, 1))) < 3
