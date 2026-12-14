@@ -113,6 +113,10 @@ export class Hand3D {
     for (const o of this.objs.values()) box.expandByPoint(o.getWorldPosition(new THREE.Vector3()));
     box.getCenter(this.center);
     this.radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.02);
+    // 리그 크기는 제각각(단위 cm 이거나 100배 스케일 부모)이라 클리핑 거리를 크기에 맞춘다.
+    this.camera.near = this.radius / 500;
+    this.camera.far = this.radius * 60;
+    this.camera.updateProjectionMatrix();
     this.setCameraMode(this.fixed);
     this.setLayers(this.layers);
     this.refreshGeometry();
@@ -270,7 +274,7 @@ export class Hand3D {
       const c = color(n.id);
       ppos.push(p.x, p.y, p.z);
       pcol.push(...c);
-      if (n.parent != null && world.has(n.parent)) {
+      if (n.parent != null && world.has(n.parent) && this.shortLink(world.get(n.parent)!, p)) {
         const q = world.get(n.parent)!;
         pos.push(q.x, q.y, q.z, p.x, p.y, p.z);
         col.push(...c, ...c);
@@ -286,9 +290,16 @@ export class Hand3D {
     this.refreshSolids(world, color);
   }
 
+  /** 루트·그룹 노드에서 뻗는 아주 긴 연결(뼈가 아님)은 그리지 않는다. */
+  private shortLink(a: THREE.Vector3, b: THREE.Vector3) {
+    return a.distanceTo(b) <= this.radius * 0.5;
+  }
+
   /** 뼈를 음영이 있는 입체 원뿔과 구로 그려 깊이와 비틀림이 보이게 한다. */
   private refreshSolids(world: Map<number, THREE.Vector3>, color: (id: number) => number[]) {
-    const links = this.nodes.filter((n) => n.parent != null && world.has(n.id) && world.has(n.parent));
+    const links = this.nodes.filter(
+      (n) => n.parent != null && world.has(n.id) && world.has(n.parent) && this.shortLink(world.get(n.parent)!, world.get(n.id)!),
+    );
     const count = Math.max(this.nodes.length, 1);
     if (!this.bones || this.solidCap !== count) {
       this.solidCap = count;
