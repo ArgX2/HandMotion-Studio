@@ -225,6 +225,15 @@ class Rig:
                     "ambiguous": len(c) > 1,
                 }
             )
+        # Two forearms (forearm.R and forearm.R.001): the one hanging below the upper
+        # arm carries the elbow; the other one is the hand branch.
+        up = next((r["id"] for r in rows if r["role"] == "upperarm"), None)
+        fore = rows[-1]
+        fore["suggested"] = None
+        if fore["id"] is None and up is not None:
+            below = [i for i in fore["candidates"] if up in self.chain(i)[:-1]]
+            if len(below) == 1:
+                fore["suggested"] = below[0]
         return rows
 
     def structure(self, side, mapping):
