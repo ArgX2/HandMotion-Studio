@@ -121,7 +121,7 @@ def test_unreachable_target_is_limited():
     doc = arm_rig("R")
     r = rig.Rig(doc)
     plan = armrig.ArmPlan(r, r.auto("Right"), "Right")
-    q, t, tip, limited = plan.solve(plan.w + [-5, 0, 0])
+    _q, _t, tip, limited = plan.solve(plan.w + [-5, 0, 0])
     assert limited
     assert np.linalg.norm(tip - plan.a) <= plan.reach_max + 1e-9
     _q, _t, tip, limited = plan.solve(plan.a + [0.0, 0.0, 0.0])
