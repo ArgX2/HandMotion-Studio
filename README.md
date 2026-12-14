@@ -51,6 +51,19 @@ Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\s
 |T08|빈 MP4를 실제 MediaPipe로 처리 후 재호출 없이 캐시 사용. 합성 스킨 GLB 재등록과 프로젝트 재로드 후 GLB 바이트 일치|
 |T09 부분|Blender 5.1.2 합성 GLB 0~120, 검지 계층과 30프레임 +30도, 중지 유지. 엔진·실제 리그 미검증|
 |T10 합성 자료 통과|4초 중 2초간 검지 세 본 합성. Blender 5.1.2에서 241개 시점 비교 시 비선택 본 로컬 행렬 차이 0, 검지 구간 밖 최대 각도 차이 0.00695도, 구간 내 미리보기 대비 최대 0.000014도. 실제 팔 클립 추가 검증 필요|
-|T11 부분|취소 후 1프레임 재사용과 Python 소켓 연결 차단 상태의 캐시 출력. 물리적 오프라인 전 과정 미검증|
+|T11 백엔드 통과|네트워크 권한 없는 Windows AppContainer 두 프로세스에서 실제 MediaPipe 분석, 취소·재시작, 캐시와 프로젝트 보존 및 JSON·GLB 출력 확인. 웹 브라우저와 실제 동작 품질은 시험 범위 밖|
+
+### T11 오프라인 회귀 시험
+
+기본 13개 시험과 별도로 실행합니다. 먼저 온라인에서 `.\start.cmd test`로 의존성과 모델을 설치하고 아래 두 명령으로 [MediaPipe 공개 시험 사진](https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg)을 준비합니다. 사진과 생성 영상은 저장소에 포함하지 않습니다.
+
+```powershell
+New-Item -ItemType Directory -Force .data
+curl.exe -fsSL https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg -o .data/T11-hand.jpg
+```
+
+설치와 자료 준비가 끝나면 `.venv\Scripts\python offline_windows.py`를 실행합니다. 프로젝트의 .data 아래 임시 폴더에 Python 3.13, 패키지, 모델 및 시험 파일을 복사합니다. 임시 AppContainer에만 해당 폴더 접근을 허용하고 종료 시 프로필과 복사본을 정리합니다. 시스템 방화벽이나 네트워크 설정은 변경하지 않습니다.
+
+각 시험 프로세스가 AppContainer 토큰, 부여된 권한 0개, 외부 TCP 연결 거부(10013)를 확인한 뒤 FastAPI TestClient로 로컬 요청을 수행합니다. 첫 프로세스는 사진 한 장을 반복한 60fps MP4를 만들고 실제 추적 중 취소합니다. 두 번째 프로세스는 완료분을 재사용하고 36프레임의 21점 검출, 원본·축 JSON, 검지 3트랙 GLB, 저장본 바이트 일치와 전체 캐시 재사용을 확인합니다. 성공하면 interrupt OK와 resume OK가 표시됩니다. 취소 시점의 완료 수는 실행마다 달라질 수 있습니다. 별도 기본 시험의 합성 관절 데이터는 동작 수학과 출력 검증에 사용합니다.
 
 실제 60fps 손 촬영본, 가림·교차 영상과 사용자 스킨 GLB가 없어 검출 정확도, 실제 굽힘 방향 및 축 호환성은 미확인입니다. 기본 손은 시각화용 단순 스킨입니다. 외부 URI가 없는 GLB 2.0을 사용하세요. 전단 변환·음수 스케일, 다중 리그 자동 선택, 영상 회전 보정 및 교차 자동 판정은 지원하지 않습니다. 이름과 계층으로 후보를 찾고 불명확하면 직접 지정합니다. 좌우 분류 점수는 관절 신뢰도가 아닙니다.

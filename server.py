@@ -182,6 +182,9 @@ class Span(BaseModel):
 
 
 def detector():
+    # MediaPipe imports matplotlib even for headless inference. A restricted
+    # worker may have no writable user profile. Respect explicit overrides.
+    os.environ.setdefault("MPLCONFIGDIR", str(DATA / "matplotlib"))
     import mediapipe as mp
 
     vision = mp.tasks.vision
