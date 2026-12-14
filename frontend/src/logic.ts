@@ -132,6 +132,103 @@ export function followSingleHand(frames: RawFrame[], side: Side, swaps: Swaps = 
   });
 }
 
+/**
+ * 양손 보기(백엔드 follow.pick_both와 같은 규칙). 손마다 직전 손목 위치와 속도로 이어 붙여,
+ * 두 손이 교차하거나 라벨이 뒤집혀도 오른손/왼손 슬롯을 유지한다. 슬롯별로 한 손 이하.
+ */
+export function followBoth(frames: RawFrame[], swaps: Swaps = []): { Right: (Hand | null)[]; Left: (Hand | null)[] } {
+  const sides: Side[] = ["Right", "Left"];
+  const last: Record<Side, number[] | null> = { Right: null, Left: null };
+  const lastAt: Record<Side, number> = { Right: -1, Left: -1 };
+  const vel: Record<Side, number[]> = { Right: [0, 0], Left: [0, 0] };
+  const out: { Right: (Hand | null)[]; Left: (Hand | null)[] } = { Right: [], Left: [] };
+  const other = (s: Side): Side => (s === "Right" ? "Left" : "Right");
+  frames.forEach((f, i) => {
+    const hands = [...f.hands].sort((a, b) => b.score - a.score).slice(0, 2);
+    const flip = isSwapped(f.frame, swaps);
+    const label = (h: Hand): Side => (flip ? other(h.side) : h.side);
+    const cost = (h: Hand, s: Side): number | null => {
+      const l = last[s];
+      if (!l || i - lastAt[s] > LINK_FRESH) return null;
+      const k = i - lastAt[s];
+      return wristDist(wristOf(h), [l[0] + vel[s][0] * k, l[1] + vel[s][1] * k]);
+    };
+    let row: Record<Side, Hand | null> = { Right: null, Left: null };
+    if (hands.length === 1) {
+      const h = hands[0];
+      let want = label(h);
+      const cw = cost(h, want);
+      const co = cost(h, other(want));
+      if (co !== null && co <= LINK_DISTANCE && (cw === null || cw > LINK_DISTANCE || co < cw * 0.5)) want = other(want);
+      row[want] = h;
+    } else if (hands.length === 2) {
+      const [a, b] = hands;
+      const pairs: Record<Side, Hand> = label(a) !== label(b) ? ({ [label(a)]: a, [label(b)]: b } as Record<Side, Hand>) : ({ [label(a)]: a, [other(label(a))]: b } as Record<Side, Hand>);
+      const swapped: Record<Side, Hand> = { Right: pairs.Left, Left: pairs.Right };
+      const total = (p: Record<Side, Hand>) => {
+        const c = sides.map((s) => cost(p[s], s));
+        return c.some((x) => x === null) ? null : (c as number[]).reduce((x, y) => x + y, 0);
+      };
+      const keep = total(pairs);
+      const flipped = total(swapped);
+      row = swapped;
+      if (!(keep !== null && flipped !== null && flipped < keep * 0.6)) row = pairs;
+      if (label(a) === label(b) && keep !== null && flipped !== null) row = flipped < keep ? swapped : pairs;
+    }
+    for (const s of sides) {
+      const h = row[s];
+      out[s].push(h);
+      if (h) {
+        const w = wristOf(h);
+        if (w) {
+          if (last[s] && i - lastAt[s] <= LINK_FRESH) {
+            const k = i - lastAt[s];
+            vel[s] = [(w[0] - last[s]![0]) / k, (w[1] - last[s]![1]) / k];
+          } else vel[s] = [0, 0];
+          last[s] = w;
+        }
+        lastAt[s] = i;
+      }
+    }
+  });
+  return out;
+}
+
+/** 양손 보기: 프레임마다 [오른손, 왼손]을 각각 자기 쪽 라벨로 담은 관측. 영상 위 표시용. */
+export function bothView(frames: RawFrame[], swaps: Swaps = []): RawFrame[] {
+  const p = followBoth(frames, swaps);
+  return frames.map((f, i) => ({
+    ...f,
+    hands: [p.Right[i] && { ...p.Right[i]!, side: "Right" as Side }, p.Left[i] && { ...p.Left[i]!, side: "Left" as Side }].filter(Boolean) as Hand[],
+  }));
+}
+
+/** 타임라인·통계용: 두 손 중 하나라도 보이면 검출로 보는 단일 손 관측(모두 오른쪽 라벨). */
+export function unionView(frames: RawFrame[]): RawFrame[] {
+  return frames.map((f) => ({ ...f, hands: f.hands.length ? [{ ...f.hands[0], side: "Right" as Side }] : [] }));
+}
+
+export type HandMode = Side | "Both";
+/**
+ * 검출된 손에 맞춘 기본 손 모드. 두 손이 한 프레임에 함께 보이는 프레임이 5% 이상이면 양손,
+ * 아니면 한 손(라벨이 많은 쪽). 한 손의 라벨이 깜박이는 영상은 한 손으로 본다.
+ */
+export function suggestHands(frames: RawFrame[]): { mode: HandMode; both: number; counts: Record<Side, number> } {
+  const counts: Record<Side, number> = { Left: 0, Right: 0 };
+  let both = 0;
+  let any = 0;
+  for (const f of frames) {
+    if (f.hands.length) any++;
+    for (const h of f.hands) counts[h.side] += 1;
+    if (f.hands.length >= 2) {
+      const [a, b] = f.hands;
+      if (wristDist(wristOf(a), wristOf(b)) > 0.08) both++;
+    }
+  }
+  if (any && both / any >= 0.05) return { mode: "Both", both, counts };
+  return { mode: counts.Right >= counts.Left ? "Right" : "Left", both, counts };
+}
+
 /** 선택 구간에서 검출된 손의 라벨 수와, 선택한 쪽이 전혀 없을 때 대신 쓸 쪽. */
 export function detectedSides(frames: RawFrame[], side: Side): { counts: Record<Side, number>; suggest: Side | null } {
   const counts: Record<Side, number> = { Left: 0, Right: 0 };

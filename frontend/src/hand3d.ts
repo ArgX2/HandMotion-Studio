@@ -81,6 +81,9 @@ export class Hand3D {
     }
   }
 
+  /** 불러온 모델에 메시(스킨)가 있는지 알려 화면에 이유를 보여 줄 수 있게 한다. */
+  meshInfo = { meshes: 0, skinned: 0 };
+
   async load(url: string, nodes: RigNode[], mapping: Record<string, number>) {
     if (this.root) this.scene.remove(this.root);
     this.objs.clear();
@@ -109,6 +112,14 @@ export class Hand3D {
     this.mixer = new THREE.AnimationMixer(gltf.scene);
     this.setMapping(mapping, [...this.selected]);
     this.root.updateMatrixWorld(true);
+    this.meshInfo = { meshes: 0, skinned: 0 };
+    this.root.traverse((o) => {
+      const m = o as THREE.SkinnedMesh;
+      if (m.isMesh) {
+        this.meshInfo.meshes++;
+        if (m.isSkinnedMesh) this.meshInfo.skinned++;
+      }
+    });
     const box = new THREE.Box3().setFromObject(this.root);
     for (const o of this.objs.values()) box.expandByPoint(o.getWorldPosition(new THREE.Vector3()));
     box.getCenter(this.center);
@@ -122,8 +133,9 @@ export class Hand3D {
     this.refreshGeometry();
   }
 
-  setMapping(mapping: Record<string, number>, selected: string[]) {
+  setMapping(mapping: Record<string, number>, selected: string[], other: Record<string, number> = {}) {
     this.roleOf.clear();
+    for (const [role, id] of Object.entries(other)) this.roleOf.set(id, role);
     for (const [role, id] of Object.entries(mapping)) this.roleOf.set(id, role);
     this.selected = new Set(selected);
     this.refreshGeometry();
@@ -141,20 +153,59 @@ export class Hand3D {
     });
     if (this.bones) this.bones.visible = l.joints;
     if (this.knuckles) this.knuckles.visible = l.joints;
+    this.overlayStyle();
+  }
+
+  /** 스킨 메시가 보이면 관절 표시를 옅고 작게 해서 메시가 가려지지 않게 한다. */
+  private overlayStyle() {
+    const skin = this.layers.mesh && this.meshInfo.skinned > 0;
+    for (const m of [this.bones, this.knuckles]) {
+      if (!m) continue;
+      const mat = m.material as THREE.MeshStandardMaterial;
+      mat.transparent = skin;
+      mat.opacity = skin ? 0.35 : 1;
+      mat.depthWrite = !skin;
+      mat.needsUpdate = true;
+    }
+  }
+
+  private focus: "all" | "hand" = "all";
+  private handCenter: THREE.Vector3 | null = null;
+
+  /** 전체(양손·양팔 모두)와 추적 중인 손 확대 사이를 오간다. */
+  setFocus(mode: "all" | "hand", wrists: number[] = []) {
+    this.focus = mode;
+    this.handCenter = null;
+    if (mode === "hand" && wrists.length) {
+      const c = new THREE.Vector3();
+      let n = 0;
+      this.root?.updateMatrixWorld(true);
+      for (const id of wrists) {
+        const o = this.objs.get(id);
+        if (o) {
+          c.add(o.getWorldPosition(new THREE.Vector3()));
+          n++;
+        }
+      }
+      if (n) this.handCenter = c.multiplyScalar(1 / n);
+    }
+    this.setCameraMode(this.fixed);
   }
 
   setCameraMode(fixed: boolean) {
     this.fixed = fixed;
-    const d = this.radius * 3.2;
+    const zoom = this.focus === "hand" && this.handCenter;
+    const target = zoom ? this.handCenter! : this.center;
+    const d = this.radius * (zoom ? 1.1 : 3.2);
     if (fixed) {
-      this.camera.position.copy(this.center).add(new THREE.Vector3(0.35, -0.55, 0.9).normalize().multiplyScalar(d));
+      this.camera.position.copy(target).add(new THREE.Vector3(0.35, -0.55, 0.9).normalize().multiplyScalar(d));
       this.camera.up.set(0, 1, 0);
     } else {
-      this.camera.position.copy(this.center).add(new THREE.Vector3(0.3, 0.2, 1).normalize().multiplyScalar(d));
+      this.camera.position.copy(target).add(new THREE.Vector3(0.3, 0.2, 1).normalize().multiplyScalar(d));
     }
-    this.controls.target.copy(this.center);
+    this.controls.target.copy(target);
     this.controls.enabled = !fixed;
-    this.camera.lookAt(this.center);
+    this.camera.lookAt(target);
     this.controls.update();
   }
 
@@ -164,8 +215,30 @@ export class Hand3D {
     mapping: Record<string, number>,
     arm?: { info: ArmResult; frame: ArmFrame | null } | null,
   ) {
+    this.setPoses([{ rotations, mapping, arm }]);
+  }
+
+  /** 양손: 손마다 회전·팔 자세를 한 번에 적용한다. 목록에 없는 손과 팔은 기준 자세. */
+  setPoses(items: { rotations: Record<string, number[]> | null; mapping: Record<string, number>; arm?: { info: ArmResult; frame: ArmFrame | null } | null }[]) {
     if (this.baseIndex != null) this.stopBase();
     this.restoreArm();
+    for (const [id, o] of this.objs) {
+      if (this.driven.has(id)) {
+        o.quaternion.copy(this.rest.get(id)!);
+      }
+    }
+    this.driven.clear();
+    for (const { rotations, mapping, arm } of items) this.applyPose(rotations, mapping, arm);
+    this.refreshGeometry();
+  }
+
+  private driven = new Set<number>();
+
+  private applyPose(
+    rotations: Record<string, number[]> | null,
+    mapping: Record<string, number>,
+    arm?: { info: ArmResult; frame: ArmFrame | null } | null,
+  ) {
     if (arm?.frame) {
       arm.info.nodes.forEach((n, i) => {
         const o = this.objs.get(n.node);
@@ -185,9 +258,11 @@ export class Hand3D {
     if (rotations)
       for (const [role, q] of Object.entries(rotations)) {
         const o = this.objs.get(mapping[role]);
-        if (o && q.length === 4) o.quaternion.set(q[0], q[1], q[2], q[3]);
+        if (o && q.length === 4) {
+          o.quaternion.set(q[0], q[1], q[2], q[3]);
+          this.driven.add(mapping[role]);
+        }
       }
-    this.refreshGeometry();
   }
 
   private restoreArm() {
@@ -198,6 +273,44 @@ export class Hand3D {
       o.position.copy(this.restPos.get(id)!);
     }
     this.armDriven.clear();
+  }
+
+  /** 화면에 실제로 반영된 상태를 숫자로 확인한다(시험·진단용): 매핑 본의 현재 회전과 스킨 메시 정점 위치. */
+  diagnose(roles: string[], mapping: Record<string, number>) {
+    this.root?.updateMatrixWorld(true);
+    const rot: Record<string, number[]> = {};
+    const fromRest: Record<string, number> = {}; // 기본(바인드) 자세에서 벗어난 각도(도)
+    for (const r of roles) {
+      const o = this.objs.get(mapping[r]);
+      if (o) {
+        rot[r] = o.quaternion.toArray();
+        fromRest[r] = (o.quaternion.angleTo(this.rest.get(mapping[r])!) * 180) / Math.PI;
+      }
+    }
+    let meshes = 0;
+    let skinned = 0;
+    let visible = 0;
+    let vertices = 0;
+    const sample: number[][] = [];
+    const v = new THREE.Vector3();
+    this.root?.traverse((o) => {
+      const m = o as THREE.SkinnedMesh;
+      if (!m.isMesh) return;
+      meshes++;
+      if (m.visible) visible++;
+      const n = m.geometry.getAttribute("position").count;
+      vertices += n;
+      if (m.isSkinnedMesh) {
+        skinned++;
+        m.skeleton.update();
+        for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 400))) {
+          m.getVertexPosition(i, v);
+          v.applyMatrix4(m.matrixWorld);
+          sample.push(v.toArray());
+        }
+      }
+    });
+    return { rot, fromRest, meshes, skinned, visible, vertices, sample };
   }
 
   resetPose() {
@@ -292,7 +405,7 @@ export class Hand3D {
 
   /** 루트·그룹 노드에서 뻗는 아주 긴 연결(뼈가 아님)은 그리지 않는다. */
   private shortLink(a: THREE.Vector3, b: THREE.Vector3) {
-    return a.distanceTo(b) <= this.radius * 0.5;
+    return a.distanceTo(b) <= this.radius * 0.62;
   }
 
   /** 뼈를 음영이 있는 입체 원뿔과 구로 그려 깊이와 비틀림이 보이게 한다. */
@@ -318,6 +431,7 @@ export class Hand3D {
         m.visible = this.layers.joints;
         this.scene.add(m);
       }
+      this.overlayStyle();
     }
     const bones = this.bones;
     const knuckles = this.knuckles!;
@@ -342,7 +456,7 @@ export class Hand3D {
     this.nodes.forEach((n, i) => {
       const p = world.get(n.id);
       dummy.position.copy(p ?? new THREE.Vector3());
-      const r = this.radius * 0.03;
+      const r = this.radius * (this.layers.mesh && this.meshInfo.skinned > 0 ? 0.012 : 0.03);
       dummy.scale.setScalar(p ? r : 0);
       dummy.quaternion.identity();
       dummy.updateMatrix();

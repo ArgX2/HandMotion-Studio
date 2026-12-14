@@ -32,29 +32,78 @@ def unpack(data):
     return doc, data[28 + n :]
 
 
-def standard():
-    nodes = [{"name": "hand_r", "children": []}]
+BODY_WIDTH = 0.6  # x distance between the two standard hands (metres)
+# Standard arm chain of the right side, world joints (x, y, z): the left side is mirrored.
+ARM_JOINTS = [
+    ("clavicle", (0.30, -0.55, 0.0)),
+    ("deltoid", (0.14, -0.55, 0.0)),
+    ("upper_arm", (0.06, -0.55, 0.0)),
+    ("forearm", (0.02, -0.28, 0.0)),
+]
+
+
+def standard_hand(nodes, side):
+    """Append one hand (wrist first) and return its root index. The left hand is mirrored."""
+    sign = 1 if side == "r" else -1
+    root = len(nodes)
+    nodes.append(
+        {
+            "name": f"hand_{side}",
+            "children": [],
+            "translation": [0.0 if side == "r" else BODY_WIDTH, 0.0, 0.0],
+        }
+    )
     for finger, x in zip(FINGERS, [-0.047, -0.024, 0, 0.022, 0.042]):
-        parent = 0
+        parent = root
         for i in range(1, 5):
             nodes[parent]["children"].append(len(nodes))
             parent = len(nodes)
             nodes.append(
                 {
-                    "name": f"{finger}_{i:02}_r",
-                    "translation": [x, 0.034 if finger == "thumb" else 0.08, 0]
+                    "name": f"{finger}_{i:02}_{side}",
+                    "translation": [sign * x, 0.034 if finger == "thumb" else 0.08, 0]
                     if i == 1
                     else [0, [0, 0, 0.04, 0.027, 0.02][i], 0],
                     "children": [],
                 }
             )
+    return root
+
+
+def standard_arm(nodes, side):
+    """Append clavicle -> deltoid -> upper arm -> forearm of one side; return its root index."""
+    sign = 1 if side == "R" else -1
+    root = len(nodes)
+    prev = (0.0, 0.0, 0.0)
+    parent = None
+    for name, (x, y, z) in ARM_JOINTS:
+        wx = x if sign == 1 else BODY_WIDTH - x
+        nodes.append(
+            {
+                "name": f"{name}.{side}",
+                "translation": [wx - prev[0], y - prev[1], z - prev[2]],
+                "children": [],
+            }
+        )
+        if parent is not None:
+            nodes[parent]["children"].append(len(nodes) - 1)
+        parent = len(nodes) - 1
+        prev = (wx, y, z)
+    return root
+
+
+def standard():
+    """Both hands (right first, so its indices never change) and both arms with shoulders."""
+    nodes = []
+    roots = [standard_hand(nodes, "r"), standard_hand(nodes, "l")]
+    roots += [standard_arm(nodes, "R"), standard_arm(nodes, "L")]
     for node in nodes:
         if not node["children"]:
             del node["children"]
     return {
         "asset": {"version": "2.0"},
         "scene": 0,
-        "scenes": [{"nodes": [0]}],
+        "scenes": [{"nodes": roots}],
         "nodes": nodes,
     }
 

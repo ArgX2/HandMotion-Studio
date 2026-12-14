@@ -17,6 +17,7 @@
 API.md 와 어긋나거나 확인이 필요한 점
 1. server.py 의 /axes 응답에 mapping, 프레임별 axes/missing/interpolated, settings, space 가 추가됨. API.md 에 없음 -> 있으면 사용, 없어도 동작(선택 필드로 취급).
 2. /axes,/glb 의 매핑 오류는 HTTP 422 detail 이 문자열이 아니라 {role: message} 객체. 프론트는 객체/문자열 둘 다 처리.
+3. 손 모드(오른손/왼손/양손): API.md 의 Clip.both·mapping_left·hands 참고. 양손에서 검출되지 않은 손은 결과에 없고 기본 자세로 둔다. 3D 뷰어는 양손·양팔 전체를 기본 화면으로 보여 주고, 스킨 메시가 보이면 관절 표시를 옅게 그린다.
 3. 누락 표시(검출 / 보간 / 길게 보간(신뢰 낮음) / 경계 누락 유지 / 한도 초과 / 데이터 없음, 기본 보간 한도 2000ms, 맨 앞·뒤 누락은 가장 가까운 검출 포즈 유지, 영상에 보이는 손은 모두 사용). 아래는 이전 80ms 규칙 설명이며 현재는 위 기준을 따른다:
 3-1. 80ms 보간 규칙: 백엔드는 warnings 문자열 "Missing frames a..b" 만 줌. 프론트는 /raw 의 시각으로 누락 구간 길이(ms)를 직접 계산해 "80ms 초과"/경계 누락을 표시. 구조화된 gaps 필드가 있으면 좋음(요청 아님).
 4. 원본 FPS = /videos 의 fps (프레임수/길이 평균), VFR 은 vfr 플래그와 times 로 판단. 출력 FPS = Clip.fps. 보간 개수는 응답 interpolated>0 일 때만 표시.

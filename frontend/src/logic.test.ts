@@ -22,6 +22,10 @@ import {
   frameStatus,
   poseNotice,
   droppedByHand,
+  followBoth,
+  bothView,
+  unionView,
+  suggestHands,
 } from "./logic";
 
 const hand: Hand = { side: "Right", score: 1, image: [], world: [] };
@@ -353,3 +357,43 @@ describe("경계 누락 · 검출 좌표 사용", () => {
 function gapKinds(f: RawFrame[]) {
   return analyzeGaps(f, "Right").map((x) => x.kind);
 }
+
+describe("손 모드 · 양손 따라가기", () => {
+  const h = (side: "Left" | "Right", x: number, score = 0.9) => ({ side, score, image: [[x, 0.5, 0]], world: [] });
+  const f = (frame: number, hands: ReturnType<typeof h>[]) => ({ frame, time: frame / 60, duration: 1 / 60, hands });
+  it("두 손이 교차하고 라벨이 뒤집혀도 오른손·왼손 자리를 유지한다", () => {
+    const rows = Array.from({ length: 60 }, (_, i) => {
+      const a = h("Right", 0.7 - i * 0.008);
+      const b = h("Left", 0.3 + i * 0.008);
+      if (i >= 20 && i < 40) {
+        a.side = "Left";
+        b.side = "Right";
+      }
+      return f(i, [a, b]);
+    });
+    const out = followBoth(rows);
+    rows.forEach((_, i) => {
+      expect(out.Right[i]!.image[0][0]).toBeCloseTo(0.7 - i * 0.008, 6);
+      expect(out.Left[i]!.image[0][0]).toBeCloseTo(0.3 + i * 0.008, 6);
+    });
+  });
+  it("한 손의 라벨이 깜박여도 그 손은 같은 쪽에 남는다", () => {
+    const rows = [...Array.from({ length: 10 }, (_, i) => f(i, [h("Right", 0.7)])), ...Array.from({ length: 10 }, (_, i) => f(10 + i, [h("Left", 0.7)]))];
+    const out = followBoth(rows);
+    expect(out.Right.every(Boolean)).toBe(true);
+    expect(out.Left.every((x) => x === null)).toBe(true);
+  });
+  it("양손 보기와 합친 보기", () => {
+    const rows = [f(0, [h("Right", 0.7), h("Left", 0.3)]), f(1, [h("Left", 0.3)]), f(2, [])];
+    expect(bothView(rows)[0].hands.map((x) => x.side)).toEqual(["Right", "Left"]);
+    expect(unionView(bothView(rows)).map((r) => r.hands.length)).toEqual([1, 1, 0]);
+  });
+  it("손 모드 제안: 두 손이 함께 보이면 양손, 한 손이면 라벨이 많은 쪽", () => {
+    const two = Array.from({ length: 20 }, (_, i) => f(i, [h("Right", 0.7), h("Left", 0.3)]));
+    expect(suggestHands(two).mode).toBe("Both");
+    const one = Array.from({ length: 20 }, (_, i) => f(i, [h(i < 3 ? "Right" : "Left", 0.5)]));
+    expect(suggestHands(one).mode).toBe("Left");
+    const right = [f(0, [h("Right", 0.5)]), f(1, [h("Right", 0.5)])];
+    expect(suggestHands(right).mode).toBe("Right");
+  });
+});

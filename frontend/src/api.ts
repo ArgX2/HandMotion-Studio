@@ -145,6 +145,9 @@ export interface Clip {
   denoise?: number;
   gap_limit_ms?: number;
   edge_hold?: boolean;
+  /** 양손 모드: mapping 은 오른손, mapping_left 는 왼손 */
+  both?: boolean;
+  mapping_left?: Record<string, number>;
 }
 export interface AxesFrame {
   time: number;
@@ -172,6 +175,7 @@ export interface ExportReport {
   warnings: string[];
   checked: { channels: number; keyframes: number; duration: number };
   arm: { limited_frames: number; max_reach_error: number; estimated: boolean } | null;
+  hands?: Partial<Record<Side, ExportReport["gaps"]>>;
   fbx?: { preset: string; bytes: number };
 }
 export interface Capabilities {
@@ -190,6 +194,10 @@ export interface AxesResult {
   warnings: string[];
   interpolated: number;
   mapping?: Record<string, number>;
+  /** 양손 모드: 손별 결과(오른손/왼손). 검출되지 않은 손은 없다 */
+  both?: boolean;
+  hands?: Partial<Record<Side, AxesResult>>;
+  notes?: string[];
   composite?: { animation: number; insert: number; end: number; duration: number; tracks: CompositeTrack[] };
 }
 

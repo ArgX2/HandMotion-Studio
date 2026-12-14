@@ -37,7 +37,10 @@ import {
   translateMapError,
   commitRangeText,
   followSingleHand,
-  detectedSides,
+  bothView,
+  unionView,
+  suggestHands,
+  type HandMode,
   droppedByHand,
   poseNotice,
   DEFAULT_GAP_LIMIT_MS,
@@ -54,6 +57,8 @@ interface Settings {
   selected: string[];
   swaps: Swaps;
   anyHand: boolean;
+  /** 양손 모드: 두 손을 각각 추적해 함께 출력. 꺼져 있으면 side 한 손만. */
+  both: boolean;
   backend: api.Backend;
   outliers: number;
   denoise: number;
@@ -78,6 +83,7 @@ const DEFAULTS: Settings = {
   selected: ROLES.filter((r) => r !== "wrist"),
   swaps: [],
   anyHand: true,
+  both: false,
   backend: "auto",
   outliers: 0.5,
   denoise: 0.4,
@@ -170,6 +176,10 @@ export function App() {
   const [report, setReport] = useState<ExportReport | null>(null);
   const [rigIssue, setRigIssue] = useState<Issue | null>(null);
   const [rigWarnings, setRigWarnings] = useState<Issue[]>([]);
+  const [otherMap, setOtherMap] = useState<Record<string, number>>({});
+  const [otherErrors, setOtherErrors] = useState<Record<string, string>>({});
+  const [focus, setFocus] = useState<"all" | "hand">("all");
+  const [meshInfo, setMeshInfo] = useState<{ meshes: number; skinned: number } | null>(null);
   const [mapErrors, setMapErrors] = useState<Record<string, string>>({});
   const [locked, setLocked] = useState<string[]>([]);
   const [excluded, setExcluded] = useState<string[]>([]);
@@ -202,27 +212,34 @@ export function App() {
   const times = useMemo(() => video?.times ?? [], [video]);
   const frame = video ? frameAt(times, time) : 0;
   const effMapping = useMemo(() => applyExclusions(mapping, excluded), [mapping, excluded]);
+  const otherSide: Side = s.side === "Right" ? "Left" : "Right";
+  const effOther = useMemo(() => (s.both ? applyExclusions(otherMap, excluded) : {}), [otherMap, excluded, s.both]);
   const selected = useMemo(() => s.selected.filter((r) => !excluded.includes(r)), [s.selected, excluded]);
   // 팔 추적이 가능한 리그: 상완과 전완(추천 포함)이 있고 손목이 매핑된 모델.
   const armCapable = useMemo(() => {
     const up = rigMeta.arm?.find((a) => a.role === "upperarm")?.id;
     const fore = rigMeta.arm?.find((a) => a.role === "forearm");
-    return rig?.id !== "standard" && mode !== "numeric" && up != null && (fore?.id != null || fore?.suggested != null || s.armForearm != null) && "wrist" in effMapping;
+    return mode !== "numeric" && up != null && (fore?.id != null || fore?.suggested != null || s.armForearm != null) && "wrist" in effMapping;
   }, [rig, rigMeta.arm, mode, effMapping, s.armForearm]);
   const armOn = s.arm.enabled && armCapable && !s.composite;
 
-  const rawAll = useMemo(
-    () => (rawSrc && s.anyHand ? { ...rawSrc, frames: followSingleHand(rawSrc.frames, s.side, s.swaps) } : rawSrc),
-    [rawSrc, s.anyHand, s.side, s.swaps],
-  );
+  const rawAll = useMemo(() => {
+    if (!rawSrc) return rawSrc;
+    if (s.both) return { ...rawSrc, frames: bothView(rawSrc.frames, s.swaps) };
+    return s.anyHand ? { ...rawSrc, frames: followSingleHand(rawSrc.frames, s.side, s.swaps) } : rawSrc;
+  }, [rawSrc, s.anyHand, s.both, s.side, s.swaps]);
   const selRaw = useMemo(() => {
     if (!rawAll || !video || s.start < rawAll.start || s.end > rawAll.end) return null;
     return rawAll.frames.slice(s.start - rawAll.start, s.end - rawAll.start + 1);
   }, [rawAll, s.start, s.end, video]);
-  const gaps = useMemo(() => (selRaw ? analyzeGaps(selRaw, s.side, s.swaps, s.gapLimit) : []), [selRaw, s.side, s.swaps, s.gapLimit]);
-  const stats = useMemo(() => (selRaw ? trackStats(selRaw, s.side, s.swaps, s.gapLimit) : null), [selRaw, s.side, s.swaps, s.gapLimit]);
-  const status = useMemo(() => (selRaw ? frameStatus(selRaw, s.side, s.swaps, s.gapLimit) : null), [selRaw, s.side, s.swaps, s.gapLimit]);
-  const dropped = useMemo(() => (selRaw ? droppedByHand(selRaw, s.side, s.swaps) : null), [selRaw, s.side, s.swaps]);
+  // 양손 모드의 타임라인·통계는 두 손 중 하나라도 보이는 프레임을 검출로 본다(한 손 관측으로 합침).
+  const gapRaw = useMemo(() => (selRaw && s.both ? unionView(selRaw) : selRaw), [selRaw, s.both]);
+  const gapSide: Side = s.both ? "Right" : s.side;
+  const gapSwaps = s.both ? [] : s.swaps;
+  const gaps = useMemo(() => (gapRaw ? analyzeGaps(gapRaw, gapSide, gapSwaps, s.gapLimit) : []), [gapRaw, gapSide, gapSwaps, s.gapLimit]);
+  const stats = useMemo(() => (gapRaw ? trackStats(gapRaw, gapSide, gapSwaps, s.gapLimit) : null), [gapRaw, gapSide, gapSwaps, s.gapLimit]);
+  const status = useMemo(() => (gapRaw ? frameStatus(gapRaw, gapSide, gapSwaps, s.gapLimit) : null), [gapRaw, gapSide, gapSwaps, s.gapLimit]);
+  const dropped = useMemo(() => (gapRaw ? droppedByHand(gapRaw, gapSide, gapSwaps) : null), [gapRaw, gapSide, gapSwaps]);
   const fallbackFrames = useMemo(() => selRaw?.filter((f) => f.hands.length && f.hands.every((h) => h.source?.startsWith("mediapipe-crop"))).length ?? 0, [selRaw]);
 
   const duration = video ? clipDuration(video, s.start, s.end) : 0;
@@ -231,8 +248,10 @@ export function App() {
     [mapErrors, effMapping, selected, excluded],
   );
   const diagnosis = rig ? diagnoseRig(rig) : "ok";
+  const otherRelErrors = useMemo(() => (s.both ? relevantErrors(otherErrors, effOther, selected, excluded) : {}), [s.both, otherErrors, effOther, selected, excluded]);
+  const otherReady = !s.both || mode === "numeric" || ("wrist" in effOther && selected.every((r) => r in effOther) && Object.keys(otherRelErrors).length === 0);
   const mappingOk =
-    mode === "numeric" || (Object.keys(relErrors).length === 0 && selected.length > 0 && "wrist" in effMapping);
+    mode === "numeric" || (Object.keys(relErrors).length === 0 && selected.length > 0 && "wrist" in effMapping && otherReady);
 
   // ---------- 영상 가져오기 ----------
   const adoptVideo = (v: VideoMeta, settings?: Settings) => {
@@ -281,12 +300,16 @@ export function App() {
       if (info.status === "cancelled") return;
       const frames = await api.getRaw(v.id, start, end, backend);
       setRawAll({ start, end, frames });
-      const { suggest } = detectedSides(frames, s.side);
-      if (adoptSide && suggest) {
-        changeSide(suggest);
-        setNotice(
-          `검출된 손이 모두 ${suggest === "Right" ? "오른손" : "왼손"} 라벨이라 기본 손 선택을 ${suggest === "Right" ? "오른손" : "왼손"}으로 바꿨습니다.`,
-        );
+      if (adoptSide) {
+        const sg = suggestHands(frames);
+        if (sg.mode === "Both") {
+          update({ both: true });
+          setNotice(`영상에서 두 손이 함께 보이는 프레임이 ${sg.both}개 있어 손 모드를 양손으로 제안했습니다. 필요하면 오른손/왼손으로 바꾸세요.`);
+        } else {
+          if (sg.mode !== s.side) changeSide(sg.mode);
+          if (s.both) update({ both: false });
+          setNotice(`검출된 손에 맞춰 손 모드를 ${sg.mode === "Right" ? "오른손" : "왼손"}으로 제안했습니다 (영상 라벨 기준: 오른손 ${sg.counts.Right} · 왼손 ${sg.counts.Left}). 선택하지 않은 손은 기본 자세로 둡니다.`);
+        }
       }
     } catch (e) {
       setTrackError(errText(e));
@@ -324,7 +347,7 @@ export function App() {
       const up = r.arm?.find((a) => a.role === "upperarm")?.id;
       const fore = r.arm?.find((a) => a.role === "forearm");
       update({
-        arm: { enabled: r.id !== "standard" && up != null && (fore?.id != null || fore?.suggested != null), strength: 1 },
+        arm: { enabled: up != null && (fore?.id != null || fore?.suggested != null), strength: 1 },
         armForearm: null,
         armSkip: [],
       });
@@ -382,6 +405,28 @@ export function App() {
     if (rig) void remap(rig.id, mapping, locked, side);
   };
 
+  // 양손 모드: 반대쪽 손의 자동 매핑
+  useEffect(() => {
+    if (!s.both || !rig) return;
+    let live = true;
+    api.mapRig(rig.id, {}, [], otherSide).then((r) => {
+      if (live) {
+        setOtherMap(r.mapping);
+        setOtherErrors(r.errors);
+      }
+    }).catch((e) => live && setRigError(errText(e)));
+    return () => {
+      live = false;
+    };
+  }, [s.both, rig, otherSide]);
+  const setHandMode = (m: HandMode) => {
+    if (m === "Both") update({ both: true });
+    else {
+      update({ both: false });
+      if (m !== s.side) changeSide(m);
+    }
+  };
+
   // ---------- 3D 뷰어 ----------
   useEffect(() => {
     const v = new Hand3D(host3d.current!);
@@ -390,6 +435,7 @@ export function App() {
       setActiveRole(role);
       if (role) rowRefs.current[role]?.scrollIntoView({ block: "nearest" });
     };
+    (window as unknown as { __hm3d?: Hand3D }).__hm3d = v; // 화면 반영값을 숫자로 확인하는 진단용
     setViewerReady(true);
     return () => v.dispose();
   }, []);
@@ -397,12 +443,17 @@ export function App() {
     if (!viewerReady || !rig) return;
     rigReady.current = viewer.current!
       .load(rig.url, rig.nodes, effMapping)
+      .then(() => setMeshInfo({ ...viewer.current!.meshInfo }))
       .catch((e) => setRigError("3D 모델을 불러오지 못했습니다: " + errText(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rig, viewerReady]);
   useEffect(() => {
-    viewer.current?.setMapping(effMapping, selected);
-  }, [effMapping, selected, rig]);
+    viewer.current?.setMapping(effMapping, selected, effOther);
+  }, [effMapping, effOther, selected, rig]);
+  useEffect(() => {
+    const ids = [effMapping.wrist, s.both ? effOther.wrist : undefined].filter((x): x is number => x != null);
+    void rigReady.current.then(() => viewer.current?.setFocus(focus, ids));
+  }, [focus, effMapping.wrist, effOther.wrist, s.both, rig]);
   useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
   useEffect(
     () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints }),
@@ -421,7 +472,8 @@ export function App() {
         side: s.side,
         fps: s.fps,
         rig: rig.id,
-        mapping: effMapping,
+        mapping: s.both && s.side === "Left" ? effOther : effMapping,
+        ...(s.both ? { both: true, mapping_left: s.side === "Left" ? effMapping : effOther } : {}),
         selected,
         smoothing,
         gap,
@@ -433,7 +485,7 @@ export function App() {
         ...(s.reference != null ? { reference: s.reference } : {}),
         ...(s.swaps.length ? { swaps: s.swaps } : {}),
         ...(s.anyHand ? { any_hand: true } : {}),
-        ...(withComposite && s.composite && mode !== "numeric" ? { composite: s.composite } : {}),
+        ...(withComposite && s.composite && mode !== "numeric" && !s.both ? { composite: s.composite } : {}),
         ...(armOn
           ? {
               arm: {
@@ -447,7 +499,7 @@ export function App() {
         ...(s.strict ? { strict: true } : {}),
       };
     },
-    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.armForearm, s.armSkip, armOn, mode, effMapping, selected],
+    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -483,28 +535,44 @@ export function App() {
     video && shown
       ? Math.max(0, Math.min(shown.count - 1, Math.floor((time - (times[s.start] ?? 0)) * shown.fps + 1e-6)))
       : 0;
-  const poseInfo = useMemo(() => {
-    if (!shown) return { rot: null as Record<string, number[]> | null, missing: false };
-    let i = axesIndex;
-    const missing = shown.frames[i]?.rotations == null;
-    while (i > 0 && !shown.frames[i]?.rotations) i--;
-    return { rot: shown.frames[i]?.rotations ?? null, missing };
-  }, [shown, axesIndex]);
+  // 손마다 현재 프레임의 회전·팔 자세. 양손 모드는 두 손, 아니면 선택한 한 손. 검출되지 않은 손은 목록에 없고 기본 자세로 남는다.
+  const poseList = useMemo(() => {
+    if (!shown) return [];
+    const per: AxesResult[] = s.both && shown.hands ? (Object.values(shown.hands) as AxesResult[]) : [shown];
+    return per.map((one) => {
+      let i = Math.max(0, Math.min(axesIndex, one.count - 1));
+      const missing = one.frames[i]?.rotations == null;
+      while (i > 0 && !one.frames[i]?.rotations) i--;
+      return {
+        rotations: one.frames[i]?.rotations ?? null,
+        mapping: one.mapping ?? effMapping,
+        missing,
+        arm: armOn && one.arm ? { info: one.arm, frame: armFrameAt(one.arm, axesIndex) } : null,
+      };
+    });
+  }, [shown, axesIndex, s.both, effMapping, armOn]);
+  const poseInfo = useMemo(() => ({ missing: poseList.some((p) => p.missing), has: poseList.some((p) => p.rotations) }), [poseList]);
   const frameState = status && frame >= s.start && frame <= s.end ? status[frame - s.start] : 0;
+  const meshHint =
+    !meshInfo || mode === "numeric" || rig?.id === "standard"
+      ? null
+      : meshInfo.meshes === 0
+        ? "이 모델에는 메시가 없어 본(화살표)만 보입니다. 본은 추적값대로 움직입니다."
+        : meshInfo.skinned === 0
+          ? "이 모델의 메시는 본에 연결(스킨)되어 있지 않아 메시는 움직이지 않고 본만 움직입니다."
+          : !layers.mesh
+            ? "‘캐릭터 메시’가 꺼져 있어 본(화살표)만 보입니다."
+            : null;
   const notice3d = poseNotice(frameState) ?? (poseInfo.missing ? { text: "이 시점은 포즈가 없어 직전 포즈를 표시합니다", level: "bad" as const } : null);
-  const armPose = useMemo(
-    () => (armOn && shown?.arm ? { info: shown.arm, frame: armFrameAt(shown.arm, axesIndex) } : null),
-    [armOn, shown, axesIndex],
-  );
-  const comp = compare === "corrected" ? axes?.composite : undefined;
+  const comp = compare === "corrected" && !s.both ? axes?.composite : undefined;
   const compTime = comp && shown ? comp.insert + (shown.frames[axesIndex]?.time ?? 0) : 0;
   useEffect(() => {
     void rigReady.current.then(() => {
       if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
-      else if (poseInfo.rot) viewer.current?.setPose(poseInfo.rot, effMapping, armPose);
+      else if (poseInfo.has) viewer.current?.setPoses(poseList);
       else viewer.current?.resetPose();
     });
-  }, [poseInfo, effMapping, rig, comp, compTime, armPose]);
+  }, [poseInfo, poseList, rig, comp, compTime]);
 
   // ---------- 재생 ----------
   useEffect(() => {
@@ -554,8 +622,8 @@ export function App() {
     if (!layers.joints || !rawAll || frame < rawAll.start || frame > rawAll.end) return;
     const row = rawAll.frames[frame - rawAll.start];
     for (const h of row?.hands ?? []) {
-      const main = h.side === s.side;
-      const col = main ? "#10b89d" : "#9aa6b2";
+      const main = s.both || h.side === s.side;
+      const col = s.both && h.side === "Left" ? "#4f8ef7" : main ? "#10b89d" : "#9aa6b2";
       g.strokeStyle = col;
       g.lineWidth = Math.max(2, video.width / 400);
       for (const [a, b] of HAND_LINES) {
@@ -573,7 +641,7 @@ export function App() {
         g.fill();
       });
     }
-  }, [frame, rawAll, layers.joints, s.side, video, activeRole]);
+  }, [frame, rawAll, layers.joints, s.side, s.both, video, activeRole]);
 
   // 키보드
   useEffect(() => {
@@ -601,10 +669,12 @@ export function App() {
   };
 
   // ---------- 출력 ----------
-  const stem = video ? `HandMotion_${video.id.slice(0, 8)}_${s.start}-${s.end}_${s.side === "Right" ? "R" : "L"}` : "";
+  const stem = video ? `HandMotion_${video.id.slice(0, 8)}_${s.start}-${s.end}_${s.both ? "LR" : s.side === "Right" ? "R" : "L"}` : "";
   const glbBlockers: string[] = [];
   if (mode === "numeric") glbBlockers.push("수치 모드에서는 GLB를 만들지 않습니다. 기본 손 또는 내 모델을 선택하세요.");
   if (!selRaw) glbBlockers.push("선택한 구간을 먼저 분석하세요.");
+  if (s.both && mode !== "numeric" && !otherReady)
+    glbBlockers.push(`양손 모드: ${otherSide === "Right" ? "오른손" : "왼손"} 본이 모델에서 모두 연결되지 않았습니다. 이 모델에 그쪽 손이 없으면 ${s.side === "Right" ? "오른손" : "왼손"} 모드를 쓰세요.`);
   if (!mappingOk) glbBlockers.push("본 매핑 오류가 있어 리그 출력이 차단됩니다. 오류 행을 교체하거나 제외하세요.");
   if (stats?.unresolved && s.gap == null && s.strict)
     glbBlockers.push("엄격 모드: 남은 누락 구간의 처리 방식(이전 포즈 유지 · 기준 자세 혼합)을 먼저 확정하세요.");
@@ -799,11 +869,22 @@ export function App() {
               </div>
               <div className="muted">양 끝 프레임 포함 · 0부터 · {fmtTime(times[s.start])} ~ {fmtTime(times[s.end + 1] ?? video.duration)}</div>
               <div className="seg" role="radiogroup" aria-label="손 선택">
-                {(["Right", "Left"] as Side[]).map((x) => (
-                  <button key={x} className={s.side === x ? "on" : ""} onClick={() => changeSide(x)}>{x === "Right" ? "오른손" : "왼손"}</button>
+                {(["Right", "Left", "Both"] as HandMode[]).map((x) => (
+                  <button key={x} className={(x === "Both" ? s.both : !s.both && s.side === x) ? "on" : ""} onClick={() => setHandMode(x)}>{x === "Right" ? "오른손" : x === "Left" ? "왼손" : "양손"}</button>
                 ))}
               </div>
-              <p className="muted">한 번에 한 손씩 분석·출력합니다.</p>
+              <p className="muted">
+                {s.both
+                  ? "두 손을 각각 추적해 함께 출력합니다. 영상에 보이지 않는 손은 출력하지 않고 기본 자세로 둡니다."
+                  : `${s.side === "Right" ? "오른손" : "왼손"}만 추적합니다. 선택하지 않은 ${s.side === "Right" ? "왼손" : "오른손"}과 그쪽 팔은 입력 추적을 쓰지 않고 모델의 기본 자세로 둡니다.`}
+              </p>
+              {s.both && (
+                <div className="seg" aria-label="매핑 편집 대상">
+                  {(["Right", "Left"] as Side[]).map((x) => (
+                    <button key={x} className={s.side === x ? "on" : ""} onClick={() => changeSide(x)}>본 매핑 편집: {x === "Right" ? "오른손" : "왼손"}</button>
+                  ))}
+                </div>
+              )}
               <label>추적 방식
                 <select value={s.backend} onChange={(e) => update({ backend: e.target.value as api.Backend })}>
                   <option value="auto">자동 (영상 추적 + 실패 프레임 재검출)</option>
@@ -811,7 +892,7 @@ export function App() {
                   <option value="legacy">이전 방식 (프레임별 독립 검출)</option>
                 </select>
               </label>
-              <label><input type="checkbox" checked={s.anyHand} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
+              <label><input type="checkbox" checked={s.anyHand || s.both} disabled={s.both} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
               <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
               <div className="calc">
                 선택 {s.end - s.start + 1}프레임 · {duration.toFixed(3)}초<br />
@@ -910,6 +991,11 @@ export function App() {
             <button className={fixedCam ? "on" : ""} onClick={() => setFixedCam(true)}>1인칭 고정</button>
           </div>
           <span className="sep" />
+          <div className="seg" title="3D 카메라 범위">
+            <button className={focus === "all" ? "on" : ""} onClick={() => setFocus("all")}>양손·양팔 전체</button>
+            <button className={focus === "hand" ? "on" : ""} onClick={() => setFocus("hand")}>추적 손 확대</button>
+          </div>
+          <span className="sep" />
           <div className="seg" title="같은 시점에서 비교">
             <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정본</button>
             <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!rawAxes}>원본(무보정)</button>
@@ -928,6 +1014,7 @@ export function App() {
           </div>
           <div className="pane three-pane">
             <div ref={host3d} className="host3d" />
+            {meshHint && <span className="badge bad low">{meshHint}</span>}
             {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
             {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : "분석 후 3D 결과가 표시됩니다"}</span>}
           </div>
@@ -1213,6 +1300,7 @@ export function App() {
             <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
             <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
             <dt>적용 본</dt><dd>{selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
+            <dt>손</dt><dd>{s.both ? "양손 (두 손 모두 추적)" : `${s.side === "Right" ? "오른손" : "왼손"}만 · ${s.side === "Right" ? "왼손" : "오른손"}은 기본 자세`}</dd>
             <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지(손가락만)"}</dd>
             <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
             {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
