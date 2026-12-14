@@ -1,5 +1,5 @@
 # frontend 예상 API 계약 (frontend/src/api.ts 한 곳에서만 호출)
-기준: API.md + D:/Orca/HandMotion-Studio codex/p0 의 server.py. base = same-origin /api (dev: Vite proxy -> http://127.0.0.1:8000).
+기준: API.md + codex/p0 브랜치의 server.py. base = same-origin /api (dev: Vite proxy -> http://127.0.0.1:8000).
 
 사용 엔드포인트
 - POST /videos (multipart file) -> {id,url,width,height,fps,vfr,duration,times[],codec}. 실패는 422 {detail:"<codec> frame N: ... Try H.264 MP4."} 를 그대로 보여주고 변환 안내(H.264 MP4)를 덧붙임.
