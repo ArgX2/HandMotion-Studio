@@ -6,3 +6,5 @@ node_modules/
 dist/
 *.task
 .ruff_cache/
+sample.glb
+hand.task.tmp

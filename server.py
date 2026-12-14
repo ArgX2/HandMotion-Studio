@@ -1,18 +1,44 @@
-import hashlib, json, os, sqlite3, tempfile, uuid, shutil, threading
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from typing import Annotated, Literal
+
 import av
-from fastapi import FastAPI, HTTPException, UploadFile, Request
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from starlette.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from typing import Annotated
+from scipy.spatial.transform import Rotation as R
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+import motion
+import rig
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
 MODEL = ROOT / "hand.task"
-app = FastAPI(docs_url=None, redoc_url=None)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if os.environ.get("HANDMOTION_OPEN") == "1":
+        import webbrowser
+
+        threading.Timer(0.7, webbrowser.open, args=["http://127.0.0.1:8000/"]).start()
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
 origins = [
     f"http://{host}:{port}"
     for host in ("localhost", "127.0.0.1")
@@ -100,7 +126,9 @@ def upload_video(file: UploadFile):
     times = []
     codec = "unknown"
     try:
-        with av.open(str(path)) as container:
+        with av.open(
+            str(path), format="mov", options={"protocol_whitelist": "file"}
+        ) as container:
             if not container.streams.video:
                 raise ValueError("No video stream")
             stream = container.streams.video[0]
@@ -123,17 +151,17 @@ def upload_video(file: UploadFile):
             )
             duration = times[-1] + last
             deltas = [b - a for a, b in zip(times, times[1:] + [duration])]
-            data = dict(
-                id=key,
-                url="/api/files/" + path.name,
-                width=frame.width,
-                height=frame.height,
-                codec=codec,
-                duration=duration,
-                times=times,
-                fps=len(times) / duration,
-                vfr=max(deltas) - min(deltas) > 1.01 * float(stream.time_base),
-            )
+            data = {
+                "id": key,
+                "url": "/api/files/" + path.name,
+                "width": frame.width,
+                "height": frame.height,
+                "codec": codec,
+                "duration": duration,
+                "times": times,
+                "fps": len(times) / duration,
+                "vfr": max(deltas) - min(deltas) > 1.01 * float(stream.time_base),
+            }
     except (av.error.FFmpegError, ValueError) as e:
         raise ValueError(f"{codec} frame {len(times)}: {e}. Try H.264 MP4.") from e
     save(meta, data)
@@ -176,7 +204,12 @@ def detect(engine, frame):
         return [[p.x, p.y, p.z] for p in points]
 
     return [
-        dict(side=h[0].category_name, score=h[0].score, image=xyz(im), world=xyz(w))
+        {
+            "side": h[0].category_name,
+            "score": h[0].score,
+            "image": xyz(im),
+            "world": xyz(w),
+        }
         for h, im, w in zip(
             result.handedness, result.hand_landmarks, result.hand_world_landmarks
         )
@@ -196,8 +229,6 @@ def database(video):
     return db
 
 
-from contextlib import closing
-
 jobs = {}
 pool = ThreadPoolExecutor(max_workers=1)
 
@@ -215,7 +246,12 @@ def analyze(span, info, cancel):
             info.update(done=len(cached), cached=len(cached))
             if len(cached) < info["total"] and not cancel.is_set():
                 path = DATA / Path(span.meta()["url"]).name
-                with detector() as engine, av.open(str(path)) as src:
+                with (
+                    detector() as engine,
+                    av.open(
+                        str(path), format="mov", options={"protocol_whitelist": "file"}
+                    ) as src,
+                ):
                     for i, frame in enumerate(src.decode(video=0)):
                         if cancel.is_set() or i > span.end:
                             break
@@ -233,7 +269,7 @@ def analyze(span, info, cancel):
             info["status"] = "complete"
         else:
             raise ValueError("Unexpected end of video")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - expose native worker failures to polling clients
         info.update(status="error", error=str(e))
 
 
@@ -241,9 +277,13 @@ def analyze(span, info, cancel):
 def track(span: Span):
     span.meta()
     key = uuid.uuid4().hex
-    info = dict(
-        id=key, status="running", done=0, cached=0, total=span.end - span.start + 1
-    )
+    info = {
+        "id": key,
+        "status": "running",
+        "done": 0,
+        "cached": 0,
+        "total": span.end - span.start + 1,
+    }
     cancel = threading.Event()
     jobs[key] = info, cancel
     pool.submit(analyze, span, info, cancel)
@@ -276,21 +316,23 @@ def raw(video: ID, start: int, end: int):
             (start, end),
         )
         frames = [
-            dict(frame=i, time=t[i], duration=t[i + 1] - t[i], hands=json.loads(h))
+            {
+                "frame": i,
+                "time": t[i],
+                "duration": t[i + 1] - t[i],
+                "hands": json.loads(h),
+            }
             for i, h in rows
         ]
     if len(frames) != end - start + 1:
         raise HTTPException(409, "Track this range first")
-    return dict(
-        video=video,
-        frames=frames,
-        image="normalized screen xyz",
-        world="hand-centered meters",
-    )
+    return {
+        "video": video,
+        "frames": frames,
+        "image": "normalized screen xyz",
+        "world": "hand-centered meters",
+    }
 
-
-import rig
-from typing import Literal
 
 Side = Literal["Right", "Left"]
 
@@ -299,7 +341,7 @@ def load_rig(key):
     path = DATA / (key + ".glb")
     if key == "standard" and not path.exists():
         DATA.mkdir(exist_ok=True)
-        path.write_bytes(rig.pack(rig.standard()))
+        path.write_bytes(motion.standard_glb())
     if not path.exists():
         raise HTTPException(404, "Rig missing")
     try:
@@ -312,7 +354,12 @@ def load_rig(key):
 @app.get("/api/rigs/{id}")
 def rig_info(id: ID):
     r, _, _ = load_rig(id)
-    return dict(id=id, url=f"/api/files/{id}.glb", nodes=r.info, mapping=r.auto())
+    return {
+        "id": id,
+        "url": f"/api/files/{id}.glb",
+        "nodes": r.info,
+        "mapping": r.auto(),
+    }
 
 
 @app.post("/api/rigs")
@@ -331,8 +378,9 @@ class Mapping(BaseModel):
 @app.post("/api/map")
 def remap(req: Mapping):
     r, _, _ = load_rig(req.rig)
-    m = r.auto(req.side, req.mapping, req.locked)
-    return dict(mapping=m, errors=r.errors(m, req.side))
+    side = "Right" if req.rig == "standard" else req.side
+    m = r.auto(side, req.mapping, req.locked)
+    return {"mapping": m, "errors": r.errors(m, side)}
 
 
 class Clip(Span):
@@ -344,17 +392,22 @@ class Clip(Span):
     fps: Literal[24, 30, 60] = 60
     smoothing: float = Field(default=0.2, ge=0, le=1)
     gap: Literal["hold", "rest"] | None = None
+    swaps: list[tuple[int, int]] = []
 
 
 def poses(clip, r):
-    m = clip.mapping if clip.mapping is not None else r.auto(clip.side)
-    if errors := r.errors(m, clip.side, clip.selected):
+    side = "Right" if clip.rig == "standard" else clip.side
+    if len(set(clip.selected)) != len(clip.selected):
+        raise ValueError("Duplicate selected role")
+    m = clip.mapping if clip.mapping is not None else r.auto(side)
+    if errors := r.errors(m, side, clip.selected):
         raise HTTPException(422, errors)
     frames = raw(clip.video, clip.start, clip.end)["frames"]
 
     def points(row):
+        swap = any(a <= row["frame"] <= b for a, b in clip.swaps)
         hand = max(
-            (h for h in row["hands"] if h["side"] == clip.side),
+            (h for h in row["hands"] if (h["side"] == clip.side) != swap),
             key=lambda h: h["score"],
             default=None,
         )
@@ -383,4 +436,66 @@ def poses(clip, r):
 @app.post("/api/poses")
 def preview(clip: Clip):
     m, frames, warnings = poses(clip, load_rig(clip.rig)[0])
-    return dict(mapping=m, frames=frames, warnings=warnings)
+    return {"mapping": m, "frames": frames, "warnings": warnings}
+
+
+def calculate(clip, r):
+    m, rows, warnings = poses(clip, r)
+    rest = np.array(
+        [R.from_matrix(rig.orientation(r.local[m[k]])).as_quat() for k in clip.selected]
+    )
+    return m, motion.process(rows, clip, rest, warnings)
+
+
+@app.post("/api/axes")
+def axes(clip: Clip):
+    r, _, _ = load_rig(clip.rig)
+    m, result = calculate(clip, r)
+    return dict(result, mapping=m)
+
+
+@app.post("/api/glb")
+def glb(clip: Clip):
+    r, doc, blob = load_rig(clip.rig)
+    m, result = calculate(clip, r)
+    data = motion.animate(doc, blob, m, result)
+    return Response(
+        data,
+        media_type="model/gltf-binary",
+        headers={"Content-Disposition": 'attachment; filename="HandMotion.glb"'},
+    )
+
+
+@app.put("/api/projects/{id}")
+def put_project(id: ID, body: dict):
+    save(DATA / "projects" / ("project-" + id + ".json"), {"version": 1, "state": body})
+    return body
+
+
+@app.get("/api/projects/{id}")
+def get_project(id: ID):
+    return read(DATA / "projects" / ("project-" + id + ".json"))["state"]
+
+
+@app.get("/api/projects")
+def projects():
+    return sorted(p.stem[8:] for p in (DATA / "projects").glob("project-*.json"))
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": MODEL.is_file()}
+
+
+dist = ROOT / "frontend" / "dist"
+if (dist / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=dist, html=True))
+else:
+
+    @app.get("/")
+    def home():
+        return {
+            "service": "HandMotion Studio",
+            "contract": "/openapi.json",
+            "frontend": "Build frontend/dist to enable UI",
+        }

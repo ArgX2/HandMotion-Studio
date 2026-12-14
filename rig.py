@@ -1,4 +1,7 @@
-import json, struct, re
+import json
+import re
+import struct
+
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
@@ -27,25 +30,30 @@ def unpack(data):
 
 
 def standard():
-    nodes = [dict(name="hand_r", children=[])]
+    nodes = [{"name": "hand_r", "children": []}]
     for finger, x in zip(FINGERS, [-0.047, -0.024, 0, 0.022, 0.042]):
         parent = 0
         for i in range(1, 5):
             nodes[parent]["children"].append(len(nodes))
             parent = len(nodes)
             nodes.append(
-                dict(
-                    name=f"{finger}_{i:02}_r",
-                    translation=[x, 0.034 if finger == "thumb" else 0.08, 0]
+                {
+                    "name": f"{finger}_{i:02}_r",
+                    "translation": [x, 0.034 if finger == "thumb" else 0.08, 0]
                     if i == 1
                     else [0, [0, 0, 0.04, 0.027, 0.02][i], 0],
-                    children=[],
-                )
+                    "children": [],
+                }
             )
     for node in nodes:
         if not node["children"]:
             del node["children"]
-    return dict(asset={"version": "2.0"}, scene=0, scenes=[{"nodes": [0]}], nodes=nodes)
+    return {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": nodes,
+    }
 
 
 def names(name):
@@ -107,12 +115,12 @@ class Rig:
                 world = world @ self.local[j]
             self.world.append(world)
             self.info.append(
-                dict(
-                    id=i,
-                    name=node.get("name", str(i)),
-                    parent=self.parents.get(i),
-                    path="/".join(nodes[j].get("name", str(j)) for j in path),
-                )
+                {
+                    "id": i,
+                    "name": node.get("name", str(i)),
+                    "parent": self.parents.get(i),
+                    "path": "/".join(nodes[j].get("name", str(j)) for j in path),
+                }
             )
 
     def chain(self, i):

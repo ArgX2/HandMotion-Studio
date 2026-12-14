@@ -1,6 +1,15 @@
-import av, numpy as np, pytest, time
-import server as s
+import json
+import time
+from contextlib import closing
+
+import av
+import numpy as np
+import pytest
 from fastapi.testclient import TestClient
+from scipy.spatial.transform import Rotation as R
+
+import rig
+import server as s
 
 
 @pytest.fixture
@@ -13,7 +22,7 @@ def movie(client, n=6):
     path = s.DATA / "test.mp4"
     with av.open(str(path), "w") as c:
         st = c.add_stream("mpeg4", rate=60)
-        st.width = st.height = 128
+        st.cctx.width = st.cctx.height = 128
         for i in range(n):
             frame = av.VideoFrame.from_ndarray(
                 np.zeros((128, 128, 3), dtype=np.uint8), format="rgb24"
@@ -39,7 +48,7 @@ def run(client, span):
 
 def test_cache(client, monkeypatch):
     key = movie(client)
-    span = dict(video=key, start=1, end=5)
+    span = {"video": key, "start": 1, "end": 5}
     assert run(client, span)["done"] == 5
     monkeypatch.setattr(s, "detector", lambda: pytest.fail("cache miss"))
     assert run(client, span)["cached"] == 5
@@ -52,10 +61,6 @@ def test_cache(client, monkeypatch):
         ).status_code
         == 403
     )
-
-
-import rig
-from scipy.spatial.transform import Rotation as R
 
 
 def points(angle=0):
@@ -90,9 +95,158 @@ def test_T04(client):
     info = client.post("/api/rigs", files={"file": ("rig.glb", rig.pack(doc))}).json()
     assert "index2" not in info["mapping"]
     data = client.post(
-        "/api/map", json=dict(rig=info["id"], mapping={"index2": 6}, locked=["index2"])
+        "/api/map",
+        json={"rig": info["id"], "mapping": {"index2": 6}, "locked": ["index2"]},
     ).json()
     assert data["errors"] == {} and data["mapping"]["index2"] == 6
     r = rig.Rig(doc)
     for i in [5, 8]:
         assert r.errors(dict(data["mapping"], index2=i), "Right")
+
+
+def seed(n=240, missing=(), times=None):
+    key = "a" * 64
+    times = times or [i / 60 for i in range(n + 1)]
+    s.save(s.DATA / (key + ".json"), {"times": times[:-1], "duration": times[-1]})
+    with closing(s.database(key)) as db, db:
+        for i in range(n):
+            hands = (
+                []
+                if i in missing
+                else [{"side": "Right", "score": 1, "world": points(i % 60)}]
+            )
+            db.execute("INSERT INTO observations VALUES (?,?)", (i, json.dumps(hands)))
+    return {"video": key, "start": 0, "end": n - 1, "smoothing": 0}
+
+
+def test_T01_T08(client, monkeypatch):
+    clip = dict(seed(), start=120)
+    for fps in (24, 30, 60):
+        clip.update(fps=fps)
+        res = client.post("/api/axes", json=clip).json()
+        assert res["duration"] == 2 and res["count"] == 2 * fps
+    info = client.get("/api/rigs/standard").json()
+    uploaded = client.post(
+        "/api/rigs", files={"file": ("skin.glb", client.get(info["url"]).content)}
+    ).json()
+    clip.update(mapping=uploaded["mapping"], rig=uploaded["id"], smoothing=0.2)
+    monkeypatch.setattr(s, "detector", lambda: pytest.fail("unnecessary tracking"))
+    assert client.put("/api/projects/demo", json=clip).is_success
+    first = client.post("/api/glb", json=clip)
+    assert first.is_success, first.text
+    fresh = TestClient(s.app)
+    assert fresh.get("/api/projects").json() == ["demo"]
+    saved = fresh.get("/api/projects/demo").json()
+    assert saved == clip
+    assert first.content == fresh.post("/api/glb", json=saved).content
+    doc, _blob = rig.unpack(first.content)
+    before, _ = rig.unpack(client.get(info["url"]).content)
+    assert doc["nodes"] == before["nodes"] and doc["skins"] == before["skins"]
+    anim = doc["animations"][-1]
+    assert [ch["target"]["node"] for ch in anim["channels"]] == [5, 6, 7]
+    acc = doc["accessors"][anim["samplers"][0]["input"]]
+    assert acc["count"] == 121 and acc["max"] == [2]
+    clip["mapping"]["index2"] = 5
+    assert client.post("/api/glb", json=clip).status_code == 422
+
+
+def test_T02(client):
+    clip = seed(4, times=[0, 0.01, 0.06, 0.09, 0.15])
+    clip.update(start=1, end=2)
+    out = client.post("/api/axes", json=clip).json()
+    assert out["duration"] == pytest.approx(0.08)
+    assert out["count"] == 5
+    assert np.degrees(
+        R.from_quat(out["frames"][-1]["rotations"]["index1"]).magnitude()
+    ) == pytest.approx(1)
+    clip.update(start=3, end=3)
+    assert client.post("/api/glb", json=clip).is_success
+
+
+def test_T06(client):
+    clip = seed(30, [3, 4, 5, *range(10, 22)])
+    res = client.post("/api/axes", json=clip).json()
+    assert res["interpolated"] == 3 and sum(f["missing"] for f in res["frames"]) == 12
+    assert not s.raw(clip["video"], 3, 3)["frames"][0]["hands"]
+    assert client.post("/api/glb", json=clip).status_code == 422
+    clip.update(gap="hold")
+    assert client.post("/api/glb", json=clip).is_success
+    clip.update(start=10)
+    assert client.post("/api/glb", json=clip).status_code == 422
+
+
+def test_T11(client, monkeypatch):
+    key = movie(client)
+    span = s.Span(video=key, start=0, end=5)
+    event = s.threading.Event()
+
+    def stop(*args):
+        event.set()
+        return []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "detect", stop)
+        info = {"total": 6}
+        s.analyze(span, info, event)
+        assert info["status"] == "cancelled" and info["done"] == 1
+    assert run(client, span.model_dump())["cached"] == 1
+
+
+def test_T05(client):
+    clip = seed(5)
+    clip.update(swaps=[[2, 3]], mirrorPreview=True)
+    res = client.post("/api/poses", json=clip).json()
+    assert [f["rotations"] is None for f in res["frames"]] == [
+        False,
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert all(
+        f["hands"][0]["side"] == "Right" for f in s.raw(clip["video"], 0, 4)["frames"]
+    )
+
+
+def test_cli_restore(client, monkeypatch):
+    import socket
+    from argparse import Namespace
+
+    from convert import convert
+
+    def block(*args):
+        raise AssertionError("Outbound connection")
+
+    monkeypatch.setattr(socket.socket, "connect", block)
+    clip = seed(12)
+    path = s.DATA / "input.json"
+    s.save(path, clip)
+    convert(Namespace(project=path, raw_only=False, overlay=False))
+    exported = next((s.DATA / "exports").iterdir())
+    assert (exported / "motion.glb").read_bytes()[:4] == b"glTF"
+    assert s.read(exported / "axes.json")["count"] == 12
+
+
+def test_overlay(client):
+    from convert import overlay
+
+    key = movie(client)
+    clip = s.Clip(video=key, start=2, end=5)
+    path = s.DATA / "overlay.mp4"
+    rows = [
+        {
+            "time": i / 60,
+            "hands": [
+                {
+                    "side": "Right",
+                    "image": [[0.1 + i * 0.035, 0.5, 0] for i in range(21)],
+                }
+            ],
+        }
+        for i in range(4)
+    ]
+    overlay(clip, rows, path)
+    with av.open(str(path)) as src:
+        frames = list(src.decode(video=0))
+        assert len(frames) == 4
+        assert frames[-1].to_ndarray(format="rgb24")[60:69, 12:105, 1].mean() > 75
