@@ -29,6 +29,7 @@ import follow
 import motion
 import outputs
 import rig
+import tracking
 import validate
 from errors import INTERNAL, AppError, issue
 
@@ -225,6 +226,7 @@ class Span(BaseModel):
     video: ID
     start: int = Field(ge=0)
     end: int
+    backend: Literal["auto", "mediapipe", "legacy"] = "auto"
 
     def meta(self):
         data = video_meta(self.video)
@@ -233,50 +235,16 @@ class Span(BaseModel):
         return data
 
 
-def detector():
-    # MediaPipe imports matplotlib even for headless inference. A restricted
-    # worker may have no writable user profile. Respect explicit overrides.
-    os.environ.setdefault("MPLCONFIGDIR", str(DATA / "matplotlib"))
-    import mediapipe as mp
-
-    vision = mp.tasks.vision
-    opts = vision.HandLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_buffer=MODEL.read_bytes()),
-        num_hands=2,
-    )
-    return vision.HandLandmarker.create_from_options(opts)
-
-
-def detect(engine, frame):
-    import mediapipe as mp
-
-    result = engine.detect(
-        mp.Image(
-            image_format=mp.ImageFormat.SRGB, data=frame.to_ndarray(format="rgb24")
-        )
-    )
-
-    def xyz(points):
-        return [[p.x, p.y, p.z] for p in points]
-
-    return [
-        {
-            "side": h[0].category_name,
-            "score": h[0].score,
-            "image": xyz(im),
-            "world": xyz(w),
-        }
-        for h, im, w in zip(
-            result.handedness, result.hand_landmarks, result.hand_world_landmarks
-        )
-    ]
-
-
-def database(video):
+def database(video, backend="auto"):
     from importlib.metadata import version
 
+    detector = Path(tracking.default_detector(ROOT))
     tag = hashlib.sha256(
-        MODEL.read_bytes() + version("mediapipe").encode() + b"image-2-v1"
+        MODEL.read_bytes()
+        + version("mediapipe").encode()
+        + backend.encode()
+        + (detector.read_bytes() if backend == "auto" and detector.exists() else b"")
+        + b"tracking-3"
     ).hexdigest()[:16]
     db = sqlite3.connect(DATA / f"{video}-{tag}.sqlite", timeout=20)
     db.execute(
@@ -289,9 +257,20 @@ jobs = {}
 pool = ThreadPoolExecutor(max_workers=1)
 
 
+def detector(backend="auto"):
+    # MediaPipe imports matplotlib even for headless inference. A restricted
+    # worker may have no writable user profile. Respect explicit overrides.
+    os.environ.setdefault("MPLCONFIGDIR", str(DATA / "matplotlib"))
+    return tracking.Tracker(MODEL, backend, tracking.default_detector(ROOT))
+
+
+def detect(engine, index, frame, times):
+    return engine.detect(index, times[index] * 1000, frame.to_ndarray(format="rgb24"))
+
+
 def analyze(span, info, cancel):
     try:
-        with closing(database(span.video)) as db:
+        with closing(database(span.video, span.backend)) as db:
             cached = {
                 i
                 for (i,) in db.execute(
@@ -301,9 +280,11 @@ def analyze(span, info, cancel):
             }
             info.update(done=len(cached), cached=len(cached))
             if len(cached) < info["total"] and not cancel.is_set():
-                path = DATA / Path(span.meta()["url"]).name
+                meta = span.meta()
+                times = meta["times"]
+                path = DATA / Path(meta["url"]).name
                 with (
-                    detector() as engine,
+                    detector(span.backend) as engine,
                     av.open(
                         str(path), format="mov", options={"protocol_whitelist": "file"}
                     ) as src,
@@ -316,7 +297,7 @@ def analyze(span, info, cancel):
                         with db:
                             db.execute(
                                 "INSERT OR REPLACE INTO observations VALUES (?,?)",
-                                (i, json.dumps(detect(engine, frame))),
+                                (i, json.dumps(detect(engine, i, frame, times))),
                             )
                         info["done"] += 1
         if cancel.is_set():
@@ -366,12 +347,17 @@ def suggested(frames):
 
 
 @app.get("/api/raw/{video}")
-def raw(video: ID, start: int, end: int):
+def raw(
+    video: ID,
+    start: int,
+    end: int,
+    backend: Literal["auto", "mediapipe", "legacy"] = "auto",
+):
     if start < 0:
         raise ValueError("Invalid start")
     meta = Span(video=video, start=start, end=end).meta()
     t = meta["times"] + [meta["duration"]]
-    with closing(database(video)) as db:
+    with closing(database(video, backend)) as db:
         rows = db.execute(
             "SELECT i,hands FROM observations WHERE i BETWEEN ? AND ? ORDER BY i",
             (start, end),
@@ -392,6 +378,7 @@ def raw(video: ID, start: int, end: int):
         "frames": frames,
         "sides": follow.counts(frames),
         "suggested_side": suggested(frames),
+        "tracking": tracking.summary(frames, backend),
         "image": "normalized screen xyz",
         "world": "hand-centered meters",
     }
@@ -534,6 +521,9 @@ class Clip(Span):
     arm: armrig.ArmOptions = armrig.ArmOptions()
     strict: bool = False
     fbx_preset: Literal["default", "ue5"] = "default"
+    outliers: float = Field(default=0.5, ge=0, le=1)
+    denoise: float = Field(default=0.4, ge=0, le=1)
+    gap_limit_ms: int = Field(default=80, ge=0, le=2000)
 
 
 def poses(clip, r):
@@ -543,7 +533,7 @@ def poses(clip, r):
     m = clip.mapping if clip.mapping is not None else r.auto(side)
     if errors := r.errors(m, side, clip.selected):
         raise HTTPException(422, errors)
-    frames = raw(clip.video, clip.start, clip.end)["frames"]
+    frames = raw(clip.video, clip.start, clip.end, clip.backend)["frames"]
 
     side_used, warnings = clip.side, []
     seen = follow.counts(frames)
@@ -570,7 +560,7 @@ def poses(clip, r):
             ref = rig.neutral(ref)
         warnings.append("Using a straightened hand as reference")
     else:
-        one = raw(clip.video, clip.reference, clip.reference)["frames"]
+        one = raw(clip.video, clip.reference, clip.reference, clip.backend)["frames"]
         hand = follow.pick(one, side_used, clip.swaps, clip.any_hand)[0]
         ref = hand["world"] if hand else None
     if ref is None:

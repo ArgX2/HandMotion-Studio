@@ -51,7 +51,7 @@ def test_cache(client, monkeypatch):
     key = movie(client)
     span = {"video": key, "start": 1, "end": 5}
     assert run(client, span)["done"] == 5
-    monkeypatch.setattr(s, "detector", lambda: pytest.fail("cache miss"))
+    monkeypatch.setattr(s, "detector", lambda *a: pytest.fail("cache miss"))
     assert run(client, span)["cached"] == 5
     frames = client.get(f"/api/raw/{key}?start=1&end=5").json()["frames"]
     assert len(frames) == 5 and frames[-1]["time"] == pytest.approx(5 / 60)
@@ -117,7 +117,14 @@ def seed(n=240, missing=(), times=None):
                 else [{"side": "Right", "score": 1, "world": points(i % 60)}]
             )
             db.execute("INSERT INTO observations VALUES (?,?)", (i, json.dumps(hands)))
-    return {"video": key, "start": 0, "end": n - 1, "smoothing": 0}
+    return {
+        "video": key,
+        "start": 0,
+        "end": n - 1,
+        "smoothing": 0,
+        "outliers": 0,
+        "denoise": 0,
+    }
 
 
 def test_T01_T08(client, monkeypatch):
@@ -131,7 +138,7 @@ def test_T01_T08(client, monkeypatch):
         "/api/rigs", files={"file": ("skin.glb", client.get(info["url"]).content)}
     ).json()
     clip.update(mapping=uploaded["mapping"], rig=uploaded["id"], smoothing=0.2)
-    monkeypatch.setattr(s, "detector", lambda: pytest.fail("unnecessary tracking"))
+    monkeypatch.setattr(s, "detector", lambda *a: pytest.fail("unnecessary tracking"))
     assert client.put("/api/projects/demo", json=clip).is_success
     first = client.post("/api/glb", json=clip)
     assert first.is_success, first.text

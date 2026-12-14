@@ -139,6 +139,8 @@ export interface GapRun {
   lastFrame: number;
   ms: number;
   kind: GapKind;
+  /** 80ms를 넘지만 사용자가 늘린 한도 안이라 보간됨(신뢰 낮음) */
+  extended?: boolean;
 }
 
 /**
@@ -146,7 +148,8 @@ export interface GapRun {
  * 더 길면 long("80ms 초과"), 선택 구간 처음/끝에 걸리면 edge(경계 누락).
  * 길이는 백엔드와 같게 첫 누락 프레임 시각부터 다음 유효 관측 시각까지로 계산한다.
  */
-export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = []): GapRun[] {
+export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = [], limitMs = GAP_LIMIT_MS): GapRun[] {
+  const limit = Math.max(limitMs, GAP_LIMIT_MS);
   const out: GapRun[] = [];
   let i = 0;
   while (i < frames.length) {
@@ -166,7 +169,8 @@ export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = []): 
       firstFrame: frames[first].frame,
       lastFrame: frames[last].frame,
       ms,
-      kind: edge ? "edge" : ms <= GAP_LIMIT_MS + 1e-6 ? "interp" : "long",
+      kind: edge ? "edge" : ms <= limit + 1e-6 ? "interp" : "long",
+      ...(!edge && ms > GAP_LIMIT_MS + 1e-6 && ms <= limit + 1e-6 ? { extended: true } : {}),
     });
   }
   return out;
@@ -175,7 +179,7 @@ export function analyzeGaps(frames: RawFrame[], side: Side, swaps: Swaps = []): 
 export function gapText(g: GapRun): string {
   const range = g.firstFrame === g.lastFrame ? `프레임 ${g.firstFrame}` : `프레임 ${g.firstFrame}~${g.lastFrame}`;
   const ms = Math.round(g.ms);
-  if (g.kind === "interp") return `${range} · ${ms}ms · 보간 대상`;
+  if (g.kind === "interp") return `${range} · ${ms}ms · ${g.extended ? "길이 연장 보간 (신뢰 낮음)" : "보간 대상"}`;
   if (g.kind === "long") return `${range} · ${ms}ms · 80ms 초과 (자동 보간 안 함)`;
   return `${range} · ${ms}ms · 경계 누락 (한쪽에 관측 없음, 보간 불가)`;
 }
@@ -189,8 +193,8 @@ export interface TrackStats {
   firstMissing: boolean;
   unresolved: boolean;
 }
-export function trackStats(frames: RawFrame[], side: Side, swaps: Swaps = []): TrackStats {
-  const gaps = analyzeGaps(frames, side, swaps);
+export function trackStats(frames: RawFrame[], side: Side, swaps: Swaps = [], limitMs = GAP_LIMIT_MS): TrackStats {
+  const gaps = analyzeGaps(frames, side, swaps, limitMs);
   const missing = gaps.reduce((a, g) => a + (g.last - g.first + 1), 0);
   return {
     detectedRatio: frames.length ? (frames.length - missing) / frames.length : 0,
@@ -204,9 +208,9 @@ export function trackStats(frames: RawFrame[], side: Side, swaps: Swaps = []): T
 }
 
 /** 프레임별 상태: 0 검출, 1 보간 대상, 2 80ms 초과, 3 경계 누락 */
-export function frameStatus(frames: RawFrame[], side: Side, swaps: Swaps = []): Uint8Array {
+export function frameStatus(frames: RawFrame[], side: Side, swaps: Swaps = [], limitMs = GAP_LIMIT_MS): Uint8Array {
   const s = new Uint8Array(frames.length);
-  for (const g of analyzeGaps(frames, side, swaps))
+  for (const g of analyzeGaps(frames, side, swaps, limitMs))
     s.fill(g.kind === "interp" ? 1 : g.kind === "long" ? 2 : 3, g.first, g.last + 1);
   return s;
 }

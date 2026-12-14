@@ -70,6 +70,18 @@ describe("T06 누락 분류", () => {
     expect(Math.round(g[0].ms)).toBe(50);
     expect(Math.round(g[1].ms)).toBe(200);
   });
+  it("사용자가 늘린 한도 안의 누락은 보간 대상이며 신뢰 낮음으로 표시", () => {
+    const f = frames("oooxxxooooxxxxxxxxxxxxoo");
+    const g = analyzeGaps(f, "Right", [], 300);
+    expect(g.map((x) => x.kind)).toEqual(["interp", "interp"]);
+    expect(g.map((x) => !!x.extended)).toEqual([false, true]);
+    expect(trackStats(f, "Right", [], 300).unresolved).toBe(false);
+    expect(analyzeGaps(f, "Right", [], 150)[1].kind).toBe("long");
+    expect(analyzeGaps(f, "Right", [], 10)[1].kind).toBe("long"); // 80ms 아래로는 내려가지 않음
+  });
+  it("경계 누락은 한도를 늘려도 보간 대상이 아님", () => {
+    expect(analyzeGaps(frames("xxooxx"), "Right", [], 1000).map((x) => x.kind)).toEqual(["edge", "edge"]);
+  });
   it("경계 누락은 보간 대상이 아님", () => {
     const g = analyzeGaps(frames("xxooxx"), "Right");
     expect(g.map((x) => x.kind)).toEqual(["edge", "edge"]);
