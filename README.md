@@ -12,11 +12,28 @@ Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\s
 
 0부터 양 끝을 포함합니다. --rig 생략 시 표준 오른손, --side 기본값은 Right입니다. --reference는 분석된 프레임만 지정하세요. 생략하면 첫 검출 자세를 사용합니다. 기본 적용 대상은 검지 세 마디입니다. 출력 폴더마다 clip.json과 raw.json을 남깁니다. --overlay는 무음 21점 관절선 영상을 추가합니다. --raw-only를 빼면 axes.json과 motion.glb도 생성합니다. 긴 누락에는 --gap rest 또는 --gap hold를 명시합니다. 첫 포즈가 없으면 hold를 사용할 수 없습니다. clip.json을 수정해 mapping과 selected, swaps 및 gap을 바꾼 뒤 --project로 재실행할 수 있습니다.
 
-입력 복사본과 프레임별 SQLite, 프로젝트 및 출력은 .data 아래에만 보관합니다. 복원하려면 이 폴더 전체와 동일 모델 및 패키지 버전을 유지하세요. 원본은 수정하지 않습니다. 내보낸 HandMotion 애니메이션은 선택한 본의 회전만 포함합니다. 기존 애니메이션과 별도이며 재생 시 본 마스크가 필요합니다.
+입력 복사본과 프레임별 SQLite, 프로젝트 및 출력은 .data 아래에만 보관합니다. 복원하려면 이 폴더 전체와 동일 모델 및 패키지 버전을 유지하세요. 원본은 수정하지 않습니다. --animation을 생략하면 선택한 본의 회전만 포함한 독립 클립을 추가합니다. 독립 클립을 기존 동작과 함께 재생하려면 본 마스크가 필요합니다.
+
+## 기존 팔 동작에 검지 덧입히기
+
+아래 명령은 60fps 영상 120~239번의 오른손 검지 세 마디를 기존 GLB의 첫 애니메이션 1초 이상 3초 미만에 합성합니다. 출력 motion.glb에서 마지막 **HandMotion Composite**를 재생하세요. 기존 애니메이션도 그대로 들어 있습니다.
+
+```powershell
+.venv\Scripts\python convert.py --video .\take.mp4 --rig .\arms.glb --start 120 --end 239 --reference 120 --fps 60 --animation 0 --insert 1 --weight 1 --fade-in 0.1 --fade-out 0.1
+```
+
+--animation은 0부터 시작합니다. --insert와 양쪽 페이드는 초 단위이며 구간 안에서만 혼합합니다. --weight는 기존 자세 0부터 새 자세 1까지입니다. 페이드가 겹치면 두 가중치 중 작은 값을 적용합니다. 삽입 구간 전체가 기존 클립 안에 있어야 합니다. 선택한 본의 회전은 기존 키가 없거나 LINEAR 보간의 일반 float 키여야 합니다. STEP·CUBICSPLINE 및 희소 회전 트랙은 선택 시 오류를 반환합니다. 비선택 트랙은 그대로 복사합니다. 페이드 0의 급격한 전환은 매우 가까운 두 키를 사용하므로 키를 병합하는 임포터에서는 짧은 페이드를 권장합니다.
+
+실제 영상 없이 합성 예제를 만들고 Blender에서 비교하려면 아래 명령을 실행합니다. .data/T10 아래에 base.glb, combined.glb, preview.json을 생성합니다.
+
+```powershell
+.venv\Scripts\python test_composite.py
+& 'C:\Program Files\Blender Foundation\Blender 5.1\blender.exe' --background --factory-startup --python-exit-code 1 --python blender_composite.py
+```
 
 ## 검증
 
-`.\start.cmd test`로 10개 시험을 수행합니다. Starlette TestClient의 httpx 지원 중단 예정 경고가 발생합니다. Blender 검사는 아래처럼 실행합니다. sample.py는 기존 sample.glb를 덮어쓰지 않습니다.
+`.\start.cmd test`로 13개 시험을 수행합니다. Starlette TestClient의 httpx 지원 중단 예정 경고가 발생합니다. Blender 검사는 아래처럼 실행합니다. sample.py는 기존 sample.glb를 덮어쓰지 않습니다.
 
 ```powershell
 .venv\Scripts\python sample.py
@@ -33,7 +50,7 @@ Python 3.13과 Windows Python Launcher가 필요합니다. PowerShell에서 `.\s
 |T06|3프레임 보간, 12프레임 경고 및 원본 보존|
 |T08|빈 MP4를 실제 MediaPipe로 처리 후 재호출 없이 캐시 사용. 합성 스킨 GLB 재등록과 프로젝트 재로드 후 GLB 바이트 일치|
 |T09 부분|Blender 5.1.2 합성 GLB 0~120, 검지 계층과 30프레임 +30도, 중지 유지. 엔진·실제 리그 미검증|
-|T10 대기|기존 클립 합성은 P1. 실제 팔 클립 필요|
+|T10 합성 자료 통과|4초 중 2초간 검지 세 본 합성. Blender 5.1.2에서 241개 시점 비교 시 비선택 본 로컬 행렬 차이 0, 검지 구간 밖 최대 각도 차이 0.00695도, 구간 내 미리보기 대비 최대 0.000014도. 실제 팔 클립 추가 검증 필요|
 |T11 부분|취소 후 1프레임 재사용과 Python 소켓 연결 차단 상태의 캐시 출력. 물리적 오프라인 전 과정 미검증|
 
 실제 60fps 손 촬영본, 가림·교차 영상과 사용자 스킨 GLB가 없어 검출 정확도, 실제 굽힘 방향 및 축 호환성은 미확인입니다. 기본 손은 시각화용 단순 스킨입니다. 외부 URI가 없는 GLB 2.0을 사용하세요. 전단 변환·음수 스케일, 다중 리그 자동 선택, 영상 회전 보정 및 교차 자동 판정은 지원하지 않습니다. 이름과 계층으로 후보를 찾고 불명확하면 직접 지정합니다. 좌우 분류 점수는 관절 신뢰도가 아닙니다.

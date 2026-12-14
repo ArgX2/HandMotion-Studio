@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from scipy.spatial.transform import Rotation as R
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import composition
 import motion
 import rig
 
@@ -353,8 +354,9 @@ def load_rig(key):
 
 @app.get("/api/rigs/{id}")
 def rig_info(id: ID):
-    r, _, _ = load_rig(id)
+    r, doc, _ = load_rig(id)
     return {
+        "animations": composition.animations(doc),
         "id": id,
         "url": f"/api/files/{id}.glb",
         "nodes": r.info,
@@ -384,6 +386,7 @@ def remap(req: Mapping):
 
 
 class Clip(Span):
+    composite: composition.Composite | None = None
     side: Side = "Right"
     rig: ID = "standard"
     mapping: dict[str, int] | None = None
@@ -439,26 +442,32 @@ def preview(clip: Clip):
     return {"mapping": m, "frames": frames, "warnings": warnings}
 
 
-def calculate(clip, r):
+def calculate(clip, r, doc, blob):
     m, rows, warnings = poses(clip, r)
     rest = np.array(
         [R.from_matrix(rig.orientation(r.local[m[k]])).as_quat() for k in clip.selected]
     )
-    return m, motion.process(rows, clip, rest, warnings)
+    result = motion.process(rows, clip, rest, warnings)
+    if clip.composite:
+        composition.compose(doc, blob, m, result, clip.composite, rest)
+    return m, result
 
 
 @app.post("/api/axes")
 def axes(clip: Clip):
-    r, _, _ = load_rig(clip.rig)
-    m, result = calculate(clip, r)
+    m, result = calculate(clip, *load_rig(clip.rig))
     return dict(result, mapping=m)
 
 
 @app.post("/api/glb")
 def glb(clip: Clip):
     r, doc, blob = load_rig(clip.rig)
-    m, result = calculate(clip, r)
-    data = motion.animate(doc, blob, m, result)
+    m, result = calculate(clip, r, doc, blob)
+    data = (
+        composition.export(doc, blob, result["composite"])
+        if clip.composite
+        else motion.animate(doc, blob, m, result)
+    )
     return Response(
         data,
         media_type="model/gltf-binary",

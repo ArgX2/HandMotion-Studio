@@ -81,6 +81,15 @@ def convert(args):
             reference=args.reference,
             fps=args.fps,
             gap=args.gap,
+            composite={
+                "animation": args.animation,
+                "insert": args.insert,
+                "weight": args.weight,
+                "fadeIn": args.fade_in,
+                "fadeOut": args.fade_out,
+            }
+            if args.animation is not None
+            else None,
         )
         clip.mapping = s.remap(s.Mapping(rig=rig, side=clip.side))["mapping"]
     info = s.track(clip)
@@ -130,6 +139,13 @@ if __name__ == "__main__":
         "--project", type=Path, help="Use all settings from a saved clip.json"
     )
     parser.add_argument("--rig", type=Path)
+    parser.add_argument(
+        "--animation", type=int, help="Zero-based GLB base animation index"
+    )
+    parser.add_argument("--insert", type=float, default=0)
+    parser.add_argument("--weight", type=float, default=1)
+    parser.add_argument("--fade-in", type=float, default=0.1)
+    parser.add_argument("--fade-out", type=float, default=0.1)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int)
     parser.add_argument("--reference", type=int)

@@ -9,3 +9,9 @@ http://127.0.0.1:8000/api (Vite port 5173 allowed). JSON except uploads. Frames 
 
 - POST /poses accepts Clip and returns {mapping,frames,warnings} at native frame times, before smoothing. Optional Clip.swaps is an array of inclusive [start,end] pairs switching source labels only. The standard target is right-handed. /axes includes per-sample axes, missing, interpolated and the resolved mapping. For valid axis data without a user rig, use standard and omit mapping.
 - GET /health -> {ok:boolean}. Installation downloads only dependencies and model. API uses local uploads and content-addressed files.
+
+## T10 · optional composition
+- GET /rigs/{id} and POST /rigs also return animations: [{index,name,duration}] in seconds. Select by zero-based index.
+- Pass Clip.composite = {"animation":0,"insert":1,"weight":1,"fadeIn":0.1,"fadeOut":0.1} to /axes and /glb. Only animation is required. Defaults insert 0 seconds, weight 1 (0..1), fades 0.1 seconds each. Omit composite for standalone P0. Save it with Clip.
+- /axes keeps source sample times and count, returns blended local rotations and axes at these times, plus composite = {animation,insert,end,duration,tracks:[{node,role,times,rotations}]}. Track times are absolute on the base animation. Preview the base at insert + frame.time, then override only listed local quaternions with these LINEAR (shortest SLERP) tracks. /poses stays raw. /glb appends the full combined animation last and retains the original animations.
+- The whole insertion must fit. Selected rotation channels must be LINEAR or absent. Unsupported encodings and unresolved gaps return HTTP 422. Other channels stay untouched.

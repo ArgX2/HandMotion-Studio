@@ -129,6 +129,16 @@ class Buffer:
         return rig.pack(self.doc, self.blob)
 
 
+def ensure_trs(node):
+    if "matrix" in node:
+        mat = np.asarray(node.pop("matrix")).reshape(4, 4).T
+        node.update(
+            translation=mat[:3, 3].tolist(),
+            rotation=R.from_matrix(rig.orientation(mat)).as_quat().tolist(),
+            scale=np.linalg.norm(mat[:3, :3], axis=0).tolist(),
+        )
+
+
 def animate(doc, blob, m, result):
     rows = result["frames"]
     if any(row["rotations"] is None for row in rows):
@@ -142,13 +152,7 @@ def animate(doc, blob, m, result):
     for role in rows[0]["rotations"]:
         idx = m[role]
         node = doc["nodes"][idx]
-        if "matrix" in node:
-            mat = np.asarray(node.pop("matrix")).reshape(4, 4).T
-            node.update(
-                translation=mat[:3, 3].tolist(),
-                rotation=R.from_matrix(rig.orientation(mat)).as_quat().tolist(),
-                scale=np.linalg.norm(mat[:3, :3], axis=0).tolist(),
-            )
+        ensure_trs(node)
         output = buf.add([r["rotations"][role] for r in [*rows, rows[-1]]], "VEC4")
         channels.append(
             {"sampler": len(samplers), "target": {"node": idx, "path": "rotation"}}
