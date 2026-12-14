@@ -1,0 +1,289 @@
+import hashlib, json, os, sqlite3, tempfile, uuid, shutil, threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import av
+from fastapi import FastAPI, HTTPException, UploadFile, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from pydantic import BaseModel, Field
+from typing import Annotated
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / ".data"
+MODEL = ROOT / "hand.task"
+app = FastAPI(docs_url=None, redoc_url=None)
+origins = [
+    f"http://{host}:{port}"
+    for host in ("localhost", "127.0.0.1")
+    for port in (5173, 8000)
+]
+app.add_middleware(
+    CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"]
+)
+app.add_middleware(
+    TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
+)
+
+
+@app.middleware("http")
+async def local(request: Request, call_next):
+    if (
+        request.headers.get("origin") not in [None, *origins]
+        or request.headers.get("sec-fetch-site") == "cross-site"
+    ):
+        return JSONResponse({"detail": "Local clients only"}, 403)
+    return await call_next(request)
+
+
+@app.exception_handler(ValueError)
+def invalid(request, exc):
+    return JSONResponse({"detail": str(exc)}, 422)
+
+
+ID = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
+
+
+def save(path, data):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(json.dumps(data, allow_nan=False).encode())
+    os.replace(f.name, path)
+
+
+def read(path):
+    if not path.is_file():
+        raise HTTPException(404, "Missing local asset")
+    return json.loads(path.read_bytes())
+
+
+def ingest(file, extensions):
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in extensions:
+        raise ValueError("Expected " + str(extensions))
+    DATA.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=DATA, delete=False) as f:
+        shutil.copyfileobj(file.file, f)
+    tmp = Path(f.name)
+    try:
+        with tmp.open("rb") as src:
+            key = hashlib.file_digest(src, "sha256").hexdigest()
+        path = DATA / (key + ext)
+        if not path.exists():
+            os.replace(tmp, path)
+        return key, path
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@app.get("/api/files/{name}")
+def asset(
+    name: Annotated[str, Field(pattern=r"^(standard|[0-9a-f]{64})\.(mp4|mov|glb)$")],
+):
+    path = DATA / name
+    if not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path)
+
+
+@app.get("/api/videos/{id}")
+def video_meta(id: ID):
+    return read(DATA / (id + ".json"))
+
+
+@app.post("/api/videos")
+def upload_video(file: UploadFile):
+    key, path = ingest(file, [".mp4", ".mov"])
+    meta = DATA / (key + ".json")
+    if meta.exists():
+        return read(meta)
+    times = []
+    codec = "unknown"
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video:
+                raise ValueError("No video stream")
+            stream = container.streams.video[0]
+            codec = stream.codec_context.name
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    raise ValueError("Missing timestamp")
+                if not times:
+                    origin = frame.pts
+                t = float((frame.pts - origin) * frame.time_base)
+                if times and t <= times[-1]:
+                    raise ValueError("Invalid timestamps")
+                times.append(t)
+            if not times:
+                raise ValueError("Empty video")
+            last = (
+                float(frame.duration * frame.time_base)
+                if frame.duration
+                else 1 / float(stream.average_rate or 30)
+            )
+            duration = times[-1] + last
+            deltas = [b - a for a, b in zip(times, times[1:] + [duration])]
+            data = dict(
+                id=key,
+                url="/api/files/" + path.name,
+                width=frame.width,
+                height=frame.height,
+                codec=codec,
+                duration=duration,
+                times=times,
+                fps=len(times) / duration,
+                vfr=max(deltas) - min(deltas) > 1.01 * float(stream.time_base),
+            )
+    except (av.error.FFmpegError, ValueError) as e:
+        raise ValueError(f"{codec} frame {len(times)}: {e}. Try H.264 MP4.") from e
+    save(meta, data)
+    return data
+
+
+class Span(BaseModel):
+    video: ID
+    start: int = Field(ge=0)
+    end: int
+
+    def meta(self):
+        data = video_meta(self.video)
+        if not self.start <= self.end < len(data["times"]):
+            raise ValueError("Invalid inclusive range")
+        return data
+
+
+def detector():
+    import mediapipe as mp
+
+    vision = mp.tasks.vision
+    opts = vision.HandLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_buffer=MODEL.read_bytes()),
+        num_hands=2,
+    )
+    return vision.HandLandmarker.create_from_options(opts)
+
+
+def detect(engine, frame):
+    import mediapipe as mp
+
+    result = engine.detect(
+        mp.Image(
+            image_format=mp.ImageFormat.SRGB, data=frame.to_ndarray(format="rgb24")
+        )
+    )
+
+    def xyz(points):
+        return [[p.x, p.y, p.z] for p in points]
+
+    return [
+        dict(side=h[0].category_name, score=h[0].score, image=xyz(im), world=xyz(w))
+        for h, im, w in zip(
+            result.handedness, result.hand_landmarks, result.hand_world_landmarks
+        )
+    ]
+
+
+def database(video):
+    from importlib.metadata import version
+
+    tag = hashlib.sha256(
+        MODEL.read_bytes() + version("mediapipe").encode() + b"image-2-v1"
+    ).hexdigest()[:16]
+    db = sqlite3.connect(DATA / f"{video}-{tag}.sqlite", timeout=20)
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS observations (i INTEGER PRIMARY KEY, hands TEXT)"
+    )
+    return db
+
+
+from contextlib import closing
+
+jobs = {}
+pool = ThreadPoolExecutor(max_workers=1)
+
+
+def analyze(span, info, cancel):
+    try:
+        with closing(database(span.video)) as db:
+            cached = {
+                i
+                for (i,) in db.execute(
+                    "SELECT i FROM observations WHERE i BETWEEN ? AND ?",
+                    (span.start, span.end),
+                )
+            }
+            info.update(done=len(cached), cached=len(cached))
+            if len(cached) < info["total"] and not cancel.is_set():
+                path = DATA / Path(span.meta()["url"]).name
+                with detector() as engine, av.open(str(path)) as src:
+                    for i, frame in enumerate(src.decode(video=0)):
+                        if cancel.is_set() or i > span.end:
+                            break
+                        if i < span.start or i in cached:
+                            continue
+                        with db:
+                            db.execute(
+                                "INSERT OR REPLACE INTO observations VALUES (?,?)",
+                                (i, json.dumps(detect(engine, frame))),
+                            )
+                        info["done"] += 1
+        if cancel.is_set():
+            info["status"] = "cancelled"
+        elif info["done"] == info["total"]:
+            info["status"] = "complete"
+        else:
+            raise ValueError("Unexpected end of video")
+    except Exception as e:
+        info.update(status="error", error=str(e))
+
+
+@app.post("/api/track")
+def track(span: Span):
+    span.meta()
+    key = uuid.uuid4().hex
+    info = dict(
+        id=key, status="running", done=0, cached=0, total=span.end - span.start + 1
+    )
+    cancel = threading.Event()
+    jobs[key] = info, cancel
+    pool.submit(analyze, span, info, cancel)
+    return info.copy()
+
+
+@app.get("/api/jobs/{id}")
+def job(id: ID):
+    if id not in jobs:
+        raise HTTPException(404)
+    return jobs[id][0].copy()
+
+
+@app.delete("/api/jobs/{id}")
+def cancel_job(id: ID):
+    job(id)
+    jobs[id][1].set()
+    return job(id)
+
+
+@app.get("/api/raw/{video}")
+def raw(video: ID, start: int, end: int):
+    if start < 0:
+        raise ValueError("Invalid start")
+    meta = Span(video=video, start=start, end=end).meta()
+    t = meta["times"] + [meta["duration"]]
+    with closing(database(video)) as db:
+        rows = db.execute(
+            "SELECT i,hands FROM observations WHERE i BETWEEN ? AND ? ORDER BY i",
+            (start, end),
+        )
+        frames = [
+            dict(frame=i, time=t[i], duration=t[i + 1] - t[i], hands=json.loads(h))
+            for i, h in rows
+        ]
+    if len(frames) != end - start + 1:
+        raise HTTPException(409, "Track this range first")
+    return dict(
+        video=video,
+        frames=frames,
+        image="normalized screen xyz",
+        world="hand-centered meters",
+    )
