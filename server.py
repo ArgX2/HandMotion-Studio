@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -404,6 +405,7 @@ class Clip(Span):
     smoothing: float = Field(default=0.2, ge=0, le=1)
     gap: Literal["hold", "rest"] | None = None
     swaps: list[tuple[int, int]] = []
+    any_hand: bool = False
 
 
 def poses(clip, r):
@@ -417,11 +419,11 @@ def poses(clip, r):
 
     def points(row):
         swap = any(a <= row["frame"] <= b for a, b in clip.swaps)
-        hand = max(
-            (h for h in row["hands"] if (h["side"] == clip.side) != swap),
-            key=lambda h: h["score"],
-            default=None,
-        )
+        pool = [h for h in row["hands"] if (h["side"] == clip.side) != swap]
+        if not pool and clip.any_hand:
+            # MediaPipe labels flip on unmirrored footage and flicker between frames.
+            pool = row["hands"]
+        hand = max(pool, key=lambda h: h["score"], default=None)
         return hand["world"] if hand else None
 
     warnings = []
@@ -467,20 +469,80 @@ def axes(clip: Clip):
     return dict(result, mapping=m)
 
 
-@app.post("/api/glb")
-def glb(clip: Clip):
+def build_glb(clip):
     r, doc, blob = load_rig(clip.rig)
     m, result = calculate(clip, r, doc, blob)
-    data = (
+    return (
         composition.export(doc, blob, result["composite"])
         if clip.composite
         else motion.animate(doc, blob, m, result)
     )
+
+
+@app.post("/api/glb")
+def glb(clip: Clip):
     return Response(
-        data,
+        build_glb(clip),
         media_type="model/gltf-binary",
         headers={"Content-Disposition": 'attachment; filename="HandMotion.glb"'},
     )
+
+
+def find_blender():
+    for candidate in (os.environ.get("HANDMOTION_BLENDER"), shutil.which("blender")):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramW6432")]
+    found = sorted(
+        path
+        for root in roots
+        if root
+        for path in Path(root).glob("Blender Foundation/Blender */blender.exe")
+    )
+    return str(found[-1]) if found else None
+
+
+@app.post("/api/fbx")
+def fbx(clip: Clip):
+    """FBX has no pure-Python writer here, so the GLB is converted by a headless Blender."""
+    blender = find_blender()
+    if not blender:
+        raise HTTPException(
+            501,
+            "FBX export needs Blender. Install Blender or set HANDMOTION_BLENDER to blender.exe.",
+        )
+    data = build_glb(clip)
+    with tempfile.TemporaryDirectory(dir=DATA) as folder:
+        source, target = Path(folder, "in.glb"), Path(folder, "out.fbx")
+        source.write_bytes(data)
+        done = subprocess.run(
+            [
+                blender,
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(Path(__file__).with_name("blender_fbx.py")),
+                "--",
+                str(source),
+                str(target),
+                str(clip.fps),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if done.returncode or not target.is_file():
+            raise HTTPException(
+                500, "Blender FBX conversion failed: " + done.stderr[-500:]
+            )
+        return Response(
+            target.read_bytes(),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="HandMotion.fbx"'},
+        )
 
 
 @app.put("/api/projects/{id}")

@@ -299,3 +299,36 @@ def test_bent_finger_roll_ignores_palm_noise():
     tilted[17] += [0, 0, 0.02]  # noisy pinky knuckle changes the palm x axis
     b = rig.frames(tilted)["index3"]
     assert np.degrees(np.arccos(np.clip((a[:, 0] * b[:, 0]).sum(), -1, 1))) < 3
+
+
+def test_any_hand_follows_flipped_labels(client, monkeypatch):
+    clip = dict(seed(), start=120, selected=["index1", "index2", "index3"])
+    rows = client.post("/api/axes", json=clip).json()["frames"]
+    assert rows[0]["rotations"]
+    db = s.database("a" * 64)
+    with db:
+        for i, h in db.execute("SELECT i, hands FROM observations").fetchall():
+            hands = json.loads(h)
+            for hand in hands:
+                hand["side"] = "Left"
+            db.execute(
+                "UPDATE observations SET hands=? WHERE i=?", (json.dumps(hands), i)
+            )
+    db.close()
+    strict = TestClient(s.app, raise_server_exceptions=False)
+    assert not strict.post("/api/axes", json=clip).is_success
+    flipped = client.post("/api/axes", json=dict(clip, any_hand=True)).json()
+    assert flipped["frames"][0]["rotations"]
+
+
+@pytest.mark.skipif(not s.find_blender(), reason="Blender is not installed")
+def test_fbx_export_through_blender(client):
+    res = client.post("/api/fbx", json=dict(seed(), start=120))
+    assert res.is_success, res.text
+    assert res.content.startswith(b"Kaydara FBX Binary")
+    assert len(res.content) > 5000
+
+
+def test_fbx_without_blender(client, monkeypatch):
+    monkeypatch.setattr(s, "find_blender", lambda: None)
+    assert client.post("/api/fbx", json=dict(seed(), start=120)).status_code == 501

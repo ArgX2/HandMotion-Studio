@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RawFrame, Hand } from "./api";
 import {
+  followSingleHand,
   analyzeGaps,
   setRangeEdge,
   commitRangeText,
@@ -179,5 +180,18 @@ describe("commitRangeText (타이핑 중 임시 문자열 → 확정)", () => {
     expect(commitRangeText("end", "299", { start: 5, end: 9 }, last)).toEqual({ start: 5, end: 299 });
     expect(commitRangeText("end", "999", { start: 5, end: 9 }, last).end).toBe(last);
     expect(commitRangeText("start", "299", { start: 5, end: 9 }, last)).toEqual({ start: 299, end: 299 });
+  });
+});
+
+describe("followSingleHand", () => {
+  const hand = (side: "Left" | "Right", score: number) => ({ side, score, image: [], world: [] });
+  const f = (frame: number, hands: ReturnType<typeof hand>[]) => ({ frame, time: frame / 60, duration: 1 / 60, hands });
+  it("라벨이 맞지 않는 프레임에서 최고 점수 손을 선택한 쪽으로 읽는다", () => {
+    const out = followSingleHand([f(0, [hand("Left", 0.9)]), f(1, [hand("Right", 0.8)]), f(2, [])], "Right");
+    expect(out.map((r) => handOf(r, "Right")?.score)).toEqual([0.9, 0.8, undefined]);
+  });
+  it("선택한 쪽 라벨이 있으면 그대로 둔다", () => {
+    const row = f(0, [hand("Left", 0.99), hand("Right", 0.6)]);
+    expect(handOf(followSingleHand([row], "Right")[0], "Right")?.score).toBe(0.6);
   });
 });

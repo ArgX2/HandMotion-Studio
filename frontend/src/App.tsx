@@ -28,6 +28,7 @@ import {
   normalizeSwaps,
   translateMapError,
   commitRangeText,
+  followSingleHand,
 } from "./logic";
 
 interface Settings {
@@ -40,6 +41,7 @@ interface Settings {
   reference: number | null;
   selected: string[];
   swaps: Swaps;
+  anyHand: boolean;
   composite: Required<api.Composite> | null;
 }
 const DEFAULTS: Settings = {
@@ -52,6 +54,7 @@ const DEFAULTS: Settings = {
   reference: null,
   selected: ROLES.filter((r) => r !== "wrist"),
   swaps: [],
+  anyHand: true,
   composite: null,
 };
 type Mode = "numeric" | "standard" | "custom";
@@ -123,7 +126,7 @@ export function App() {
 
   const [job, setJob] = useState<JobInfo | null>(null);
   const [trackError, setTrackError] = useState<string | null>(null);
-  const [rawAll, setRawAll] = useState<{ start: number; end: number; frames: RawFrame[] } | null>(null);
+  const [rawSrc, setRawAll] = useState<{ start: number; end: number; frames: RawFrame[] } | null>(null);
   const jobId = useRef<string | null>(null);
 
   const [mode, setMode] = useState<Mode>("standard");
@@ -163,6 +166,10 @@ export function App() {
   const effMapping = useMemo(() => applyExclusions(mapping, excluded), [mapping, excluded]);
   const selected = useMemo(() => s.selected.filter((r) => !excluded.includes(r)), [s.selected, excluded]);
 
+  const rawAll = useMemo(
+    () => (rawSrc && s.anyHand ? { ...rawSrc, frames: followSingleHand(rawSrc.frames, s.side, s.swaps) } : rawSrc),
+    [rawSrc, s.anyHand, s.side, s.swaps],
+  );
   const selRaw = useMemo(() => {
     if (!rawAll || !video || s.start < rawAll.start || s.end > rawAll.end) return null;
     return rawAll.frames.slice(s.start - rawAll.start, s.end - rawAll.start + 1);
@@ -341,10 +348,11 @@ export function App() {
         gap,
         ...(s.reference != null ? { reference: s.reference } : {}),
         ...(s.swaps.length ? { swaps: s.swaps } : {}),
+        ...(s.anyHand ? { any_hand: true } : {}),
         ...(withComposite && s.composite && mode !== "numeric" ? { composite: s.composite } : {}),
       };
     },
-    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.composite, mode, effMapping, selected],
+    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.composite, mode, effMapping, selected],
   );
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -535,6 +543,11 @@ export function App() {
       saveBlob(await api.buildGlb(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps.glb`);
     });
 
+  const exportFbx = () =>
+    busyGuard("FBX 만드는 중… (Blender 변환)", async () => {
+      saveBlob(await api.buildFbx(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps.fbx`);
+    });
+
   // ---------- 프로젝트 ----------
   const projectState = () => ({
     version: 1,
@@ -676,6 +689,8 @@ export function App() {
                 ))}
               </div>
               <p className="muted">한 번에 한 손씩 분석·출력합니다.</p>
+              <label><input type="checkbox" checked={s.anyHand} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
+              <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
               <div className="calc">
                 선택 {s.end - s.start + 1}프레임 · {duration.toFixed(3)}초<br />
                 원본 {fpsText(video)} → 출력 {s.fps}fps · 표본 <b>{outSamples}개</b>
@@ -984,6 +999,7 @@ export function App() {
             <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
             <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
             <button className="primary" disabled={glbBlockers.length > 0} onClick={exportGlb}>애니메이션 GLB 저장</button>
+            <button disabled={glbBlockers.length > 0} onClick={exportFbx}>애니메이션 FBX 저장 (Blender 필요)</button>
           </div>
           {glbBlockers.length > 0 && <ul className="muted blockers">{glbBlockers.map((b) => <li key={b}>{b}</li>)}</ul>}
           <p className="muted">저장 위치: 브라우저 다운로드 폴더(같은 이름은 브라우저가 번호를 붙임). 원본 영상과 모델은 수정하지 않습니다.</p>

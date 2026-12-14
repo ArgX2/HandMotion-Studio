@@ -73,6 +73,7 @@ export interface CompositeTrack {
 }
 export interface Clip {
   swaps?: [number, number][];
+  any_hand?: boolean;
   composite?: Composite;
   video: string;
   start: number;
@@ -179,6 +180,7 @@ export const mapRig = async (
 
 export const computeAxes = async (clip: Clip): Promise<AxesResult> =>
   (await request("/axes", json(clip))).json();
+export const buildFbx = async (clip: Clip): Promise<Blob> => (await request("/fbx", json(clip))).blob();
 export const buildGlb = async (clip: Clip): Promise<Blob> => (await request("/glb", json(clip))).blob();
 
 export const saveProject = async (id: string, state: Record<string, unknown>): Promise<void> => {

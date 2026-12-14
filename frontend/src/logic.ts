@@ -66,6 +66,19 @@ export function handOf(frame: RawFrame | undefined, side: Side, swaps: Swaps = [
   return best;
 }
 
+/**
+ * 좌우 라벨을 무시하고 한 손을 따라가는 보기. 선택한 쪽 라벨이 없는 프레임에서는
+ * 점수가 가장 높은 손을 선택한 쪽으로 읽는다(MediaPipe 라벨은 비거울 영상에서 뒤집히거나 깜박인다).
+ */
+export function followSingleHand(frames: RawFrame[], side: Side, swaps: Swaps = []): RawFrame[] {
+  return frames.map((f) => {
+    const want: Side = isSwapped(f.frame, swaps) ? (side === "Right" ? "Left" : "Right") : side;
+    if (!f.hands.length || f.hands.some((h) => h.side === want)) return f;
+    const best = f.hands.reduce((a, h) => (h.score > a.score ? h : a));
+    return { ...f, hands: [{ ...best, side: want }] };
+  });
+}
+
 export type GapKind = "interp" | "long" | "edge";
 export interface GapRun {
   first: number; // 선택 내 인덱스

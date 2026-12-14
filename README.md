@@ -87,3 +87,9 @@ curl.exe -fsSL https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg -
 각 시험 프로세스가 AppContainer 토큰, 부여된 권한 0개, 외부 TCP 연결 거부(10013)를 확인한 뒤 FastAPI TestClient로 로컬 요청을 수행합니다. 첫 프로세스는 사진 한 장을 반복한 60fps MP4를 만들고 실제 추적 중 취소합니다. 두 번째 프로세스는 완료분을 재사용하고 36프레임의 21점 검출, 원본·축 JSON, 검지 3트랙 GLB, 저장본 바이트 일치와 전체 캐시 재사용을 확인합니다. 성공하면 interrupt OK와 resume OK가 표시됩니다. 취소 시점의 완료 수는 실행마다 달라질 수 있습니다. 별도 기본 시험의 합성 관절 데이터는 동작 수학과 출력 검증에 사용합니다.
 
 실제 60fps 손 촬영본, 가림·교차 영상과 사용자 스킨 GLB가 없어 검출 정확도, 실제 굽힘 방향 및 축 호환성은 미확인입니다. 기본 손은 시각화용 단순 스킨입니다. 외부 URI가 없는 GLB 2.0을 사용하세요. 전단 변환·음수 스케일, 다중 리그 자동 선택, 영상 회전 보정 및 교차 자동 판정은 지원하지 않습니다. 이름과 계층으로 후보를 찾고 불명확하면 직접 지정합니다. 좌우 분류 점수는 관절 신뢰도가 아닙니다.
+
+## FBX 출력과 좌우 라벨
+
+편집기의 "애니메이션 FBX 저장"과 `POST /api/fbx`는 GLB를 만든 뒤 Blender를 백그라운드로 실행해 FBX로 변환합니다. Blender 3.6 이상이 필요하며 `C:\Program Files\Blender Foundation\Blender *\blender.exe`나 PATH의 `blender`를 찾습니다. 다른 위치라면 환경 변수 `HANDMOTION_BLENDER`에 blender.exe 경로를 지정하세요. Blender가 없으면 501을 반환하고 GLB 출력은 영향을 받지 않습니다. FBX는 지정한 출력 fps로 키를 굽습니다.
+
+MediaPipe의 좌우 라벨은 거울상이 아닌 일반 촬영본에서 뒤집히거나 프레임마다 깜박입니다. 이 때문에 한 손만 찍어도 누락처럼 보일 수 있습니다. 편집기의 "좌우 라벨 무시하고 한 손 따라가기"(기본 켜짐, API `any_hand`)는 선택한 쪽 라벨이 없는 프레임에서 점수가 가장 높은 손을 사용합니다. 두 손이 함께 나오는 영상에서는 끄세요.
