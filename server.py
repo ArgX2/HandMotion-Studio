@@ -127,7 +127,8 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def ingest(file, extensions, limit=validate.MAX_RIG_BYTES):
+def ingest(file, extensions, limit=None):
+    limit = limit or validate.MAX_RIG_BYTES
     ext = Path(file.filename or "").suffix.lower()
     if ext not in extensions:
         validate.check_upload(file.filename, b"", 1, extensions, limit)

@@ -104,7 +104,7 @@ def read_fbx(data, data_dir, finder=find_blender):
             Path(folder, n) for n in ("in.fbx", "out.glb", "s.json")
         )
         source.write_bytes(data)
-        done = run(finder, "blender_fbx_in.py", [source, target, summary])
+        run(finder, "blender_fbx_in.py", [source, target, summary])
         info = {}
         if summary.is_file():
             try:

@@ -8,7 +8,6 @@ FBX probes the distance structure after normalising scale and axes.
 
 import argparse
 import json
-import math
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -51,7 +50,10 @@ def positions(doc, blob, times):
             m = r.local[i].copy()
             if (i, "rotation") in tr:
                 scale = np.linalg.norm(m[:3, :3], axis=0)
-                m[:3, :3] = R.from_quat(sample(tr[(i, "rotation")], t, True)).as_matrix() * scale
+                m[:3, :3] = (
+                    R.from_quat(sample(tr[(i, "rotation")], t, True)).as_matrix()
+                    * scale
+                )
             if (i, "translation") in tr:
                 m[:3, 3] = sample(tr[(i, "translation")], t, False)
             world[i] = m
@@ -77,11 +79,13 @@ def main():
     ap.add_argument("--hand", required=True)
     ap.add_argument("--arm-length", type=float, default=None)
     a = ap.parse_args()
-    data = open(a.glb, "rb").read()
+    with open(a.glb, "rb") as f:
+        data = f.read()
     doc, blob = validate.parse_glb(data)
     report = {}
     for path in a.probes:
-        probe = json.load(open(path))
+        with open(path) as f:
+            probe = json.load(f)
         frames = probe["frames"]
         first = frames[0]["frame"]
         fps = probe["fps"]
@@ -108,7 +112,9 @@ def main():
         row["tip_hand_gap_mean"] = float(np.mean(gap))
         row["hand_travel"] = float(
             max(
-                np.linalg.norm(np.array(f["head"][a.hand]) - np.array(frames[0]["head"][a.hand]))
+                np.linalg.norm(
+                    np.array(f["head"][a.hand]) - np.array(frames[0]["head"][a.hand])
+                )
                 for f in frames
             )
         )

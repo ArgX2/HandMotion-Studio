@@ -132,8 +132,8 @@ def parse_glb(data):
     try:
         doc = json.loads(data[20 : 20 + n])
         if not isinstance(doc, dict):
-            raise ValueError
-    except (ValueError, UnicodeDecodeError):
+            raise TypeError("JSON root must be an object")
+    except (ValueError, TypeError, UnicodeDecodeError):
         raise bad(
             "GLB_JSON_INVALID",
             "GLB 안의 JSON을 읽을 수 없습니다(문법 오류 또는 잘못된 인코딩).",

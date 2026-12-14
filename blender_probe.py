@@ -41,4 +41,5 @@ for f in range(first, last + 1):
         q = pb.matrix_basis.to_quaternion()
         row["rot"][pb.name] = [q.x, q.y, q.z, q.w]
     out["frames"].append(row)
-json.dump(out, open(target, "w"))
+with open(target, "w") as f:
+    json.dump(out, f)
