@@ -1,0 +1,526 @@
+"""Shoulder-to-hand arm motion driven by the estimated wrist position.
+
+The video gives a wrist position only as image coordinates and a hand-size ratio, so
+the result is an *estimate*: it is smoothed, anchored to the first tracked frame and
+limited to what the rig's arm can reach.
+
+Rig layout handled (see ``ArmPlan``): the arm chain clavicle > deltoid > upper arm >
+forearm is solved with a two-bone IK plus a small shoulder share. The hand either hangs
+below the forearm (``hand_under_arm``: it just follows) or lives in a separate branch
+(Blender/Sketchfab exports put ``forearm.X.001 > hand.X`` beside the arm under
+``_rootJoint``). For the separate branch its root gets a translation and a rotation
+track so it stays glued to the wrist the IK reached.
+"""
+
+import math
+from typing import Literal
+
+import numpy as np
+from pydantic import BaseModel, Field
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial.transform import Rotation as R
+
+import rig as rigmod
+from errors import AppError, issue
+
+GAP_LIMIT = 0.080000001  # same rule as motion.process
+FOV = math.radians(60)  # assumed horizontal field of view of the camera
+ELBOW_MAX = math.radians(172)  # interior angle at full extension
+ELBOW_MIN = math.radians(25)  # interior angle fully bent
+CLAVICLE_LIMIT = math.radians(18)
+DELTOID_LIMIT = math.radians(25)
+SWING_LIMIT = math.radians(150)
+ROLE_OF_BRANCH = "handroot"
+
+
+class ArmOptions(BaseModel):
+    enabled: bool = False
+    strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
+    shoulder: float = Field(default=0.35, ge=0, le=1, allow_inf_nan=False)
+    forearm: int | None = None
+    skip: list[Literal["clavicle", "deltoid"]] = []
+
+
+def estimate(hand, width, height):
+    """Wrist position (x right, y up, z toward the camera) in metres, or None.
+
+    Pixels per metre comes from the spread of the 21 landmarks in the image divided by
+    the same spread in the metric world landmarks, which cancels foreshortening. The
+    distance to the camera then follows from an assumed field of view.
+    """
+    if not hand or not hand.get("image") or not hand.get("world"):
+        return None
+    img = np.asarray(hand["image"], float)[:, :2] * [width, height]
+    world = np.asarray(hand["world"], float)[:, :2]
+    spread = np.sqrt(((world - world.mean(axis=0)) ** 2).sum(axis=1).mean())
+    pixels = np.sqrt(((img - img.mean(axis=0)) ** 2).sum(axis=1).mean())
+    if spread < 1e-4 or pixels < 1e-3 or not np.isfinite(pixels / spread):
+        return None
+    scale = pixels / spread
+    focal = (width / 2) / math.tan(FOV / 2)
+    u, v = img[0]
+    x = (u - width / 2) / scale
+    y = -(v - height / 2) / scale
+    out = [x, y, -focal / scale]
+    return out if np.isfinite(out).all() else None
+
+
+def hand_length(hand):
+    """Wrist to middle-finger knuckle in the metric world landmarks."""
+    w = np.asarray(hand["world"], float)
+    return float(np.linalg.norm(w[9] - w[0]))
+
+
+def arc(a, b):
+    """Shortest rotation matrix taking unit vector a to unit vector b."""
+    c = float(np.clip(a @ b, -1, 1))
+    if c > 1 - 1e-12:
+        return np.eye(3)
+    if c < -1 + 1e-9:
+        axis = np.cross(a, [1, 0, 0])
+        if np.linalg.norm(axis) < 1e-6:
+            axis = np.cross(a, [0, 1, 0])
+        return R.from_rotvec(math.pi * axis / np.linalg.norm(axis)).as_matrix()
+    axis = np.cross(a, b)
+    return R.from_rotvec(axis / np.linalg.norm(axis) * math.acos(c)).as_matrix()
+
+
+def limited_arc(a, b, limit):
+    """Rotation from a toward b, at most ``limit`` radians."""
+    full = R.from_matrix(arc(a, b))
+    angle = full.magnitude()
+    if angle <= limit or angle < 1e-12:
+        return full.as_matrix()
+    return R.from_rotvec(full.as_rotvec() * (limit / angle)).as_matrix()
+
+
+def frame(axis, normal):
+    """Right-handed basis with x=axis and z=normal (they are perpendicular)."""
+    z = normal / np.linalg.norm(normal)
+    y = np.cross(z, axis)
+    y /= np.linalg.norm(y)
+    return np.column_stack((np.cross(y, z), y, z))
+
+
+def unit(v):
+    n = np.linalg.norm(v)
+    if n < 1e-12:
+        raise ValueError("Degenerate bone")
+    return v / n
+
+
+def reach(l1, l2, angle):
+    return math.sqrt(l1 * l1 + l2 * l2 - 2 * l1 * l2 * math.cos(angle))
+
+
+class ArmPlan:
+    """Rest-pose analysis of one side's arm and how the hand is attached to it."""
+
+    def __init__(self, r, mapping, side, forearm=None, skip=()):
+        self.r = r
+        self.side = side
+        self.share = 0.0
+        rows = {a["role"]: a for a in r.arm(side)}
+        up, fore = rows["upperarm"], rows["forearm"]
+        problems = []
+        if "wrist" not in mapping:
+            problems.append("손목(wrist) 본이 매핑되지 않았습니다")
+        if up["id"] is None:
+            problems.append("상완(upper arm) 본을 찾지 못했습니다")
+        fore_id = (
+            forearm if forearm is not None else (fore["id"] or fore.get("suggested"))
+        )
+        if fore_id is not None and up["id"] is not None:
+            if up["id"] not in r.chain(fore_id)[:-1]:
+                raise AppError(
+                    issue(
+                        "ARM_FOREARM_NOT_CHILD",
+                        f"선택한 전완 '{r.info[fore_id]['name']}'이(가) 상완 '{r.info[up['id']]['name']}'의 자식이 아닙니다.",
+                        "팔·어깨 구조 > 전완",
+                        "상완 아래에 있는 전완 본을 고르세요. 손 쪽 '.001' 본은 손 가지로 따로 처리됩니다.",
+                        "fingers_only",
+                        forearm=fore_id,
+                    )
+                )
+        elif fore_id is None:
+            problems.append("전완(forearm) 본을 찾지 못했습니다")
+        if problems:
+            raise AppError(
+                issue(
+                    "ARM_ROLES_MISSING",
+                    "팔 추적에 필요한 본이 없습니다: " + ", ".join(problems) + ".",
+                    "팔·어깨 구조",
+                    "팔 추적을 끄면 손가락만 출력합니다. 또는 본 이름을 clavicle/upper_arm/forearm 형태로 맞추세요.",
+                    "fingers_only",
+                )
+            )
+        self.ids = {
+            role: rows[role]["id"]
+            for role in ("clavicle", "deltoid")
+            if rows[role]["id"] is not None and role not in skip
+        }
+        self.ids["upperarm"] = up["id"]
+        self.ids["forearm"] = fore_id
+        # Keep the chain in hierarchy order and make sure each is below the previous.
+        order = [
+            k for k in ("clavicle", "deltoid", "upperarm", "forearm") if k in self.ids
+        ]
+        self.order = []
+        for k in order:
+            i = self.ids[k]
+            if self.order and self.ids[self.order[-1]] not in r.chain(i)[:-1]:
+                continue  # a bone off the chain (e.g. other side) is ignored
+            self.order.append(k)
+        self.wrist = mapping["wrist"]
+        path = r.chain(self.wrist)
+        above = set(r.chain(self.ids["forearm"]))
+        self.under = self.ids["forearm"] in path[:-1]
+        self.branch = None
+        if not self.under:
+            self.branch = next((n for n in path if n not in above), None)
+        self.rot0 = {i: rigmod.orientation(r.world[i]) for i in self.nodes()}
+        self.pos0 = {i: r.world[i][:3, 3].copy() for i in self.nodes() + [self.wrist]}
+        self.a = self.pos0[self.ids["upperarm"]]
+        self.e = self.pos0[self.ids["forearm"]]
+        self.w = self.pos0[self.wrist]
+        self.l1 = float(np.linalg.norm(self.e - self.a))
+        self.l2 = float(np.linalg.norm(self.w - self.e))
+        if self.l1 < 1e-9 or self.l2 < 1e-9:
+            raise AppError(
+                issue(
+                    "ARM_ROLES_MISSING",
+                    "상완 또는 전완 길이가 0입니다.",
+                    "팔·어깨 구조",
+                    "본 위치가 서로 달라야 합니다. 팔 추적을 끄고 손가락만 출력할 수도 있습니다.",
+                    "fingers_only",
+                )
+            )
+        tip = None
+        kids = [
+            c
+            for c in r.nodes[self.ids["forearm"]].get("children", [])
+            if c != self.wrist
+        ]
+        if kids:
+            tip = min(
+                (r.world[c][:3, 3] for c in kids),
+                key=lambda p: np.linalg.norm(p - self.w),
+            )
+        gap = (
+            0.0
+            if self.under
+            else (None if tip is None else float(np.linalg.norm(tip - self.w)))
+        )
+        self.alignment = {
+            "hand_under_arm": self.under,
+            "branch_root": self.branch,
+            "branch_root_name": None
+            if self.branch is None
+            else r.info[self.branch]["name"],
+            "tip_to_wrist_gap": gap,
+            "arm_length": self.l1 + self.l2,
+            "aligned": gap is not None and gap <= 0.02 * (self.l1 + self.l2),
+        }
+        self.reach_min = reach(self.l1, self.l2, ELBOW_MIN)
+        self.reach_max = max(
+            reach(self.l1, self.l2, ELBOW_MAX), np.linalg.norm(self.w - self.a)
+        )
+        straight = self.w - self.a
+        rest = self.e - self.a
+        perp = rest - straight * (rest @ straight) / (straight @ straight)
+        if np.linalg.norm(perp) < 1e-4 * self.l1:
+            perp = (
+                np.cross(straight, [0, 0, 1])
+                if abs(unit(straight)[2]) < 0.9
+                else np.cross(straight, [0, 1, 0])
+            )
+            perp = np.cross(perp, straight)
+        self.pole = unit(perp)
+        self.axes0 = unit(straight)
+        self.normal0 = unit(np.cross(self.axes0, self.pole))
+
+    def nodes(self):
+        out = [self.ids[k] for k in self.order]
+        return out + ([self.branch] if self.branch is not None else [])
+
+    def roles(self):
+        return self.order + ([ROLE_OF_BRANCH] if self.branch is not None else [])
+
+    def finger_length(self, m):
+        for role in ("middle1", "index1", "ring1"):
+            if role in m:
+                return float(np.linalg.norm(self.r.world[m[role]][:3, 3] - self.w))
+        return 0.12 * (self.l1 + self.l2)
+
+    def solve(self, target):
+        """Local transforms for a wrist target in rig world space.
+
+        Returns ({node: local quaternion}, translation of the branch root or None,
+        reached wrist position, whether the target had to be limited).
+        """
+        r = self.r
+        o = self.order
+        delta = {}
+        pos = {n: self.pos0[n].copy() for n in self.pos0}
+        wish = target - self.w
+        # Shoulder share: clavicle then deltoid lean toward the target.
+        want = self.a + wish * self.share
+        q_prev = np.eye(3)
+        for role, cap in (("clavicle", CLAVICLE_LIMIT), ("deltoid", DELTOID_LIMIT)):
+            if role not in o:
+                continue
+            n = self.ids[role]
+            origin = pos[n]
+            va, vb = pos[self.ids["upperarm"]] - origin, want - origin
+            step = np.eye(3)
+            if self.share and min(np.linalg.norm(va), np.linalg.norm(vb)) > 1e-9:
+                rv = R.from_matrix(arc(unit(va), unit(vb))).as_rotvec() * 0.5
+                angle = np.linalg.norm(rv)
+                if angle > cap:
+                    rv *= cap / angle
+                step = R.from_rotvec(rv).as_matrix()
+            delta[n] = step @ q_prev
+            q_prev = delta[n]
+            for k in [self.ids[x] for x in o[o.index(role) + 1 :]] + [self.wrist]:
+                pos[k] = origin + step @ (pos[k] - origin)
+        a = pos[self.ids["upperarm"]]
+        v = target - a
+        dist = float(np.linalg.norm(v))
+        limited = False
+        lo, hi = self.reach_min, self.reach_max
+        if dist < 1e-9:
+            v, dist = self.axes0 * lo, lo
+            limited = True
+        u1 = v / dist
+        # Joint range: the upper arm may not swing further than SWING_LIMIT from rest.
+        cap = limited_arc(self.axes0, u1, SWING_LIMIT)
+        capped = cap @ self.axes0
+        if np.linalg.norm(capped - u1) > 1e-6:
+            u1, limited = capped, True
+        if dist > hi or dist < lo:
+            dist, limited = min(max(dist, lo), hi), True
+        t = a + u1 * dist
+        swing = arc(self.axes0, u1)
+        p1 = swing @ self.pole
+        n1 = swing @ self.normal0
+        along = (self.l1**2 - self.l2**2 + dist**2) / (2 * dist)
+        height = math.sqrt(max(self.l1**2 - along**2, 0))
+        elbow = a + u1 * along + p1 * height
+        up_axis0 = unit(self.e - self.a)
+        f_up0 = frame(up_axis0, self.normal0)
+        q_up = frame(unit(elbow - a), n1) @ f_up0.T
+        fore_axis0 = unit(self.w - self.e)
+        q_fore = frame(unit(t - elbow), n1) @ frame(fore_axis0, self.normal0).T
+        delta[self.ids["upperarm"]] = q_up
+        delta[self.ids["forearm"]] = q_fore
+        out = {}
+        for n in [self.ids[k] for k in o]:
+            parent = r.parents.get(n)
+            par_rot = np.eye(3)
+            if parent is not None:
+                near = next(
+                    (c for c in r.chain(parent)[::-1] if c in delta),
+                    None,
+                )
+                par_rot = (delta[near] if near is not None else np.eye(3)) @ (
+                    rigmod.orientation(r.world[parent])
+                )
+            rot = delta[n] @ self.rot0[n]
+            out[n] = R.from_matrix(par_rot.T @ rot).as_quat()
+        translation = None
+        if self.branch is not None:
+            b = self.branch
+            rot = q_fore @ self.rot0[b]
+            parent = r.parents.get(b)
+            mpar = r.world[parent] if parent is not None else np.eye(4)
+            place = t + q_fore @ (r.world[b][:3, 3] - self.w)
+            translation = (np.linalg.inv(mpar) @ np.append(place, 1))[:3]
+            out[b] = R.from_matrix(rigmod.orientation(mpar).T @ rot).as_quat()
+        return out, translation, t, limited
+
+    def rest(self):
+        out = {}
+        for n in self.nodes():
+            out[n] = R.from_matrix(rigmod.orientation(self.r.local[n])).as_quat()
+        translation = None
+        if self.branch is not None:
+            translation = self.r.local[self.branch][:3, 3].copy()
+        return out, translation
+
+
+def fill(values, times):
+    """Linear fill of gaps up to 80 ms (same rule as the finger rotations)."""
+    values = values.copy()
+    n = len(values)
+    i = 0
+    while i < n:
+        if np.isfinite(values[i]).all():
+            i += 1
+            continue
+        left = i - 1
+        while i < n and not np.isfinite(values[i]).all():
+            i += 1
+        if left >= 0 and i < n and times[i] - times[left + 1] <= GAP_LIMIT:
+            for j in range(left + 1, i):
+                t = (times[j] - times[left]) / (times[i] - times[left])
+                values[j] = values[left] * (1 - t) + values[i] * t
+    return values
+
+
+def smooth(values, times, amount):
+    """Zero-phase Gaussian smoothing of each continuous run of valid samples."""
+    ok = np.isfinite(values).all(axis=1)
+    dt = np.median(np.diff(times)) if len(times) > 1 else 1 / 30
+    sigma = (0.045 + 0.15 * amount) / max(dt, 1e-6)
+    out = values.copy()
+    i = 0
+    while i < len(values):
+        if not ok[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(values) and ok[j]:
+            j += 1
+        out[i:j] = gaussian_filter1d(values[i:j], sigma, axis=0, mode="nearest")
+        i = j
+    return out
+
+
+def track(plan, m, rows, frames, options, smoothing, gap, warnings):
+    """Per output sample arm transforms.
+
+    rows: source rows with time and optional position (video metres).
+    frames: motion.process output frames (time, missing).
+    gap: "hold", "rest" or None (missing samples then stay None).
+    """
+    plan.share = options.shoulder
+    lengths = [row["hand_length"] for row in rows if row.get("hand_length")]
+    hand_len = float(np.median(lengths)) if lengths else None
+    start = rows[0]["time"]
+    times = np.array([row["time"] - start for row in rows])
+    raw = np.array(
+        [row.get("position") or [np.nan] * 3 for row in rows],
+        float,
+    )
+    valid = np.isfinite(raw).all(axis=1)
+    if not valid.any():
+        warnings.append("손목 위치를 추정할 수 없어 팔은 정지 자세로 출력합니다")
+        positions = np.full((len(rows), 3), np.nan)
+    else:
+        anchor = np.median(raw[valid][:5], axis=0)
+        k = plan.finger_length(m) / hand_len if hand_len else (plan.l1 + plan.l2) / 0.55
+        rel = raw - anchor
+        # (x right, y up, z toward the camera) of the video map onto rig world X, Y, Z.
+        wish = rel * k * options.strength
+        positions = fill(wish, times)
+        positions = smooth(positions, times, smoothing)
+    rest_q, rest_t = plan.rest()
+    nodes = plan.nodes()
+    out = []
+    last = None
+    limited = 0
+    max_gap = 0.0
+    for frame_ in frames:
+        t = frame_["time"]
+        i = int(np.searchsorted(times, t + 1e-10, side="right")) - 1
+        i = min(max(i, 0), len(times) - 1)
+        p = positions[i]
+        if (
+            i + 1 < len(times)
+            and np.isfinite(positions[i + 1]).all()
+            and np.isfinite(p).all()
+        ):
+            f = max(0.0, min(1.0, (t - times[i]) / (times[i + 1] - times[i])))
+            p = p * (1 - f) + positions[i + 1] * f
+        if frame_["missing"] or not np.isfinite(p).all():
+            if gap == "hold":
+                item = last
+            elif gap == "rest":
+                item = (rest_q, rest_t)
+            else:
+                item = None
+            out.append(item)
+            continue
+        q, tr, tip, was = plan.solve(plan.w + p)
+        limited += was
+        max_gap = max(max_gap, float(np.linalg.norm(tip - (plan.w + p))))
+        last = (q, tr)
+        out.append(last)
+    if gap == "hold" and any(x is None for x in out):
+        first = next((x for x in out if x is not None), (rest_q, rest_t))
+        out = [first if x is None else x for x in out]
+    # Keep quaternions on one hemisphere so interpolation takes the short way.
+    prev = None
+    for item in out:
+        if item is None:
+            continue
+        q = item[0]
+        for n in nodes:
+            if prev is not None and np.dot(q[n], prev[n]) < 0:
+                q[n] = -q[n]
+        prev = q
+    if limited:
+        warnings.append(
+            f"팔 도달 범위·관절 한계 때문에 {limited}개 프레임의 손목 위치를 제한했습니다"
+        )
+    return {
+        "nodes": [{"node": n, "role": r} for n, r in zip(nodes, plan.roles())],
+        "translation_node": plan.branch,
+        "frames": out,
+        "limited": limited,
+        "max_reach_error": max_gap,
+        "alignment": plan.alignment,
+        "estimated": True,
+    }
+
+
+def to_json(arm):
+    nodes = [x["node"] for x in arm["nodes"]]
+    frames = []
+    for item in arm["frames"]:
+        if item is None:
+            frames.append(None)
+            continue
+        q, tr = item
+        frames.append(
+            {
+                "q": [np.asarray(q[n]).tolist() for n in nodes],
+                "t": None if tr is None else np.asarray(tr).tolist(),
+            }
+        )
+    return {
+        "nodes": arm["nodes"],
+        "translation_node": arm["translation_node"],
+        "frames": frames,
+        "limited": arm["limited"],
+        "alignment": arm["alignment"],
+        "estimated": True,
+    }
+
+
+def channels(buf, times, arm):
+    """glTF channels and samplers for the arm tracks, one keyframe per sample.
+
+    The final sample is repeated at the end time. Returns (channels, samplers).
+    """
+    channels, samplers = [], []
+    items = [x for x in arm["frames"] if x is not None]
+    if not items:
+        return channels, samplers
+    rows = [*arm["frames"], arm["frames"][-1]]
+    for n in [x["node"] for x in arm["nodes"]]:
+        output = buf.add([np.asarray(row[0][n]).tolist() for row in rows], "VEC4")
+        channels.append(
+            {"sampler": len(samplers), "target": {"node": n, "path": "rotation"}}
+        )
+        samplers.append({"input": times, "output": output, "interpolation": "LINEAR"})
+    if arm["translation_node"] is not None:
+        output = buf.add([np.asarray(row[1]).tolist() for row in rows], "VEC3")
+        channels.append(
+            {
+                "sampler": len(samplers),
+                "target": {"node": arm["translation_node"], "path": "translation"},
+            }
+        )
+        samplers.append({"input": times, "output": output, "interpolation": "LINEAR"})
+    return channels, samplers

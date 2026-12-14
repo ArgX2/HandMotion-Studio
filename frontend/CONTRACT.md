@@ -23,3 +23,9 @@ API.md 와 어긋나거나 확인이 필요한 점
 6. 본 없는 GLB(nodes 에 손가락 본 후보 0개) 는 별도 오류 없이 mapping 이 비어 옴 -> 프론트가 수치 모드/기본 손 안내.
 7. 손 반전/좌우 교환/양손 교차 수정 API 없음 -> 해당 버튼은 만들지 않음. 개별 구간 재추적, 기존 클립 합성, FBX, CSV/NPZ 도 같음.
 8. 정적 서빙: server.py 가 frontend/dist 를 / 에 mount -> 빌드 산출물은 frontend/dist (이 저장소의 frontend/ 하위).
+
+추가 계약 (팔·FBX·오류 대비) — 자세한 필드와 오류 코드 표는 API.md 하단
+- Clip.arm {enabled,strength,forearm,skip}: 손목 위치(영상 추정값)를 따라 어깨부터 팔 이동. 편집기는 상완·전완·손목이 연결된 리그에서 기본 켜짐, 강도 0~100% 슬라이더, "추정" 표시와 안내 문구. /axes 응답의 arm.frames 를 3D 미리보기(hand3d.setPose 의 세 번째 인자)에 적용한다. 전완 후보가 둘이면 ArmRow.suggested(상완 아래)를 기본으로 하고 선택은 설정(armForearm)에 담겨 프로젝트에 저장되며 Clip.arm.forearm 으로 출력에 쓰인다. 쇄골·어깨 제외는 Clip.arm.skip.
+- POST /rigs 는 .glb 와 .fbx 를 받는다. 응답의 validation.warnings 를 대상 선택 영역에 표시하고, 중복 본 경고(fallback exclude)는 "중복 본 자동 제외" 버튼으로 연결한다. GET /capabilities 로 Blender 유무를 알아 FBX 버튼을 숨기지 않고 "Blender 필요" 사유와 설치 안내를 보인다. FBX 출력 선택지: fbx_preset default | ue5.
+- 오류: detail 이 {code,message,where,fix,fallback} 이면 "무엇이 · 위치 · 해결"로 그대로 표시하고 fallback 에 맞는 버튼(기본 손, 수치 모드)을 준다. 5xx 와 JSON 이 아닌 응답은 일반 안내문으로 바꿔 스택트레이스를 화면에 내지 않는다. ErrorBoundary 와 unhandledrejection 처리로 앱이 죽지 않는다.
+- /glb, /fbx: 누락은 기본 자동(hold)으로 채워 저장되며 응답 헤더 X-HandMotion-Report 의 처리 요약(몇 프레임을 어떻게 처리했는지, 검사 결과)을 화면에 보인다. "엄격 모드" 체크 시에만 누락이 있으면 막는다(strict).

@@ -139,7 +139,7 @@ def ensure_trs(node):
         )
 
 
-def animate(doc, blob, m, result):
+def animate(doc, blob, m, result, extra=None):
     rows = result["frames"]
     if any(row["rotations"] is None for row in rows):
         raise ValueError(
@@ -158,6 +158,12 @@ def animate(doc, blob, m, result):
             {"sampler": len(samplers), "target": {"node": idx, "path": "rotation"}}
         )
         samplers.append({"input": times, "output": output, "interpolation": "LINEAR"})
+    if extra:
+        more_channels, more_samplers = extra(buf, times)
+        for ch in more_channels:
+            ch["sampler"] += len(samplers)
+        channels += more_channels
+        samplers += more_samplers
     doc.setdefault("animations", []).append(
         {
             "name": "HandMotion",

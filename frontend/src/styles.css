@@ -50,3 +50,11 @@ table.map { width: 100%; border-collapse: collapse; } .map th { text-align: left
 fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; flex-direction: column; gap: 4px; } .fingers { display: flex; flex-direction: column; gap: 3px; } .fingers div { display: flex; gap: 8px; align-items: center; } .fingers div label { display: flex; align-items: center; gap: 2px; }
 .slider { display: flex; flex-direction: column; } .pid { width: 130px; } .blockers { margin: 0; padding-left: 16px; }
 .map .st { white-space: nowrap; }
+
+/* 오류 대비 · 팔 추적 */
+.banner.err { position: fixed; top: 0; left: 0; right: 0; z-index: 50; background: #fdecec; color: #8f2b28; display: flex; gap: 12px; align-items: center; }
+.fatal { max-width: 560px; margin: 80px auto; padding: 20px; border: 1px solid #f3c1c0; border-radius: 8px; background: #fdecec; color: #8f2b28; display: flex; flex-direction: column; gap: 10px; }
+.est { font-size: 11px; background: #fff7e0; color: var(--warn); border-radius: 4px; padding: 0 5px; }
+.issues { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.report { border: 1px solid var(--line, #d7dde3); border-radius: 6px; padding: 8px; font-size: 12px; }
+.report ul { margin: 4px 0 0; padding-left: 16px; }

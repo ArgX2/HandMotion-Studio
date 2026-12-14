@@ -1,4 +1,5 @@
-import type { Hand, RawFrame, RigInfo, Side, VideoMeta } from "./api";
+import { ApiError } from "./api";
+import type { ArmFrame, ArmResult, ExportReport, Hand, Issue, RawFrame, RigInfo, Side, VideoMeta } from "./api";
 
 export const GAP_LIMIT_MS = 80;
 export const ROLES = [
@@ -321,4 +322,64 @@ export function commitRangeText(
   const t = text.trim();
   if (t === "" || !Number.isFinite(Number(t))) return range;
   return setRangeEdge(edge, Number(t), range, lastFrame);
+}
+
+// ---------- 팔 추적 · 출력 보고 · 오류 대비 ----------
+export const ARM_ESTIMATE_NOTE =
+  "손목의 절대 위치는 영상 속 위치와 손 크기로 추정한 값입니다(깊이는 손 크기 비율). 평활화하고 모델의 팔 길이 안으로 제한하지만 정확하지 않습니다. 첫 프레임 위치를 기준으로 상대 이동만 반영합니다.";
+
+/** 프레임 index 의 팔 자세. 누락(null)이면 직전 값을 쓴다. */
+export function armFrameAt(arm: ArmResult | undefined, index: number): ArmFrame | null {
+  if (!arm) return null;
+  for (let i = Math.min(index, arm.frames.length - 1); i >= 0; i--) if (arm.frames[i]) return arm.frames[i];
+  return null;
+}
+
+/** 출력 후 서버 보고를 사용자 문장으로. */
+export function reportLines(r: ExportReport | null): string[] {
+  if (!r) return [];
+  const out: string[] = [];
+  const g = r.gaps;
+  if (g.missing > 0) {
+    const where = g.ranges.map(([a, b]) => (a === b ? `${a}` : `${a}~${b}`)).join(", ");
+    out.push(
+      `손이 없던 ${g.missing}프레임(프레임 ${where})을 ${g.mode === "rest" ? "기준 자세로 채웠습니다" : "직전 자세 유지로 채웠습니다"}${g.auto ? " (자동 처리)" : ""}.`,
+    );
+  }
+  if (g.interpolated > 0) out.push(`80ms 이하 누락 ${g.interpolated}개 표본을 보간했습니다.`);
+  if (r.arm) {
+    out.push("팔 위치는 영상에서 추정한 값입니다.");
+    if (r.arm.limited_frames > 0) out.push(`팔 도달 범위·관절 한계로 ${r.arm.limited_frames}개 프레임의 손목 위치를 제한했습니다.`);
+  }
+  out.push(`검사 통과: 채널 ${r.checked.channels}개 · 키프레임 ${r.checked.keyframes}개 · ${r.checked.duration.toFixed(3)}초 (NaN·쿼터니언·시각 순서 확인).`);
+  return out;
+}
+
+export type FallbackAction = "numeric" | "standard" | "exclude";
+/** 문제가 제안하는 자동 대체 경로 중 화면에서 버튼으로 줄 수 있는 것. */
+export function fallbackActions(issue: Pick<Issue, "fallback">): FallbackAction[] {
+  switch (issue.fallback) {
+    case "numeric":
+      return ["numeric", "standard"];
+    case "standard":
+      return ["standard", "numeric"];
+    case "exclude":
+      return ["exclude"];
+    default:
+      return [];
+  }
+}
+
+/** 중복 본으로 지목된 노드에 매핑된 역할들(자동 제외 제안용). */
+export function rolesOnNodes(mapping: Record<string, number>, nodes: number[]): string[] {
+  return Object.entries(mapping)
+    .filter(([, id]) => nodes.includes(id))
+    .map(([role]) => role);
+}
+
+/** 어떤 오류든 화면에 보일 한국어 문장으로. 스택트레이스·영문 내부 메시지를 노출하지 않는다. */
+export function describeError(e: unknown): string {
+  if (e instanceof ApiError) return e.message;
+  if (e instanceof Error && e.message) return e.message;
+  return "알 수 없는 오류가 발생했습니다. 다시 시도하세요.";
 }

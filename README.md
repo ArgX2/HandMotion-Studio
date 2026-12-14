@@ -93,3 +93,10 @@ curl.exe -fsSL https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg -
 편집기의 "애니메이션 FBX 저장"과 `POST /api/fbx`는 GLB를 만든 뒤 Blender를 백그라운드로 실행해 FBX로 변환합니다. Blender 3.6 이상이 필요하며 `C:\Program Files\Blender Foundation\Blender *\blender.exe`나 PATH의 `blender`를 찾습니다. 다른 위치라면 환경 변수 `HANDMOTION_BLENDER`에 blender.exe 경로를 지정하세요. Blender가 없으면 501을 반환하고 GLB 출력은 영향을 받지 않습니다. FBX는 지정한 출력 fps로 키를 굽습니다.
 
 MediaPipe의 좌우 라벨은 거울상이 아닌 일반 촬영본에서 뒤집히거나 프레임마다 깜박입니다. 이 때문에 한 손만 찍어도 누락처럼 보일 수 있습니다. 편집기의 "좌우 라벨 무시하고 한 손 따라가기"(기본 켜짐, API `any_hand`)는 선택한 쪽 라벨이 없는 프레임에서, 직전/직후에 추적한 손목과 위치가 이어지는 손을 같은 손으로 이어 붙입니다. 라벨이 맞는 프레임과 수동 교환 구간은 그대로이며, 두 손이 함께 나오면 위치가 이어지는 손만 인정합니다. 검출된 손이 모두 선택한 쪽과 다른 라벨이면 검출된 쪽으로 자동 전환하고 안내합니다.
+
+## 팔(어깨부터), FBX 입력, 오류 대비
+- 편집기 "팔·어깨 구조"에서 손목 위치 추적을 켜면 쇄골→어깨→상완→전완이 영상의 손목 위치(추정값)를 따라 움직이고, 어깨 가지와 따로 있는 손 가지(`forearm.X.001 > hand.X`)는 같은 손목을 따라가도록 이동·회전 트랙이 기록됩니다. 끄면 손가락만 출력합니다. 설계와 한계는 API.md 하단을 참고하세요.
+- `.fbx` 리그는 Blender가 읽어 GLB와 같은 흐름으로 매핑됩니다. FBX 출력은 기본(Y 위) 또는 Unreal Engine 5(Z 위) 축을 고를 수 있습니다. Blender가 없으면 화면에 "Blender 필요"와 설치 안내가 표시됩니다.
+- 손상·미지원 파일은 오류 코드와 한국어 안내(무엇·어디·해결)와 대체 경로(기본 손, 수치 모드)로 처리하고 서버 오류 내용은 화면에 내지 않습니다. 코드 표는 API.md입니다.
+- 누락 프레임은 기본으로 직전 자세 유지로 채워 출력하고 처리 내용을 알려 줍니다. 막고 싶으면 엄격 모드를 켜세요.
+- Blender 왕복 검증: `blender_probe.py`로 재가져온 결과를 JSON으로 덤프하고 `roundtrip_report.py`로 비교합니다.

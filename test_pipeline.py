@@ -169,11 +169,24 @@ def test_T06(client):
     res = client.post("/api/axes", json=clip).json()
     assert res["interpolated"] == 3 and sum(f["missing"] for f in res["frames"]) == 12
     assert not s.raw(clip["video"], 3, 3)["frames"][0]["hands"]
-    assert client.post("/api/glb", json=clip).status_code == 422
+    # Gaps no longer block output: they are held automatically and reported.
+    res = client.post("/api/glb", json=clip)
+    assert res.is_success, res.text
+    report = json.loads(res.headers["x-handmotion-report"])
+    assert report["gaps"]["auto"] and report["gaps"]["mode"] == "hold"
+    assert report["gaps"]["missing"] == 12 and report["gaps"]["ranges"][0] == [10, 21]
+    assert any("직전 자세 유지" in w or "Missing" in w for w in report["warnings"])
+    # Strict mode keeps the old behaviour on request, with a structured code.
+    strict = client.post("/api/glb", json=dict(clip, strict=True))
+    assert strict.status_code == 422
+    assert strict.json()["detail"]["code"] == "OUT_GAP_STRICT"
     clip.update(gap="hold")
     assert client.post("/api/glb", json=clip).is_success
+    # Leading frames without a hand take the first detected pose.
     clip.update(start=10)
-    assert client.post("/api/glb", json=clip).status_code == 422
+    res = client.post("/api/glb", json=clip)
+    assert res.is_success
+    assert client.post("/api/glb", json=dict(clip, gap="rest")).is_success
 
 
 def test_T11(client, monkeypatch):
