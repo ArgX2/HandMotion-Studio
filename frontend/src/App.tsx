@@ -27,6 +27,7 @@ import {
   trackStats,
   normalizeSwaps,
   translateMapError,
+  setRangeEdge,
 } from "./logic";
 
 interface Settings {
@@ -643,8 +644,8 @@ export function App() {
           {video ? (
             <>
               <div className="row">
-                <label>시작<input type="number" min={0} max={video.times.length - 1} value={s.start} onChange={(e) => update({ start: Math.max(0, Math.min(+e.target.value, s.end)) }, "s")} /></label>
-                <label>끝<input type="number" min={0} max={video.times.length - 1} value={s.end} onChange={(e) => update({ end: Math.min(video.times.length - 1, Math.max(+e.target.value, s.start)) }, "e")} /></label>
+                <label>시작<input type="number" min={0} max={video.times.length - 1} value={s.start} onChange={(e) => update(setRangeEdge("start", +e.target.value, s, video.times.length - 1), "s")} /></label>
+                <label>끝<input type="number" min={0} max={video.times.length - 1} value={s.end} onChange={(e) => update(setRangeEdge("end", +e.target.value, s, video.times.length - 1), "e")} /></label>
               </div>
               <div className="muted">양 끝 프레임 포함 · 0부터 · {fmtTime(times[s.start])} ~ {fmtTime(times[s.end + 1] ?? video.duration)}</div>
               <div className="seg" role="radiogroup" aria-label="손 선택">

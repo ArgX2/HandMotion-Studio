@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RawFrame, Hand } from "./api";
 import {
   analyzeGaps,
+  setRangeEdge,
   applyExclusions,
   clipDuration,
   compositeFits,
@@ -121,5 +122,30 @@ describe("좌우 교환 · 합성", () => {
     expect(compositeFits(1, 2, 4)).toBe(true);
     expect(compositeFits(2.5, 2, 4)).toBe(false);
     expect(compositeFits(-1, 1, 4)).toBe(false);
+  });
+});
+
+describe("setRangeEdge", () => {
+  const last = 299;
+  const def = { start: 0, end: 119 };
+  it("시작→끝 순서: 120~239 (120표본)", () => {
+    const a = setRangeEdge("start", 120, def, last);
+    const b = setRangeEdge("end", 239, a, last);
+    expect(b).toEqual({ start: 120, end: 239 });
+    expect(b.end - b.start + 1).toBe(120);
+  });
+  it("끝→시작 순서: 120~239 (120표본)", () => {
+    const a = setRangeEdge("end", 239, def, last);
+    expect(setRangeEdge("start", 120, a, last)).toEqual({ start: 120, end: 239 });
+  });
+  it("단일 프레임 선택 유지", () => {
+    expect(setRangeEdge("start", 50, { start: 0, end: 50 }, last)).toEqual({ start: 50, end: 50 });
+    expect(setRangeEdge("end", 7, { start: 7, end: 100 }, last)).toEqual({ start: 7, end: 7 });
+  });
+  it("영상 경계 0과 마지막 프레임으로 제한", () => {
+    expect(setRangeEdge("start", -5, def, last).start).toBe(0);
+    expect(setRangeEdge("end", 9999, def, last).end).toBe(last);
+    expect(setRangeEdge("start", 9999, def, last)).toEqual({ start: last, end: last });
+    expect(setRangeEdge("end", -1, def, last)).toEqual({ start: 0, end: 0 });
   });
 });
