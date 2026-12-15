@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import type { ArmResult, AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
-import { Hand3D } from "./hand3d";
+import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import type { Swaps } from "./logic";
@@ -199,6 +199,7 @@ export function App() {
   const [speed, setSpeed] = useState(1);
   const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true, meshOpacity: 1 });
   const [fixedCam, setFixedCam] = useState(true);
+  const [fov, setFov] = useState(FOV_DEFAULT);
   const [projectId, setProjectId] = useState("project1");
   const [projects, setProjects] = useState<string[]>([]);
 
@@ -441,6 +442,7 @@ export function App() {
       setActiveRole(role);
       if (role) rowRefs.current[role]?.scrollIntoView({ block: "nearest" });
     };
+    v.onCameraFree = () => setFixedCam(false); // 머리 시점에서 마우스를 쓰면 지금 구도 그대로 자유 카메라
     (window as unknown as { __hm3d?: Hand3D }).__hm3d = v; // 화면 반영값을 숫자로 확인하는 진단용
     setViewerReady(true);
     return () => v.dispose();
@@ -466,6 +468,7 @@ export function App() {
     [layers.mesh, layers.joints, layers.grid, layers.meshOpacity, rig],
   );
   useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
+  useEffect(() => viewer.current?.setFov(fov), [fov]);
 
   // ---------- 결과 계산 (보정) ----------
   const clipBody = useCallback(
@@ -753,7 +756,7 @@ export function App() {
     locked,
     excluded,
     tracked: rawAll ? { start: rawAll.start, end: rawAll.end } : null,
-    ui: { layers, fixedCam, loop, speed },
+    ui: { layers, fixedCam, fov, loop, speed },
   });
   const pid = safeProjectId(projectId);
   const saveProj = () =>
@@ -783,6 +786,7 @@ export function App() {
       if (p.ui) {
         setLayers({ ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1 });
         setFixedCam(p.ui.fixedCam);
+        setFov(p.ui.fov ?? FOV_DEFAULT);
         setLoop(p.ui.loop);
         setSpeed(p.ui.speed);
       }
@@ -1011,8 +1015,11 @@ export function App() {
           <span className="sep" />
           <div className="seg">
             <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
-            <button className={fixedCam ? "on" : ""} onClick={() => setFixedCam(true)}>머리 시점</button>
+            <button className={fixedCam ? "on" : ""} title="눈 높이에서 몸 정면을 봅니다. 이미 머리 시점이면 시점을 처음으로 되돌립니다. 마우스를 쓰면 자유 카메라로 바뀝니다." onClick={() => { setFixedCam(true); viewer.current?.setCameraMode(true, true); }}>머리 시점</button>
           </div>
+          <label title="머리 시점의 수평 시야각(화면 가로 기준)">시야각 {fov}°
+            <input type="range" min={FOV_MIN} max={FOV_MAX} step={1} value={fov} onChange={(e) => setFov(+e.target.value)} />
+          </label>
           <span className="sep" />
           <div className="seg" title="3D 카메라 범위">
             <button className={focus === "all" ? "on" : ""} onClick={() => setFocus("all")}>양손·양팔 전체</button>
@@ -1040,7 +1047,7 @@ export function App() {
             <div ref={host3d} className="host3d" />
             {meshHint && <span className="badge bad low">{meshHint}</span>}
             {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
-            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : "분석 후 3D 결과가 표시됩니다"}</span>}
+            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : poseInfo.has ? "준비 자세" : "분석 후 3D 결과가 표시됩니다"}</span>}
           </div>
         </div>
         <div className="transport">

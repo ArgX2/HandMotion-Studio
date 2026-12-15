@@ -3,10 +3,65 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 
+const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
+const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
+
 /** 리그 크기(반지름)에 맞춘 카메라 한계. 0.01배·100배 리그에서도 줌아웃 후 클리핑되지 않게 한다. */
 export function cameraLimits(radius: number) {
   const r = Math.max(radius, 1e-6);
   return { near: r / 200, far: r * 120, minDistance: r * 0.05, maxDistance: r * 25, maxPan: r * 6 };
+}
+
+/** 머리 시점 시야각(수평, 도). 60~110 범위, 기본 85. */
+export const FOV_MIN = 60;
+export const FOV_MAX = 110;
+export const FOV_DEFAULT = 85;
+/** 자유 카메라의 수직 시야각(도). */
+const FREE_VFOV = 40;
+/** 몸통·몸체의 미리보기 투명도 배율(팔·손은 1배). 내보내는 GLB에는 영향이 없다. */
+export const BODY_FACTOR = 0.28;
+
+/** 수평 시야각 → 수직 시야각(도). 세로로 아주 긴 화면에서도 비정상적으로 넓어지지 않게 제한한다. */
+export function verticalFov(horizontalDeg: number, aspect: number) {
+  const h = Math.min(FOV_MAX, Math.max(FOV_MIN, horizontalDeg)) * Math.PI / 360;
+  const v = (2 * Math.atan(Math.tan(h) / Math.max(aspect, 0.2)) * 180) / Math.PI;
+  return Math.min(120, Math.max(10, v));
+}
+
+/**
+ * 머리 시점 카메라 위치 추정. 머리 메시/본이 있으면 눈 높이·얼굴 앞면에서, 머리가 없으면
+ * 어깨 → 손 순으로 추정한다. up/forward/right 는 몸 기준 축이고 눈은 정면(몸 앞쪽)을 평행하게 본다.
+ */
+export function inferEye(
+  basis: { forward: THREE.Vector3; right: THREE.Vector3; up: THREE.Vector3 },
+  input: {
+    bodyHeight: number;
+    headBone?: THREE.Vector3;
+    headVerts?: { top: number; front: number; side: number }; // basis 축 좌표
+    shoulders?: THREE.Vector3[];
+    handsCenter?: THREE.Vector3;
+    radius: number;
+  },
+) {
+  const { forward, right, up } = basis;
+  const at = (base: THREE.Vector3, f: number, u: number, r = 0) =>
+    base.clone().addScaledVector(forward, f).addScaledVector(up, u).addScaledVector(right, r);
+  const h = input.bodyHeight;
+  if (input.headBone && input.headVerts) {
+    const base = input.headBone;
+    const v = input.headVerts;
+    // 카메라는 눈 높이에서 얼굴 표면 바로 앞에 둬 반투명 머리가 렌즈를 가리지 않게 한다.
+    return at(base, v.front + 0.005 * h - base.dot(forward), v.top - 0.058 * h - base.dot(up), v.side - base.dot(right));
+  }
+  if (input.headBone) return at(input.headBone, 0.02 * h, 0.05 * h);
+  if (input.shoulders && input.shoulders.length >= 2) {
+    const mid = input.shoulders[0].clone().add(input.shoulders[1]).multiplyScalar(0.5);
+    const width = input.shoulders[0].distanceTo(input.shoulders[1]);
+    return at(mid, 0.2 * width, 0.55 * width);
+  }
+  const c = input.handsCenter ?? new THREE.Vector3();
+  const d = input.radius * 4;
+  return at(c, -d, d * Math.tan((14 * Math.PI) / 180));
 }
 
 export function firstPersonBasis(forwardHint: THREE.Vector3, wristSpan?: THREE.Vector3) {
@@ -63,6 +118,15 @@ export class Hand3D {
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(40, 1, 0.001, 100);
   private controls: OrbitControls;
+  /** 머리 시점 카메라를 쓰는 중(첫 마우스 조작에서 자유 카메라로 넘어간다). */
+  private fixed = false;
+  /** 머리 시점의 수평 시야각(도). 자유 카메라로 넘어간 뒤에도 구도를 유지하려고 같은 값을 쓴다. */
+  private hfov = FOV_DEFAULT;
+  private headLens = false;
+  private head: { eye: THREE.Vector3; target: THREE.Vector3 } | null = null;
+  private bodyMeshes: THREE.Mesh[] = [];
+  private bodyMaterials = new Map<THREE.Material, THREE.Material>();
+  private emphasisSig = "";
   private root: THREE.Object3D | null = null;
   private meshMaterials = new Map<THREE.Material, { opacity: number; transparent: boolean; depthWrite: boolean }>();
   private objs = new Map<number, THREE.Object3D>();
@@ -94,11 +158,12 @@ export class Hand3D {
   private guides = new THREE.Group();
   private ambient = new THREE.HemisphereLight(0xffffff, 0x8899aa, 1.6);
   private sun = new THREE.DirectionalLight(0xffffff, 1.4);
-  private fixed = false;
   private raf = 0;
   private disposed = false;
   private layers: Layers3D = { mesh: true, joints: true };
   onPick: (role: string | null) => void = () => {};
+  /** 머리 시점에서 마우스로 카메라를 움직이기 시작해 자유 카메라로 바뀌었을 때. */
+  onCameraFree: () => void = () => {};
 
   constructor(private host: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -113,10 +178,11 @@ export class Hand3D {
     this.guides.add(this.grid, this.axes);
     this.guides.visible = false;
     this.scene.add(this.guides);
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = false;
-    this.controls.addEventListener("change", this.clampPan);
-    this.renderer.domElement.addEventListener("pointerdown", this.pick);
+    this.controls = this.makeControls();
+    const dom = this.renderer.domElement;
+    dom.addEventListener("pointerdown", this.pointerDown, true);
+    dom.addEventListener("wheel", this.leaveHead, { capture: true, passive: true });
+    dom.addEventListener("pointerup", this.pick);
     const loop = () => {
       if (this.disposed) return;
       this.raf = requestAnimationFrame(loop);
@@ -135,16 +201,52 @@ export class Hand3D {
       c.style.width = "100%";
       c.style.height = "100%";
       this.camera.aspect = w / h;
-      this.camera.updateProjectionMatrix();
-      if (this.fixed) this.fitView();
+      this.applyFov();
     }
   }
+
+  /** 모든 3D 뷰 공통 마우스: 왼쪽 드래그 회전, 가운데 드래그 이동, 오른쪽 드래그·휠 확대/축소. */
+  private makeControls() {
+    const c = new OrbitControls(this.camera, this.renderer.domElement);
+    c.enableDamping = false;
+    c.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.DOLLY };
+    c.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
+    c.addEventListener("change", this.clampPan);
+    return c;
+  }
+
+  private applyFov() {
+    this.camera.fov = this.headLens ? verticalFov(this.hfov, this.camera.aspect) : FREE_VFOV;
+    this.camera.updateProjectionMatrix();
+  }
+
+  /** 머리 시점 수평 시야각(도, 60~110). */
+  setFov(deg: number) {
+    this.hfov = Math.min(FOV_MAX, Math.max(FOV_MIN, deg));
+    this.applyFov();
+  }
+
+  /** 머리 시점 카메라(눈 위치)에서 첫 조작이 오면 지금 구도 그대로 자유 카메라로 넘긴다. */
+  private leaveHead = () => {
+    if (!this.fixed) return;
+    this.fixed = false;
+    this.onCameraFree();
+  };
+
+  private pointerDown = (e: PointerEvent) => {
+    this.downAt = { x: e.clientX, y: e.clientY, button: e.button };
+    this.leaveHead();
+  };
+  private downAt: { x: number; y: number; button: number } | null = null;
 
   /** 불러온 모델에 메시(스킨)가 있는지 알려 화면에 이유를 보여 줄 수 있게 한다. */
   meshInfo = { meshes: 0, skinned: 0 };
 
   async load(url: string, nodes: RigNode[], mapping: Record<string, number>) {
+    this.clearEmphasis();
     if (this.root) this.scene.remove(this.root);
+    this.head = null;
+    this.camera.userData.placed = false;
     this.objs.clear();
     this.nodes = [];
     this.rest.clear();
@@ -194,40 +296,232 @@ export class Hand3D {
     this.root.traverse((o) => {
       if ((o as THREE.Mesh).isMesh) o.frustumCulled = false;
     });
-    this.setCameraMode(this.fixed);
+    this.refreshEmphasis();
+    this.inferHead();
+    this.setCameraMode(this.fixed, true);
     this.setLayers(this.layers);
     this.refreshGeometry();
   }
 
+  private landmarks: { head?: THREE.Vector3; headObj?: THREE.Object3D; shoulders: THREE.Vector3[]; wrists: THREE.Vector3[]; hand?: THREE.Vector3 } = { shoulders: [], wrists: [] };
+
+  /** 휴식(기준) 자세의 머리 위치·몸 축으로 눈(머리 시점 카메라) 위치를 추정한다. */
+  private inferHead() {
+    const { forward, right, up } = this.viewBasis;
+    const lm = this.landmarks;
+    const bounds = new THREE.Box3().setFromObject(this.root!);
+    for (const o of this.objs.values()) bounds.expandByPoint(o.getWorldPosition(new THREE.Vector3()));
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = 0; i < 8; i++) {
+      const c = new THREE.Vector3(i & 1 ? bounds.max.x : bounds.min.x, i & 2 ? bounds.max.y : bounds.min.y, i & 4 ? bounds.max.z : bounds.min.z);
+      lo = Math.min(lo, c.dot(up));
+      hi = Math.max(hi, c.dot(up));
+    }
+    let headVerts: { top: number; front: number; side: number } | undefined;
+    if (lm.head && lm.headObj) {
+      const bones = new Set<THREE.Object3D>();
+      lm.headObj.traverse((o) => bones.add(o));
+      let top = -Infinity;
+      let front = -Infinity;
+      let sideLo = Infinity;
+      let sideHi = -Infinity;
+      const v = new THREE.Vector3();
+      this.root!.traverse((o) => {
+        const m = o as THREE.SkinnedMesh;
+        if (!m.isSkinnedMesh || o.userData.preview) return;
+        const idx = m.geometry.getAttribute("skinIndex");
+        const wt = m.geometry.getAttribute("skinWeight");
+        if (!idx || !wt) return;
+        const mine = m.skeleton.bones.map((b) => bones.has(b));
+        for (let i = 0; i < idx.count; i++) {
+          let w = 0;
+          for (let k = 0; k < 4; k++) if (mine[idx.getComponent(i, k)]) w += wt.getComponent(i, k);
+          if (w < 0.5) continue;
+          m.getVertexPosition(i, v);
+          v.applyMatrix4(m.matrixWorld);
+          top = Math.max(top, v.dot(up));
+          front = Math.max(front, v.dot(forward));
+          sideLo = Math.min(sideLo, v.dot(right));
+          sideHi = Math.max(sideHi, v.dot(right));
+        }
+      });
+      if (Number.isFinite(top)) headVerts = { top, front, side: (sideLo + sideHi) / 2 };
+    }
+    const wrists = lm.wrists.length ? lm.wrists : lm.hand ? [lm.hand] : [];
+    const eye = inferEye(this.viewBasis, {
+      bodyHeight: Math.max(hi - lo, this.radius),
+      headBone: lm.head,
+      headVerts,
+      shoulders: lm.shoulders,
+      handsCenter: wrists.length ? wrists.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(wrists.length) : this.center,
+      radius: this.radius,
+    });
+    // 컨트롤 대상은 눈 앞쪽 가까운 점: 첫 드래그가 눈 구도에서 이어서 시작되게 한다.
+    this.head = { eye, target: eye.clone().addScaledVector(forward, Math.max(this.radius * 0.5, cameraLimits(this.radius).minDistance * 2)) };
+  }
+
+  /** 스킨 가중치에서 팔(어깨 아래 상완~손가락) 비중이 큰 정점을 구분해 몸통·몸체만 반투명하게 보이게 한다(미리보기 전용). */
+  private armRoots() {
+    const nameOf = (o: THREE.Object3D) => o.name;
+    const wrists = new Set<THREE.Object3D>();
+    for (const [id, role] of this.roleOf) {
+      const o = role === "wrist" ? this.objs.get(id) : undefined;
+      if (o) wrists.add(o);
+    }
+    for (const n of this.nodes) {
+      if (WRIST_NAME.test(boneLabel(n.name))) {
+        const o = this.objs.get(n.id);
+        if (o) wrists.add(o);
+      }
+    }
+    const stop = /clav|collar|spine|chest|neck|pelvis|hips?|root|torso|scene|armature|trapezius|scapula/i;
+    const upper = /upper.?arm|(?:^|[_.\s-])arm(?:$|[_.\s-])/i;
+    const roots = new Set<THREE.Object3D>();
+    for (const w of wrists) {
+      let o = w;
+      let named: THREE.Object3D | null = null;
+      for (let i = 0; i < 4; i++) {
+        const p = o.parent;
+        if (!p || stop.test(nameOf(p)) || !this.isRig(p)) break;
+        o = p;
+        if (upper.test(nameOf(o)) && !/fore|lower/i.test(nameOf(o))) named = o;
+      }
+      // 상완 이름이 있으면 거기서, 없으면 손목에서 위로 두 단계(전완·상완)까지.
+      if (named) roots.add(named);
+      else {
+        let r = w;
+        for (let i = 0; i < 2; i++) {
+          const p = r.parent;
+          if (!p || stop.test(nameOf(p)) || !this.isRig(p)) break;
+          r = p;
+        }
+        roots.add(r);
+      }
+    }
+    return roots;
+  }
+
+  private isRig(o: THREE.Object3D) {
+    for (const x of this.objs.values()) if (x === o) return true;
+    return false;
+  }
+
+  private clearEmphasis() {
+    for (const m of this.bodyMeshes) m.removeFromParent();
+    for (const mat of this.bodyMaterials.keys()) mat.dispose();
+    this.bodyMeshes = [];
+    this.bodyMaterials.clear();
+    this.emphasisSig = "";
+    for (const mat of this.meshMaterials.keys()) this.passStyle(mat, null);
+  }
+
+  /** pass: 팔 가중치 ≥ 0.5 정점만 그리거나(arm), 나머지만 그린다(body). null 이면 원래 셰이더. */
+  private passStyle(mat: THREE.Material, pass: "arm" | "body" | null) {
+    const before = mat.userData.pass ?? null;
+    mat.userData.pass = pass;
+    mat.customProgramCacheKey = () => String(pass);
+    mat.onBeforeCompile = (shader) => {
+      if (!pass) return;
+      shader.vertexShader = "attribute float armW;\nvarying float vArmW;\n" + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\nvArmW = armW;");
+      shader.fragmentShader =
+        "varying float vArmW;\n" +
+        shader.fragmentShader.replace("void main() {", `void main() {\n  if (vArmW ${pass === "arm" ? "<" : ">="} 0.5) discard;`);
+    };
+    if (before !== pass) mat.needsUpdate = true;
+  }
+
+  private refreshEmphasis() {
+    if (!this.root) return;
+    const roots = this.armRoots();
+    const sig = [...roots].map((o) => o.id).sort().join(",");
+    if (sig === this.emphasisSig) return;
+    this.clearEmphasis();
+    this.emphasisSig = sig;
+    const inArm = (o: THREE.Object3D) => {
+      for (let p: THREE.Object3D | null = o; p; p = p.parent) if (roots.has(p)) return true;
+      return false;
+    };
+    const meshes: THREE.Mesh[] = [];
+    this.root.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && !o.userData.preview) meshes.push(o as THREE.Mesh);
+    });
+    for (const m of meshes) {
+      const geo = m.geometry;
+      const n = geo.getAttribute("position").count;
+      const armW = new Float32Array(n).fill(1);
+      const sk = m as THREE.SkinnedMesh;
+      let arm = 0;
+      if (roots.size && sk.isSkinnedMesh && geo.getAttribute("skinIndex")) {
+        const idx = geo.getAttribute("skinIndex");
+        const wt = geo.getAttribute("skinWeight");
+        const mine = sk.skeleton.bones.map(inArm);
+        for (let i = 0; i < n; i++) {
+          let w = 0;
+          for (let k = 0; k < 4; k++) if (mine[idx.getComponent(i, k)]) w += wt.getComponent(i, k);
+          armW[i] = w;
+          if (w >= 0.5) arm++;
+        }
+      }
+      // 팔 가중치가 전혀 없거나 70% 이상이 팔이면(몸통 없는 손·팔 모델) 구분하지 않고 그대로 보인다.
+      const split = arm > 0 && arm < n * 0.7;
+      if (!split) armW.fill(1);
+      geo.setAttribute("armW", new THREE.BufferAttribute(armW, 1));
+      if (!split) continue;
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mat of mats) this.passStyle(mat, "arm");
+      const clones = mats.map((mat) => {
+        const c = mat.clone();
+        this.passStyle(c, "body");
+        c.transparent = true;
+        c.depthWrite = false;
+        this.bodyMaterials.set(c, mat);
+        return c;
+      });
+      const body = sk.isSkinnedMesh ? new THREE.SkinnedMesh(geo, Array.isArray(m.material) ? clones : clones[0]) : new THREE.Mesh(geo, Array.isArray(m.material) ? clones : clones[0]);
+      if (sk.isSkinnedMesh) (body as THREE.SkinnedMesh).bind(sk.skeleton, sk.bindMatrix);
+      body.position.copy(m.position);
+      body.quaternion.copy(m.quaternion);
+      body.scale.copy(m.scale);
+      body.frustumCulled = false;
+      body.renderOrder = 1;
+      body.userData.preview = true;
+      m.parent!.add(body);
+      this.bodyMeshes.push(body);
+    }
+    this.setLayers(this.layers);
+  }
+
   private configureView(mapping: Record<string, number>) {
     const position = (id?: number) => id == null ? undefined : this.objs.get(id)?.getWorldPosition(new THREE.Vector3());
-    const landmark = (role: RegExp, side: RegExp) => position(this.nodes.find(({ name }) => role.test(name) && side.test(name))?.id);
+    const landmark = (role: RegExp, side: RegExp) => position(this.nodes.find(({ name }) => role.test(boneLabel(name)) && side.test(boneLabel(name)))?.id);
     const leftSide = /(?:^|[_.\s-])(?:l|left)(?:$|[_.\s-])/i;
     const rightSide = /(?:^|[_.\s-])(?:r|right)(?:$|[_.\s-])/i;
-    const wrist = /(?:^|[_.\s-])(?:hand|wrist)(?:$|[_.\s-])/i;
     const shoulder = /(?:^|[_.\s-])(?:clavicle|shoulder)(?:$|[_.\s-])/i;
-    const left = landmark(wrist, leftSide);
-    const right = landmark(wrist, rightSide);
+    const upperArm = /(?:^|[_.\s-])(?:upper[_.\s-]*arm|arm)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
+    const left = landmark(WRIST_NAME, leftSide);
+    const right = landmark(WRIST_NAME, rightSide);
     const span = left && right ? right.clone().sub(left) : undefined;
-    const head = position(this.nodes.find(({ name }) => /(?:^|[_.\s-])head(?:$|[_.\s-])/i.test(name))?.id);
-    const pelvis = position(this.nodes.find(({ name }) => /(?:^|[_.\s-])pelvis(?:$|[_.\s-])/i.test(name))?.id);
-    const shoulders = [landmark(shoulder, leftSide), landmark(shoulder, rightSide)].filter((p): p is THREE.Vector3 => p != null);
+    const headNode = this.nodes.find(({ name }) => /(?:^|[_.\s-])head(?:$|[_.\s-])/i.test(boneLabel(name)));
+    const head = position(headNode?.id);
+    const pelvis = position(this.nodes.find(({ name }) => /(?:^|[_.\s-])(?:pelvis|hips)(?:$|[_.\s-])/i.test(boneLabel(name)))?.id);
+    const shoulders = [leftSide, rightSide].map((side) => landmark(upperArm, side) ?? landmark(shoulder, side)).filter((p): p is THREE.Vector3 => p != null);
     const wrists = [left, right].filter((p): p is THREE.Vector3 => p != null);
     const hand = position(mapping.wrist);
     const knuckle = position(mapping.middle1);
     const forward = head && pelvis && span
-      ? head.sub(pelvis).cross(span)
+      ? head.clone().sub(pelvis).cross(span)
       : shoulders.length && wrists.length
       ? wrists.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(wrists.length)
         .sub(shoulders.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(shoulders.length))
       : hand && knuckle ? knuckle.sub(hand) : new THREE.Vector3(0, 0, -1);
     this.viewBasis = firstPersonBasis(forward, span);
+    this.landmarks = { head, headObj: headNode ? this.objs.get(headNode.id) : undefined, shoulders, wrists, hand };
     this.camera.up.copy(this.viewBasis.up);
     // OrbitControls caches the camera up axis at construction time.
     this.controls.removeEventListener("change", this.clampPan);
     this.controls.dispose();
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.addEventListener("change", this.clampPan);
+    this.controls = this.makeControls();
 
     const { right: x, up: y, forward: z } = this.viewBasis;
     this.ambient.position.copy(y);
@@ -264,7 +558,7 @@ export class Hand3D {
 
   /** 모델에 맞춤: 현재 초점 모드의 기본 거리·방향으로 카메라를 되돌린다. */
   fitView() {
-    this.setCameraMode(this.fixed);
+    this.setCameraMode(this.fixed, true);
   }
 
   setMapping(mapping: Record<string, number>, selected: string[], other: Record<string, number> = {}) {
@@ -272,6 +566,7 @@ export class Hand3D {
     for (const [role, id] of Object.entries(other)) this.roleOf.set(id, role);
     for (const [role, id] of Object.entries(mapping)) this.roleOf.set(id, role);
     this.selected = new Set(selected);
+    this.refreshEmphasis();
     this.refreshGeometry();
   }
 
@@ -293,6 +588,11 @@ export class Hand3D {
       mat.opacity = original.opacity * opacity;
       mat.transparent = transparent;
       mat.depthWrite = original.depthWrite && opacity === 1;
+    }
+    for (const [mat, base] of this.bodyMaterials) {
+      mat.opacity = base.opacity * opacity * BODY_FACTOR;
+      mat.depthWrite = false;
+      mat.transparent = true;
     }
     if (this.bones) this.bones.visible = l.joints;
     if (this.knuckles) this.knuckles.visible = l.joints;
@@ -342,25 +642,40 @@ export class Hand3D {
       }
       if (n) this.handCenter = c.multiplyScalar(1 / n);
     }
-    this.setCameraMode(this.fixed);
+    // 머리 시점은 눈 위치가 기준이라 손 확대 여부와 상관없고, 사용자가 자유 카메라로 옮긴 구도도 건드리지 않는다.
+    if (!this.fixed) this.setCameraMode(false, true);
   }
 
-  setCameraMode(fixed: boolean) {
+  /**
+   * fixed=true 는 머리 시점(눈 높이에서 몸 정면을 평행하게 봄), false 는 자유 카메라 기본 구도.
+   * 두 모드 모두 마우스로 조작할 수 있다. 이미 같은 모드면 force 없이는 카메라를 건드리지 않는다.
+   */
+  setCameraMode(fixed: boolean, force = false) {
+    if (!force && fixed === this.fixed && this.camera.userData.placed) return;
     this.fixed = fixed;
-    const zoom = this.focus === "hand" && this.handCenter;
-    const target = zoom ? this.handCenter! : this.center;
-    const d = this.radius * (zoom ? 1.1 : 3.2);
+    this.headLens = fixed;
+    this.applyFov();
+    this.camera.userData.placed = true;
+    this.controls.enabled = true;
     if (fixed) {
       const { forward, up } = this.viewBasis;
-      const distance = Math.min(this.radius * 25, d * Math.max(1, 0.7 / this.camera.aspect));
-      this.camera.position.copy(target).addScaledVector(forward, -distance * 0.95).addScaledVector(up, distance * 0.31);
+      const head = this.head;
+      const eye = head?.eye ?? this.center.clone().addScaledVector(forward, -this.radius * 3).addScaledVector(up, this.radius * 0.3);
+      const target = head?.target ?? eye.clone().addScaledVector(forward, this.radius * 0.5);
+      this.camera.up.copy(up);
+      this.camera.position.copy(eye);
+      this.controls.target.copy(target);
+      this.camera.lookAt(target);
     } else {
+      const zoom = this.focus === "hand" && this.handCenter;
+      const target = zoom ? this.handCenter! : this.center;
+      const d = this.radius * (zoom ? 1.1 : 3.2);
       const { forward, right, up } = this.viewBasis;
+      this.camera.up.copy(up);
       this.camera.position.copy(target).addScaledVector(forward, -d * 0.8).addScaledVector(right, d * 0.43).addScaledVector(up, d * 0.42);
+      this.controls.target.copy(target);
+      this.camera.lookAt(target);
     }
-    this.controls.target.copy(target);
-    this.controls.enabled = !fixed;
-    this.camera.lookAt(target);
     this.controls.update();
   }
 
@@ -450,7 +765,7 @@ export class Hand3D {
     const v = new THREE.Vector3();
     this.root?.traverse((o) => {
       const m = o as THREE.SkinnedMesh;
-      if (!m.isMesh) return;
+      if (!m.isMesh || m.userData.preview) return;
       meshes++;
       if (m.visible) visible++;
       const n = m.geometry.getAttribute("position").count;
@@ -625,6 +940,10 @@ export class Hand3D {
   }
 
   private pick = (e: PointerEvent) => {
+    const down = this.downAt;
+    this.downAt = null;
+    // 드래그(회전·이동)나 가운데·오른쪽 버튼은 관절 선택이 아니다.
+    if (e.button !== 0 || !down || down.button !== 0 || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
     let best: { id: number; d: number } | null = null;
     const v = new THREE.Vector3();
@@ -644,7 +963,10 @@ export class Hand3D {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
-    this.renderer.domElement.removeEventListener("pointerdown", this.pick);
+    const dom = this.renderer.domElement;
+    dom.removeEventListener("pointerdown", this.pointerDown, true);
+    dom.removeEventListener("wheel", this.leaveHead, true);
+    dom.removeEventListener("pointerup", this.pick);
     this.controls.removeEventListener("change", this.clampPan);
     this.controls.dispose();
     this.grid.geometry.dispose();
