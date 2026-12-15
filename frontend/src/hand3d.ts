@@ -3,6 +3,12 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 
+/** 리그 크기(반지름)에 맞춘 카메라 한계. 0.01배·100배 리그에서도 줌아웃 후 클리핑되지 않게 한다. */
+export function cameraLimits(radius: number) {
+  const r = Math.max(radius, 1e-6);
+  return { near: r / 200, far: r * 120, minDistance: r * 0.05, maxDistance: r * 25, maxPan: r * 6 };
+}
+
 export interface Layers3D {
   mesh: boolean;
   joints: boolean;
@@ -58,6 +64,7 @@ export class Hand3D {
     this.scene.add(this.lines, this.points);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = false;
+    this.controls.addEventListener("change", this.clampPan);
     this.renderer.domElement.addEventListener("pointerdown", this.pick);
     const loop = () => {
       if (this.disposed) return;
@@ -125,12 +132,40 @@ export class Hand3D {
     box.getCenter(this.center);
     this.radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.02);
     // 리그 크기는 제각각(단위 cm 이거나 100배 스케일 부모)이라 클리핑 거리를 크기에 맞춘다.
-    this.camera.near = this.radius / 500;
-    this.camera.far = this.radius * 60;
-    this.camera.updateProjectionMatrix();
+    this.applyLimits();
+    // 스킨 메시의 경계구는 바인드 자세 기준이라 포즈를 취하면 틀어져 메시가 사라질 수 있다.
+    this.root.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) o.frustumCulled = false;
+    });
     this.setCameraMode(this.fixed);
     this.setLayers(this.layers);
     this.refreshGeometry();
+  }
+
+  private applyLimits() {
+    const l = cameraLimits(this.radius);
+    this.camera.near = l.near;
+    this.camera.far = l.far;
+    this.camera.updateProjectionMatrix();
+    this.controls.minDistance = l.minDistance;
+    this.controls.maxDistance = l.maxDistance;
+  }
+
+  /** 이동(팬)으로 모델에서 너무 멀어져 화면 밖으로 사라지는 것을 막는다. */
+  private clampPan = () => {
+    const l = cameraLimits(this.radius);
+    const off = this.controls.target.clone().sub(this.center);
+    if (off.length() > l.maxPan) {
+      off.setLength(l.maxPan);
+      const fixedTarget = this.center.clone().add(off);
+      this.camera.position.add(fixedTarget.clone().sub(this.controls.target));
+      this.controls.target.copy(fixedTarget);
+    }
+  };
+
+  /** 모델에 맞춤: 현재 초점 모드의 기본 거리·방향으로 카메라를 되돌린다. */
+  fitView() {
+    this.setCameraMode(this.fixed);
   }
 
   setMapping(mapping: Record<string, number>, selected: string[], other: Record<string, number> = {}) {
@@ -165,6 +200,15 @@ export class Hand3D {
       mat.transparent = skin;
       mat.opacity = skin ? 0.35 : 1;
       mat.depthWrite = !skin;
+      // 스킨 메시 안쪽에 있는 손가락 관절은 깊이 검사 때문에 가려져 엄지·검지 끝만 보일 수 있다: 메시 위에 겹쳐 그린다.
+      mat.depthTest = !skin;
+      mat.needsUpdate = true;
+      m.renderOrder = skin ? 10 : 0;
+    }
+    for (const m of [this.lines, this.points]) {
+      const mat = m.material as THREE.Material;
+      mat.depthTest = !skin;
+      m.renderOrder = skin ? 11 : 0;
       mat.needsUpdate = true;
     }
   }
@@ -490,6 +534,7 @@ export class Hand3D {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.renderer.domElement.removeEventListener("pointerdown", this.pick);
+    this.controls.removeEventListener("change", this.clampPan);
     this.controls.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
