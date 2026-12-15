@@ -194,6 +194,27 @@ def test_biped_mannequin_names_keep_finger_number_and_side():
     assert rig.arm_role("Bip001 L UpperArm_08") == ("Left", "upperarm")
 
 
+def test_imported_arm_names_support_common_prefixes_and_suffixes():
+    assert rig.arm_role("mixamorig:LeftArm") == ("Left", "upperarm")
+    assert rig.arm_role("mixamorig:LeftForeArm") == ("Left", "forearm")
+    assert rig.arm_role("upperarm_r") == ("Right", "upperarm")
+    assert rig.arm_role("lowerarm_twist_01_r") is None
+
+
+def test_first_person_idle_pose_raises_active_arm_and_lowers_offhand():
+    r = rig.Rig(rig.standard())
+    for side in ("Right", "Left"):
+        m = r.auto(side)
+        plan = armrig.ArmPlan(r, m, side)
+        raise_pose = armrig.stance(plan, True)["frames"][0]
+        lower_pose = armrig.stance(plan, False)["frames"][0]
+        raised = evaluate(r, plan, raise_pose, m["wrist"]) - plan.a
+        lowered = evaluate(r, plan, lower_pose, m["wrist"]) - plan.a
+        length = plan.l1 + plan.l2
+        assert raised @ plan.view_forward > 0.8 * length
+        assert lowered @ plan.view_up < -0.8 * length
+
+
 def test_ambiguous_forearm_choice_and_errors():
     doc = arm_rig("R")
     r = rig.Rig(doc)

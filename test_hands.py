@@ -126,6 +126,24 @@ def test_both_mode_arms_for_selected_hands_only(client):
     )  # unselected arm stays at rest
 
 
+@pytest.mark.parametrize("both", [False, True])
+def test_first_person_offhand_matches_preview_and_export(client, both):
+    clip = dict(
+        seed_two(make=lambda i: [hand("Right", 0.7, i % 60)]),
+        both=both,
+        arm={"enabled": True, "first_person": True},
+    )
+    preview = client.post("/api/stance", json={"active": ["Right"]}).json()
+    axes = client.post("/api/axes", json=clip).json()
+    assert len(preview["arms"]) == 2 and axes["offhand"] == preview["arms"][1]
+    output = client.post("/api/glb", json=clip)
+    assert output.is_success, output.text
+    nodes, doc = targets(output.content)
+    names = {doc["nodes"][n]["name"] for n in nodes}
+    assert {"forearm.R", "forearm.L", "hand_l"} <= names
+    assert "index_01_l" not in names  # offhand fingers stay in their static pose
+
+
 def frame(f, hands):
     return {"frame": f, "hands": hands}
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
-import type { AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
+import type { ArmResult, AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
 import { Hand3D } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
@@ -169,6 +169,7 @@ export function App() {
 
   const [mode, setMode] = useState<Mode>("standard");
   const [rig, setRig] = useState<RigInfo | null>(null);
+  const [readyArms, setReadyArms] = useState<ArmResult[]>([]);
   const [mapping, setMapping] = useState<Record<string, number>>({});
   const [rigMeta, setRigMeta] = useState<api.RigMeta>({});
   const [caps, setCaps] = useState<Capabilities | null>(null);
@@ -534,15 +535,29 @@ export function App() {
   }, [ready, clipBody, s.smoothing, s.gap, s.outliers, s.denoise, s.gapLimit]);
 
   const shown = compare === "raw" && rawAxes ? rawAxes : axes;
+  useEffect(() => {
+    setReadyArms([]);
+    if (!rig || !armOn || !s.arm.strength) return;
+    let live = true;
+    const active: Side[] = !video || s.both ? ["Right", "Left"] : [s.side];
+    const right = s.side === "Right" ? effMapping : s.both ? effOther : undefined;
+    const left = s.side === "Left" ? effMapping : s.both ? effOther : undefined;
+    void api.getStance(rig.id, active, right, left)
+      .then(({ arms }) => { if (live) setReadyArms(arms); })
+      .catch(() => { if (live) setReadyArms([]); });
+    return () => { live = false; };
+  }, [rig, armOn, s.arm.strength, video, s.both, s.side, effMapping, effOther]);
   const axesIndex =
     video && shown
       ? Math.max(0, Math.min(shown.count - 1, Math.floor((time - (times[s.start] ?? 0)) * shown.fps + 1e-6)))
       : 0;
-  // 손마다 현재 프레임의 회전·팔 자세. 양손 모드는 두 손, 아니면 선택한 한 손. 검출되지 않은 손은 목록에 없고 기본 자세로 남는다.
+  // 추적 전에는 준비 자세, 추적 후에는 손 회전과 내린 반대쪽 팔을 함께 적용한다.
   const poseList = useMemo(() => {
-    if (!shown) return [];
+    const staticArms = shown ? (shown.offhand ? [shown.offhand] : []) : readyArms;
+    const idle = staticArms.map((info) => ({ rotations: null, mapping: {}, missing: false, arm: { info, frame: info.frames[0] } }));
+    if (!shown) return idle;
     const per: AxesResult[] = s.both && shown.hands ? (Object.values(shown.hands) as AxesResult[]) : [shown];
-    return per.map((one) => {
+    return [...per.map((one) => {
       let i = Math.max(0, Math.min(axesIndex, one.count - 1));
       const missing = one.frames[i]?.rotations == null;
       while (i > 0 && !one.frames[i]?.rotations) i--;
@@ -552,9 +567,9 @@ export function App() {
         missing,
         arm: armOn && one.arm ? { info: one.arm, frame: armFrameAt(one.arm, axesIndex) } : null,
       };
-    });
-  }, [shown, axesIndex, s.both, effMapping, armOn]);
-  const poseInfo = useMemo(() => ({ missing: poseList.some((p) => p.missing), has: poseList.some((p) => p.rotations) }), [poseList]);
+    }), ...idle];
+  }, [shown, readyArms, axesIndex, s.both, effMapping, armOn]);
+  const poseInfo = useMemo(() => ({ missing: poseList.some((p) => p.missing), has: poseList.some((p) => p.rotations || p.arm?.frame) }), [poseList]);
   const frameState = status && frame >= s.start && frame <= s.end ? status[frame - s.start] : 0;
   const meshHint =
     !meshInfo || mode === "numeric" || rig?.id === "standard"
@@ -878,8 +893,8 @@ export function App() {
               </div>
               <p className="muted">
                 {s.both
-                  ? "두 손을 각각 추적해 함께 출력합니다. 영상에 보이지 않는 손은 출력하지 않고 기본 자세로 둡니다."
-                  : `${s.side === "Right" ? "오른손" : "왼손"}만 추적합니다. 선택하지 않은 ${s.side === "Right" ? "왼손" : "오른손"}과 그쪽 팔은 입력 추적을 쓰지 않고 모델의 기본 자세로 둡니다.`}
+                  ? `두 손을 각각 추적합니다. 영상에 보이지 않는 쪽은 ${armOn ? "팔을 내립니다." : "리그 기본 자세를 유지합니다."}`
+                  : `${s.side === "Right" ? "오른손" : "왼손"}만 추적합니다. 반대쪽은 ${armOn ? "팔을 내립니다." : "리그 기본 자세를 유지합니다."}`}
               </p>
               {s.both && (
                 <div className="seg" aria-label="매핑 편집 대상">

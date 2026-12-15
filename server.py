@@ -158,7 +158,12 @@ def ingest(file, extensions, limit=None):
 
 @app.get("/api/files/{name}")
 def asset(
-    name: Annotated[str, Field(pattern=r"^(?:standard\.glb|mannequin\.glb|[0-9a-f]{64}\.(?:mp4|mov|glb))$")],
+    name: Annotated[
+        str,
+        Field(
+            pattern=r"^(?:standard\.glb|mannequin\.glb|[0-9a-f]{64}\.(?:mp4|mov|glb))$"
+        ),
+    ],
 ):
     path = DATA / name
     if not path.is_file():
@@ -676,6 +681,54 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
 SIDE_KO = {"Right": "오른손", "Left": "왼손"}
 
 
+def stance_arm(r, side, raised, mapping=None, count=1):
+    m = (
+        r.auto(side)
+        if mapping is None or r.errors(mapping, side, ["wrist"])
+        else mapping
+    )
+    try:
+        plan = armrig.ArmPlan(r, m, side)
+        return armrig.stance(plan, raised, count)
+    except AppError as e:
+        if e.issue.code not in ("ARM_ROLES_MISSING", "ARM_FOREARM_NOT_CHILD"):
+            raise
+        return None
+
+
+class Stance(BaseModel):
+    rig: ID = "standard"
+    active: list[Side] = Field(default_factory=lambda: ["Right", "Left"], max_length=2)
+    mapping: dict[str, int] | None = None
+    mapping_left: dict[str, int] | None = None
+
+
+@app.post("/api/stance")
+def ready_stance(body: Stance):
+    r, _, _ = load_rig(body.rig)
+    arms = []
+    for side, mapping in (("Right", body.mapping), ("Left", body.mapping_left)):
+        arm = stance_arm(r, side, side in body.active, mapping)
+        if arm:
+            arms.append(armrig.to_json(arm))
+    return {"arms": arms}
+
+
+def offhand_arm(clip, r, active, count=1):
+    if (
+        not (clip.arm.enabled and clip.arm.first_person and clip.arm.strength)
+        or clip.composite
+    ):
+        return None
+    side = next((side for side in SIDE_KO if side not in active), None)
+    if side is None:
+        return None
+    mapping = (
+        (clip.mapping_left if side == "Left" else clip.mapping) if clip.both else None
+    )
+    return stance_arm(r, side, False, mapping, count)
+
+
 def both_hands(clip, r, doc, blob):
     """{side: (mapping, result, arm)} for each detected hand. A side that never appears is
     skipped with a note: it gets no tracks, so the rig keeps its default pose there."""
@@ -688,9 +741,14 @@ def both_hands(clip, r, doc, blob):
         if any(p[side] for p in picks):
             parts[side] = calculate(clip, r, doc, blob, with_arm=True, side=side)
         else:
-            notes.append(
-                f"{SIDE_KO[side]}이 영상에서 검출되지 않아 출력하지 않고 기본 자세로 둡니다"
-            )
+            if offhand_arm(clip, r, [s for s in SIDE_KO if s != side]):
+                notes.append(
+                    f"{SIDE_KO[side]}이 영상에서 검출되지 않아 팔을 내린 자세로 둡니다"
+                )
+            else:
+                notes.append(
+                    f"{SIDE_KO[side]}이 영상에서 검출되지 않아 기본 자세로 둡니다"
+                )
     if not parts:
         raise ValueError("No detected hand")
     return parts, notes
@@ -698,20 +756,25 @@ def both_hands(clip, r, doc, blob):
 
 @app.post("/api/axes")
 def axes(clip: Clip):
+    r, doc, blob = load_rig(clip.rig)
     if clip.both:
-        parts, notes = both_hands(clip, *load_rig(clip.rig))
+        parts, notes = both_hands(clip, r, doc, blob)
         hands = {}
         for side, (m, result, arm) in parts.items():
             one = dict(result, mapping=m)
             if arm:
                 one["arm"] = armrig.to_json(arm)
             hands[side] = one
-        first = next(iter(hands.values()))
-        return dict(first, both=True, hands=hands, notes=notes)
-    m, result, arm = calculate(clip, *load_rig(clip.rig), with_arm=True)
-    out = dict(result, mapping=m)
-    if arm:
-        out["arm"] = armrig.to_json(arm)
+        out = dict(next(iter(hands.values())), both=True, hands=hands, notes=notes)
+        offhand = offhand_arm(clip, r, parts)
+    else:
+        m, result, arm = calculate(clip, r, doc, blob, with_arm=True)
+        out = dict(result, mapping=m)
+        if arm:
+            out["arm"] = armrig.to_json(arm)
+        offhand = offhand_arm(clip, r, [clip.side])
+    if offhand:
+        out["offhand"] = armrig.to_json(offhand)
     return out
 
 
@@ -763,22 +826,8 @@ def build_glb(clip):
         result["warnings"] = warnings
         gaps = dict(next(iter(hands.values())))
         gaps["missing"] = sum(g["missing"] for g in hands.values())
-        arm = arms or None
-
-        def extra(buf, times):
-            ch, sm = [], []
-            for a in arms:
-                c, s_ = armrig.channels(buf, times, a)
-                for x in c:
-                    x["sampler"] += len(sm)
-                ch += c
-                sm += s_
-            return ch, sm
-
-        channels = len(m) + sum(
-            len(a["nodes"]) + (a["translation_node"] is not None) for a in arms
-        )
-        data = motion.animate(doc, blob, m, result, extra if arms else None)
+        active = parts
+        hand_channels = len(m)
     else:
         m, result, arm = calculate(clip, r, doc, blob, with_arm=True)
         rest = rest_of(r, m, clip.selected)
@@ -788,17 +837,28 @@ def build_glb(clip):
             result, rest, clip.gap or "hold", result["warnings"]
         )
         gaps["auto"] = auto
-        if clip.composite:
-            data = composition.export(doc, blob, result["composite"])
-            channels = 1
-        else:
-            extra = (
-                (lambda buf, times: armrig.channels(buf, times, arm)) if arm else None
-            )
-            data = motion.animate(doc, blob, m, result, extra)
-            channels = len(clip.selected) + (
-                len(arm["nodes"]) + (arm["translation_node"] is not None) if arm else 0
-            )
+        arms = [arm] if arm else []
+        active = [clip.side]
+        hand_channels = len(clip.selected)
+    if clip.composite:
+        data = composition.export(doc, blob, result["composite"])
+        channels = 1
+    else:
+        offhand = offhand_arm(clip, r, active, len(result["frames"]))
+        if offhand:
+            arms.append(offhand)
+        data = motion.animate(
+            doc,
+            blob,
+            m,
+            result,
+            (lambda buf, times: armrig.combined_channels(buf, times, arms))
+            if arms
+            else None,
+        )
+        channels = hand_channels + sum(
+            len(a["nodes"]) + (a["translation_node"] is not None) for a in arms
+        )
     problems, checked = validate.verify_output(
         data,
         {
@@ -821,14 +881,14 @@ def build_glb(clip):
             ),
             500,
         )
-    arms_out = arm if isinstance(arm, list) else [arm] if arm else []
+    arms_out = arms
     report = {
         "ok": True,
         "gaps": gaps,
         "warnings": result["warnings"],
         "checked": checked,
         "arm": None
-        if not arm
+        if not arms
         else {
             "limited_frames": sum(x["limited"] for x in arms_out),
             "max_reach_error": max(x["max_reach_error"] for x in arms_out),

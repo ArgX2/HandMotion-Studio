@@ -190,6 +190,7 @@ export interface Capabilities {
 }
 export interface AxesResult {
   arm?: ArmResult;
+  offhand?: ArmResult;
   duration: number;
   fps: number;
   count: number;
@@ -303,6 +304,9 @@ export const mapRig = async (
   locked: string[],
   side: Side,
 ): Promise<MapResult> => (await request("/map", json({ rig, mapping, locked, side }))).json();
+
+export const getStance = async (rig: string, active: Side[], mapping?: Record<string, number>, mapping_left?: Record<string, number>): Promise<{ arms: ArmResult[] }> =>
+  (await request("/stance", json({ rig, active, mapping, mapping_left }))).json();
 
 export const computeAxes = async (clip: Clip): Promise<AxesResult> =>
   (await request("/axes", json(clip))).json();

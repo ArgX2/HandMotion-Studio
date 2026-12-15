@@ -119,10 +119,15 @@ ARM_NAMES = {
     "deltoid": "deltoid",
     "upper_arm": "upperarm",
     "upperarm": "upperarm",
+    "arm": "upperarm",
     "forearm": "forearm",
     "lowerarm": "forearm",
 }
 BIPED = re.compile(r"^(?:Bip001|Bones) ([LR]) ([A-Za-z]+\d*)(?:_\d+)?$", re.IGNORECASE)
+ARM_PART = r"(?:clavicle|shoulder|deltoid|(?:upper|lower|fore)[ _.\-]*arm|arm)"
+SIDE_PART = r"(?:left|right|l|r)"
+ARM_PREFIX = re.compile(rf"^({SIDE_PART})[ _.\-]*({ARM_PART})$", re.IGNORECASE)
+ARM_SUFFIX = re.compile(rf"^({ARM_PART})[ _.\-]*({SIDE_PART})$", re.IGNORECASE)
 
 
 def biped_role(name):
@@ -163,7 +168,15 @@ def arm_role(name):
     found = biped_role(name) or exported(name)
     if found and found[1] in ARM_ROLES:
         return found
-    return None
+    core = re.sub(r"_\d+$", "", name.strip().rsplit(":", 1)[-1])
+    if match := ARM_PREFIX.fullmatch(core):
+        side, bone = match.groups()
+    elif match := ARM_SUFFIX.fullmatch(core):
+        bone, side = match.groups()
+    else:
+        return None
+    role = ARM_NAMES[re.sub(r"[ _.\-]", "", bone.lower())]
+    return ("Right" if side.lower().startswith("r") else "Left"), role
 
 
 def names(name):

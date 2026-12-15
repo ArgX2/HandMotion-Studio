@@ -673,6 +673,30 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
     }
 
 
+def stance(plan, raised, count=1):
+    """A ready arm or a lowered off-hand, using the same rig and IK as tracking."""
+    target, anchor, pole = plan.first_person_target(np.zeros(3))
+    if not raised:
+        length = plan.l1 + plan.l2
+        outward = plan.view_right if plan.side == "Right" else -plan.view_right
+        target = plan.a + length * (
+            0.12 * plan.view_forward - 0.90 * plan.view_up + 0.14 * outward
+        )
+        anchor, pole = target, -plan.view_forward + 0.25 * outward
+    q, t, _, _ = plan.solve(target, anchor=anchor, pole=pole)
+    return {
+        "nodes": [
+            {"node": n, "role": role} for n, role in zip(plan.nodes(), plan.roles())
+        ],
+        "translation_node": plan.branch,
+        "frames": [(q, t)] * count,
+        "limited": 0,
+        "max_reach_error": 0.0,
+        "alignment": plan.alignment,
+        "estimated": True,
+    }
+
+
 def to_json(arm):
     nodes = [x["node"] for x in arm["nodes"]]
     frames = []
@@ -723,3 +747,14 @@ def channels(buf, times, arm):
         )
         samplers.append({"input": times, "output": output, "interpolation": "LINEAR"})
     return channels, samplers
+
+
+def combined_channels(buf, times, arms):
+    out, samplers = [], []
+    for arm in arms:
+        tracks, inputs = channels(buf, times, arm)
+        for track in tracks:
+            track["sampler"] += len(samplers)
+        out.extend(tracks)
+        samplers.extend(inputs)
+    return out, samplers
