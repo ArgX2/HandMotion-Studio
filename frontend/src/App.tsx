@@ -493,6 +493,7 @@ export function App() {
         ...(withComposite && s.composite && mode !== "numeric" && !s.both ? { composite: s.composite } : {}),
         arm: {
           enabled: armOn,
+          first_person: true,
           strength: s.arm.strength,
           correct_from_wrist: tuned && !!s.arm.correctFromWrist,
           ...(s.armForearm != null ? { forearm: s.armForearm } : {}),

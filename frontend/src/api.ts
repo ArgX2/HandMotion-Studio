@@ -115,6 +115,7 @@ export interface CompositeTrack {
 export interface ArmOptions {
   enabled: boolean;
   correct_from_wrist?: boolean;
+  first_person?: boolean;
   /** 0~1: 영상에서 추정한 손목 이동을 얼마나 반영할지 */
   strength?: number;
   shoulder?: number;

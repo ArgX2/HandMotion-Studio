@@ -141,6 +141,23 @@ def test_wrist_guided_pole_preserves_reach_and_bone_lengths():
     assert np.linalg.norm(guided[2] - elbow) == pytest.approx(plan.l2)
 
 
+@pytest.mark.parametrize("side", ["Right", "Left"])
+def test_first_person_reach_keeps_forearm_forward(side):
+    r = rig.Rig(rig.standard())
+    m = r.auto(side)
+    plan = armrig.ArmPlan(r, m, side)
+    for displacement in ([0, 0, 0], [0.5, -0.5, 0.5], [-0.5, 0.5, -0.5]):
+        target, anchor, pole = plan.first_person_target(displacement)
+        solved = plan.solve(target, anchor=anchor, pole=pole)
+        shoulder, elbow, wrist = [
+            evaluate(r, plan, solved, n)
+            for n in (plan.ids["upperarm"], plan.ids["forearm"], m["wrist"])
+        ]
+        assert (wrist - shoulder) @ plan.view_forward > (plan.l1 + plan.l2) * 0.6
+        assert (wrist - elbow) @ plan.view_forward > plan.l2 * 0.6
+        assert np.linalg.norm(wrist - elbow) == pytest.approx(plan.l2)
+
+
 @pytest.mark.parametrize("enabled, expected", [(False, 95), (True, 75)])
 def test_optional_wrist_limit_updates_rotations_and_axes(enabled, expected):
     r = rig.Rig(arm_rig(under=True))

@@ -13,6 +13,7 @@ track so it stays glued to the wrist the IK reached.
 """
 
 import math
+import re
 from typing import Literal
 
 import numpy as np
@@ -38,6 +39,7 @@ ROLE_OF_BRANCH = "handroot"
 class ArmOptions(BaseModel):
     enabled: bool = False
     correct_from_wrist: bool = False
+    first_person: bool = False
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
     shoulder: float = Field(default=0.35, ge=0, le=1, allow_inf_nan=False)
     forearm: int | None = None
@@ -249,6 +251,98 @@ class ArmPlan:
             r.world[middle][:3, 3] - self.w if middle is not None else self.w - self.e
         )
         self.palm_axis = wrist_world.T @ unit(direction)
+        self.view_right, self.view_up, self.view_forward = self.body_axes()
+
+    def body_axes(self):
+        """Anatomical frame from the rig, with an arm-only fallback."""
+        r = self.r
+
+        def landmark(pattern):
+            return next(
+                (
+                    r.world[n["id"]][:3, 3]
+                    for n in r.info
+                    if re.search(pattern, n["name"], re.IGNORECASE)
+                ),
+                None,
+            )
+
+        other_side = "Left" if self.side == "Right" else "Right"
+        other_shoulder = next(
+            row["id"] for row in r.arm(other_side) if row["role"] == "upperarm"
+        )
+        other_wrist = r.auto(other_side).get("wrist")
+        head = landmark(r"\b(?:head|neck)(?=$|[ _.:-])")
+        hips = landmark(r"\b(?:pelvis|hips)(?=$|[ _.:-])")
+        sign = 1 if self.side == "Right" else -1
+        right = None
+        if other_shoulder is not None:
+            right = sign * (self.a - r.world[other_shoulder][:3, 3])
+        if (
+            (right is None or np.linalg.norm(right) < 1e-8)
+            and other_wrist is not None
+            and other_wrist != self.wrist
+        ):
+            right = sign * (self.w - r.world[other_wrist][:3, 3])
+        if right is not None and np.linalg.norm(right) > 1e-8:
+            right = unit(right)
+            if head is not None and hips is not None:
+                torso = head - hips
+                forward = np.cross(torso, right)
+            else:
+                forward = self.w - self.a
+                if other_shoulder is not None and other_wrist is not None:
+                    forward = (
+                        forward
+                        + r.world[other_wrist][:3, 3]
+                        - r.world[other_shoulder][:3, 3]
+                    )
+                forward -= right * np.dot(forward, right)
+            if np.linalg.norm(forward) > 1e-8:
+                forward = unit(forward)
+                return right, unit(np.cross(right, forward)), forward
+        up = np.array([0.0, 1.0, 0.0])
+        forward = self.axes0 - up * np.dot(self.axes0, up)
+        forward = (
+            unit(forward)
+            if np.linalg.norm(forward) > 1e-8
+            else np.array([0.0, 0.0, -1.0])
+        )
+        return unit(np.cross(forward, up)), up, forward
+
+    def first_person_target(self, displacement):
+        """Anchor tracked motion at a bent, forward-reaching stance."""
+        length = self.l1 + self.l2
+        outward = self.view_right if self.side == "Right" else -self.view_right
+        anchor = self.a + length * (
+            0.82 * self.view_forward - 0.07 * self.view_up - 0.08 * outward
+        )
+        # Compress large depth estimates smoothly instead of snapping at a box edge.
+        limits = length * np.array([0.27, 0.16, 0.11])
+        x, y, z = limits * np.tanh(displacement / limits)
+        target = anchor + x * self.view_right + y * self.view_up - z * self.view_forward
+        return target, anchor, -self.view_up + 0.25 * outward
+
+    def first_person_wrist(self, rotation, arm_rotations):
+        parent = R.identity()
+        for n in self.r.chain(self.wrist)[:-1]:
+            local = arm_rotations.get(n)
+            parent *= (
+                R.from_quat(local)
+                if local is not None
+                else R.from_matrix(rigmod.orientation(self.r.local[n]))
+            )
+        direction = (parent * rotation).apply(self.palm_axis)
+        downward = np.dot(direction, self.view_up)
+        limit = -0.60
+        if downward >= limit:
+            return rotation
+        horizontal = direction - downward * self.view_up
+        horizontal = (
+            unit(horizontal) if np.linalg.norm(horizontal) > 1e-8 else self.view_forward
+        )
+        safe = math.sqrt(1 - limit**2) * horizontal + limit * self.view_up
+        return parent.inv() * R.from_matrix(arc(direction, safe)) * parent * rotation
 
     def nodes(self):
         out = [self.ids[k] for k in self.order]
@@ -263,7 +357,15 @@ class ArmPlan:
                 return float(np.linalg.norm(self.r.world[m[role]][:3, 3] - self.w))
         return 0.12 * (self.l1 + self.l2)
 
-    def solve(self, target, hand_direction=None, correction_strength=1.0):
+    def solve(
+        self,
+        target,
+        hand_direction=None,
+        correction_strength=1.0,
+        *,
+        anchor=None,
+        pole=None,
+    ):
         """Local transforms for a wrist target in rig world space.
 
         Returns ({node: local quaternion}, translation of the branch root or None,
@@ -273,7 +375,7 @@ class ArmPlan:
         o = self.order
         delta = {}
         pos = {n: self.pos0[n].copy() for n in self.pos0}
-        wish = target - self.w
+        wish = target - (self.w if anchor is None else anchor)
         # Shoulder share: clavicle then deltoid lean toward the target.
         want = self.a + wish * self.share
         q_prev = np.eye(3)
@@ -314,6 +416,11 @@ class ArmPlan:
         swing = arc(self.axes0, u1)
         p1 = swing @ self.pole
         n1 = swing @ self.normal0
+        if pole is not None:
+            projected = pole - u1 * np.dot(pole, u1)
+            if np.linalg.norm(projected) > 1e-8:
+                p1 = unit(projected)
+                n1 = unit(np.cross(u1, p1))
         if hand_direction is not None:
             # An elbow opposite the palm's lateral direction lets the forearm
             # point toward the hand while keeping the wrist target and lengths.
@@ -321,7 +428,8 @@ class ArmPlan:
             weight = np.linalg.norm(opposite)
             if weight > 1e-6:
                 angle = math.atan2(np.dot(opposite, n1), np.dot(opposite, p1))
-                angle = np.clip(angle, -POLE_ADJUST_LIMIT, POLE_ADJUST_LIMIT)
+                cap = POLE_ADJUST_LIMIT if pole is None else POLE_ADJUST_LIMIT * 0.55
+                angle = np.clip(angle, -cap, cap)
                 swing_elbow = R.from_rotvec(u1 * angle * weight * correction_strength)
                 p1, n1 = swing_elbow.apply([p1, n1])
         along = (self.l1**2 - self.l2**2 + dist**2) / (2 * dist)
@@ -437,10 +545,16 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
         positions = smooth(positions, times, smoothing)
     rest_q, rest_t = plan.rest()
     nodes = plan.nodes()
+    # A detached hand may start at the wrist itself. Its position can still
+    # come from IK, but the wrist rotation must be emitted in just one track.
+    combine_wrist = plan.branch == plan.wrist and any(
+        "wrist" in (f.get("rotations") or {}) for f in frames
+    )
     out = []
     last = None
     limited = 0
     wrist_limited = 0
+    last_wrist = None
     max_gap = 0.0
     for frame_ in frames:
         t = frame_["time"]
@@ -463,26 +577,41 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
                 item = None
             out.append(item)
             continue
+        target, anchor, pole = plan.w + p, None, None
+        if options.first_person and options.strength:
+            target, anchor, pole = plan.first_person_target(p)
         wrist = (frame_.get("rotations") or {}).get("wrist")
+        rotation = None if wrist is None else R.from_quat(wrist)
         direction = None
-        if options.correct_from_wrist and options.strength and wrist is not None:
-            rotation = R.from_quat(wrist)
+        if options.correct_from_wrist and options.strength and rotation is not None:
             direction = plan.wrist_parent_rotation @ rotation.apply(plan.palm_axis)
+            if pole is not None:
+                direction = (
+                    arc(unit(plan.w - plan.e), unit(target - plan.a)) @ direction
+                )
             relative = (plan.wrist_rest.inv() * rotation).as_rotvec()
             angle = np.linalg.norm(relative)
             if angle > WRIST_LIMIT:
                 rotation = plan.wrist_rest * R.from_rotvec(
                     relative * WRIST_LIMIT / angle
                 )
-                q_wrist = rotation.as_quat()
-                if np.dot(q_wrist, wrist) < 0:
-                    q_wrist = -q_wrist
-                frame_["rotations"]["wrist"] = q_wrist.tolist()
-                frame_["axes"]["wrist"] = rotation.as_matrix().T.tolist()
                 wrist_limited += 1
-        q, tr, tip, was = plan.solve(plan.w + p, direction, options.strength)
+        q, tr, tip, was = plan.solve(
+            target, direction, options.strength, anchor=anchor, pole=pole
+        )
+        if rotation is not None:
+            if combine_wrist:
+                rotation = R.from_quat(q[plan.wrist]) * plan.wrist_rest.inv() * rotation
+            if pole is not None:
+                rotation = plan.first_person_wrist(rotation, q)
+            q_wrist = rotation.as_quat()
+            if np.dot(q_wrist, wrist if last_wrist is None else last_wrist) < 0:
+                q_wrist = -q_wrist
+            frame_["rotations"]["wrist"] = q_wrist.tolist()
+            frame_["axes"]["wrist"] = rotation.as_matrix().T.tolist()
+            last_wrist = q_wrist
         limited += was
-        max_gap = max(max_gap, float(np.linalg.norm(tip - (plan.w + p))))
+        max_gap = max(max_gap, float(np.linalg.norm(tip - target)))
         last = (q, tr)
         out.append(last)
     if gap == "hold" and any(x is None for x in out):
@@ -507,7 +636,11 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
             f"손목 가동 범위 때문에 {wrist_limited}개 프레임의 손목 회전을 제한했습니다"
         )
     return {
-        "nodes": [{"node": n, "role": r} for n, r in zip(nodes, plan.roles())],
+        "nodes": [
+            {"node": n, "role": r}
+            for n, r in zip(nodes, plan.roles())
+            if not (combine_wrist and n == plan.wrist)
+        ],
         "translation_node": plan.branch,
         "frames": out,
         "limited": limited,
