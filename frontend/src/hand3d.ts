@@ -9,9 +9,51 @@ export function cameraLimits(radius: number) {
   return { near: r / 200, far: r * 120, minDistance: r * 0.05, maxDistance: r * 25, maxPan: r * 6 };
 }
 
+export function firstPersonBasis(forwardHint: THREE.Vector3, wristSpan?: THREE.Vector3) {
+  const worldUp = new THREE.Vector3(0, 1, 0);
+  const right = wristSpan?.clone().normalize();
+  const forward = forwardHint.clone().normalize();
+  if (right?.lengthSq()) forward.addScaledVector(right, -forward.dot(right));
+  if (forward.lengthSq() < 1e-6) {
+    forward.set(0, 0, -1);
+    if (right?.lengthSq()) {
+      if (Math.abs(forward.dot(right)) > 0.9) forward.set(0, 1, 0);
+      forward.addScaledVector(right, -forward.dot(right));
+    }
+  }
+  forward.normalize();
+  const cameraRight = right?.lengthSq()
+    ? right
+    : forward.clone().cross(Math.abs(forward.dot(worldUp)) > 0.9 ? new THREE.Vector3(0, 0, -1) : worldUp).normalize();
+  return { forward, right: cameraRight, up: cameraRight.clone().cross(forward).normalize() };
+}
+
+function floorGrid() {
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const minor = new THREE.Color(0x343c46);
+  const major = new THREE.Color(0x56626e);
+  const center = new THREE.Color(0x75818d);
+  const line = (a: number[], b: number[], index: number) => {
+    positions.push(...a, ...b);
+    const c = index === 0 ? center : index % 4 === 0 ? major : minor;
+    colors.push(c.r, c.g, c.b, c.r, c.g, c.b);
+  };
+  for (let i = -24; i <= 24; i++) {
+    const x = i / 2;
+    for (let j = -10; j < 24; j++) line([x, 0, j / 2], [x, 0, (j + 1) / 2], i);
+  }
+  for (let j = -10; j <= 24; j++) line([-12, 0, j / 2], [12, 0, j / 2], j);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  return new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ vertexColors: true }));
+}
+
 export interface Layers3D {
   mesh: boolean;
   joints: boolean;
+  grid?: boolean;
 }
 
 /** GLB 리그를 그리고 역할별 로컬 회전(XYZW)을 적용하는 Three.js 뷰어. */
@@ -44,6 +86,12 @@ export class Hand3D {
   private selected = new Set<string>();
   private center = new THREE.Vector3();
   private radius = 0.2;
+  private viewBasis = firstPersonBasis(new THREE.Vector3(0, 0, -1));
+  private grid = floorGrid();
+  private axes = new THREE.AxesHelper(1);
+  private guides = new THREE.Group();
+  private ambient = new THREE.HemisphereLight(0xffffff, 0x8899aa, 1.6);
+  private sun = new THREE.DirectionalLight(0xffffff, 1.4);
   private fixed = false;
   private raf = 0;
   private disposed = false;
@@ -54,14 +102,15 @@ export class Hand3D {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     host.appendChild(this.renderer.domElement);
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 1.6));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.4);
-    sun.position.set(1, 2, 3);
-    this.scene.add(sun);
+    this.sun.position.set(1, 2, 3);
+    this.scene.add(this.ambient, this.sun, this.sun.target);
     this.lines.frustumCulled = false;
     this.points.frustumCulled = false;
     this.lines.visible = this.points.visible = false;
     this.scene.add(this.lines, this.points);
+    this.guides.add(this.grid, this.axes);
+    this.guides.visible = false;
+    this.scene.add(this.guides);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = false;
     this.controls.addEventListener("change", this.clampPan);
@@ -85,6 +134,7 @@ export class Hand3D {
       c.style.height = "100%";
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
+      if (this.fixed) this.fitView();
     }
   }
 
@@ -131,6 +181,7 @@ export class Hand3D {
     for (const o of this.objs.values()) box.expandByPoint(o.getWorldPosition(new THREE.Vector3()));
     box.getCenter(this.center);
     this.radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.02);
+    this.configureView(mapping);
     // 리그 크기는 제각각(단위 cm 이거나 100배 스케일 부모)이라 클리핑 거리를 크기에 맞춘다.
     this.applyLimits();
     // 스킨 메시의 경계구는 바인드 자세 기준이라 포즈를 취하면 틀어져 메시가 사라질 수 있다.
@@ -140,6 +191,43 @@ export class Hand3D {
     this.setCameraMode(this.fixed);
     this.setLayers(this.layers);
     this.refreshGeometry();
+  }
+
+  private configureView(mapping: Record<string, number>) {
+    const position = (id?: number) => id == null ? undefined : this.objs.get(id)?.getWorldPosition(new THREE.Vector3());
+    const landmark = (role: RegExp, side: RegExp) => position(this.nodes.find(({ name }) => role.test(name) && side.test(name))?.id);
+    const leftSide = /(?:^|[_.\s-])(?:l|left)(?:$|[_.\s-])/i;
+    const rightSide = /(?:^|[_.\s-])(?:r|right)(?:$|[_.\s-])/i;
+    const wrist = /(?:^|[_.\s-])(?:hand|wrist)(?:$|[_.\s-])/i;
+    const shoulder = /(?:^|[_.\s-])(?:clavicle|shoulder)(?:$|[_.\s-])/i;
+    const left = landmark(wrist, leftSide);
+    const right = landmark(wrist, rightSide);
+    const shoulders = [landmark(shoulder, leftSide), landmark(shoulder, rightSide)].filter((p): p is THREE.Vector3 => p != null);
+    const wrists = [left, right].filter((p): p is THREE.Vector3 => p != null);
+    const hand = position(mapping.wrist);
+    const knuckle = position(mapping.middle1);
+    const forward = shoulders.length && wrists.length
+      ? wrists.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(wrists.length)
+        .sub(shoulders.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(shoulders.length))
+      : hand && knuckle ? knuckle.sub(hand) : new THREE.Vector3(0, 0, -1);
+    this.viewBasis = firstPersonBasis(forward, left && right ? right.clone().sub(left) : undefined);
+    this.camera.up.copy(this.viewBasis.up);
+    // OrbitControls caches the camera up axis at construction time.
+    this.controls.removeEventListener("change", this.clampPan);
+    this.controls.dispose();
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.addEventListener("change", this.clampPan);
+
+    const { right: x, up: y, forward: z } = this.viewBasis;
+    this.ambient.position.copy(y);
+    this.sun.target.position.copy(this.center);
+    this.sun.position.copy(this.center).addScaledVector(x, 2).addScaledVector(y, 3).addScaledVector(z, -4);
+    const height = Math.min(0, ...Array.from(this.objs.values(), (o) => o.getWorldPosition(new THREE.Vector3()).sub(this.center).dot(y)));
+    this.guides.position.copy(this.center).addScaledVector(y, height - this.radius * 0.48);
+    this.guides.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z.clone().negate()));
+    this.guides.scale.setScalar(this.radius);
+    this.axes.scale.setScalar(0.65);
+    this.guides.visible = this.layers.grid !== false;
   }
 
   private applyLimits() {
@@ -183,6 +271,7 @@ export class Hand3D {
 
   setLayers(l: Layers3D) {
     this.layers = l;
+    this.guides.visible = this.root != null && l.grid !== false;
     this.root?.traverse((o) => {
       if ((o as THREE.Mesh).isMesh) o.visible = l.mesh;
     });
@@ -242,10 +331,12 @@ export class Hand3D {
     const target = zoom ? this.handCenter! : this.center;
     const d = this.radius * (zoom ? 1.1 : 3.2);
     if (fixed) {
-      this.camera.position.copy(target).add(new THREE.Vector3(0.35, -0.55, 0.9).normalize().multiplyScalar(d));
-      this.camera.up.set(0, 1, 0);
+      const { forward, up } = this.viewBasis;
+      const distance = Math.min(this.radius * 25, d * Math.max(1, 0.7 / this.camera.aspect));
+      this.camera.position.copy(target).addScaledVector(forward, -distance * 0.95).addScaledVector(up, distance * 0.31);
     } else {
-      this.camera.position.copy(target).add(new THREE.Vector3(0.3, 0.2, 1).normalize().multiplyScalar(d));
+      const { forward, right, up } = this.viewBasis;
+      this.camera.position.copy(target).addScaledVector(forward, -d * 0.8).addScaledVector(right, d * 0.43).addScaledVector(up, d * 0.42);
     }
     this.controls.target.copy(target);
     this.controls.enabled = !fixed;
@@ -536,6 +627,9 @@ export class Hand3D {
     this.renderer.domElement.removeEventListener("pointerdown", this.pick);
     this.controls.removeEventListener("change", this.clampPan);
     this.controls.dispose();
+    this.grid.geometry.dispose();
+    this.grid.material.dispose();
+    this.axes.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

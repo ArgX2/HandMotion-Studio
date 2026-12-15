@@ -196,8 +196,8 @@ export function App() {
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [speed, setSpeed] = useState(1);
-  const [layers, setLayers] = useState({ video: true, joints: true, mesh: true });
-  const [fixedCam, setFixedCam] = useState(false);
+  const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true });
+  const [fixedCam, setFixedCam] = useState(true);
   const [projectId, setProjectId] = useState("project1");
   const [projects, setProjects] = useState<string[]>([]);
 
@@ -456,8 +456,8 @@ export function App() {
   }, [focus, effMapping.wrist, effOther.wrist, s.both, rig]);
   useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
   useEffect(
-    () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints }),
-    [layers.mesh, layers.joints, rig],
+    () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid }),
+    [layers.mesh, layers.joints, layers.grid, rig],
   );
   useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
 
@@ -759,7 +759,7 @@ export function App() {
       }
       setMapping(m);
       if (p.ui) {
-        setLayers(p.ui.layers);
+        setLayers({ ...p.ui.layers, grid: p.ui.layers.grid ?? true });
         setFixedCam(p.ui.fixedCam);
         setLoop(p.ui.loop);
         setSpeed(p.ui.speed);
@@ -981,10 +981,11 @@ export function App() {
           <label><input type="checkbox" checked={layers.video} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
           <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
           <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
+          <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
           <span className="sep" />
           <div className="seg">
             <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
-            <button className={fixedCam ? "on" : ""} onClick={() => setFixedCam(true)}>1인칭 고정</button>
+            <button className={fixedCam ? "on" : ""} onClick={() => setFixedCam(true)}>머리 시점</button>
           </div>
           <span className="sep" />
           <div className="seg" title="3D 카메라 범위">
