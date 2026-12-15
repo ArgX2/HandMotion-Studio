@@ -33,7 +33,7 @@ git checkout ArgX2/integration
 ## 3. 지금까지 한 일
 
 ### 구조
-- 백엔드: FastAPI(`server.py`). 추적 `tracking.py`·`follow.py`(손 연결), 보정·보간 `motion.py`, 리그 이름 규칙·매핑 `rig.py`, 팔 솔버 `armrig.py`, 오류와 사전 검증 `errors.py`·`validate.py`, 출력 `outputs.py`, FBX `fbxio.py`와 `blender_*.py`.
+- 백엔드: FastAPI(`server.py`). 추적 `tracking.py`·`follow.py`(손 연결), 보정·보간 `motion.py`, 리그 이름 규칙·매핑 `rig.py`, 팔 솔버 `armrig.py`, 카메라→리그 좌표 변환 `camera.py`(절대 손목 회전), 오류와 사전 검증 `errors.py`·`validate.py`, 출력 `outputs.py`, FBX `fbxio.py`와 `blender_*.py`.
 - 편집기: `frontend/`(React, TypeScript, Three.js, Vite). 통신은 `frontend/src/api.ts`에 집중, 계약은 `frontend/CONTRACT.md`. 한국어 UI.
 - 기획서 P0-A(추적), P0-B(타깃·매핑·기준 자세), P0-C(보정, 출력, 프로젝트 저장)와 T01~T11 합성 검증은 완료.
 

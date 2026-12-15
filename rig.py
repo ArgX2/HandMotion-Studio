@@ -455,23 +455,49 @@ def orientation(m):
     return b
 
 
+MIRROR = np.array([-1.0, 1.0, 1.0])
+
+
+def mirror_points(points):
+    """The same hand seen in a horizontally flipped picture (landmark x -> -x)."""
+    return (np.asarray(points, float) * MIRROR).tolist()
+
+
 class Solver:
-    def __init__(self, rig, m, selected, reference):
+    """Per-role local rotations from MediaPipe world landmarks.
+
+    ``view`` is None for the old behaviour: the wrist output is the turn since the
+    reference frame, so frame 0 always lands on the rig's rest orientation.
+
+    With ``view`` (3x3, camera axes -> rig world: x right, y up, z toward the camera)
+    the wrist output is the observed palm orientation itself, mapped into the rig by
+    ``view``. It is expressed under the *rest* parent; ``armrig`` re-expresses it under
+    the animated arm. Fingers are joint-relative either way and do not depend on it.
+    """
+
+    def __init__(self, rig, m, selected, reference, view=None):
         self.reference = frames(reference)
         self.transforms = {}
+        self.view = None if view is None else np.asarray(view, float)
+        self.palm_rest = None
 
         def point(role):
             return rig.world[m[role]][:3, 3]
 
         wrist = orientation(rig.world[m["wrist"]])
         palm = wrist
+        found = False
         if all(k in m for k in ("index1", "middle1", "pinky1")):
             try:
                 palm = basis(
                     point("pinky1") - point("index1"), point("middle1") - point("wrist")
                 )
+                found = True
             except ValueError:
                 pass
+        # Without the knuckle bones the rig has no palm of its own to compare with the
+        # video's, so the absolute orientation is undefined: keep the relative output.
+        self.absolute = self.view is not None and found
         for role in selected:
             i = m[role]
             rest = orientation(rig.local[i])
@@ -498,11 +524,22 @@ class Solver:
                 except ValueError:
                     target = world
             self.transforms[role] = (rest, world.T @ target, parent)
+            if role == "wrist":
+                self.palm_rest = (rest, world, target)
+
+    def absolute_wrist(self, now):
+        """Wrist local rotation (under the rest parent) that gives the rig the observed palm."""
+        rest, world, palm0 = self.palm_rest
+        turn = self.view @ now["wrist"] @ palm0.T
+        return rest @ world.T @ turn @ world
 
     def solve(self, points):
         now = frames(points)
         result = {}
         for role, (rest, change, parent) in self.transforms.items():
+            if role == "wrist" and self.absolute:
+                result[role] = R.from_matrix(self.absolute_wrist(now)).as_quat().tolist()
+                continue
             delta = self.reference[role].T
             if parent:
                 delta = delta @ self.reference[parent] @ now[parent].T

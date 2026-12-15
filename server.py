@@ -23,6 +23,7 @@ from scipy.spatial.transform import Rotation as R
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import armrig
+import camera
 import composition
 import fbxio
 import follow
@@ -532,6 +533,18 @@ class Clip(Span):
     both: bool = False
     mapping_left: dict[str, int] | None = None
     edge_hold: bool = True
+    # How the wrist orientation reaches the rig. "absolute": the observed palm
+    # orientation, mapped through the camera setup below, from the very first frame.
+    # "relative": the old turn-since-the-reference-frame output (frame 0 = rest pose).
+    orientation: Literal["absolute", "relative"] = "absolute"
+    # Where the camera was: "first_person" looks the way the character looks (eyes or
+    # behind them), "third_person" faces the character. "auto" follows arm.first_person.
+    view: Literal["auto", "first_person", "third_person"] = "auto"
+    roll: float = Field(default=0.0, ge=-180, le=180, allow_inf_nan=False)
+    pitch: float = Field(default=0.0, ge=-90, le=90, allow_inf_nan=False)
+    # Mirror the picture. "auto" mirrors when most of the used hand's labels are the
+    # opposite hand of the rig side (the hand shape is then the wrong way round).
+    mirror: Literal["auto", "off", "on"] = "auto"
 
 
 def side_mapping(clip, r, side):
@@ -543,8 +556,67 @@ def side_mapping(clip, r, side):
     return m
 
 
+def mirrored_hand(hand):
+    """A hand as seen in the horizontally flipped picture: world x and image x negated."""
+    out = dict(hand)
+    out["world"] = rig.mirror_points(hand["world"])
+    if hand.get("image"):
+        out["image"] = [[1 - x, y, z] for x, y, z in hand["image"]]
+    return out
+
+
+def mirror_decision(clip, side, hands):
+    """(mirror?, note). The hand label is the only chirality cue; it is not verified."""
+    used = [h for h in hands.values() if h]
+    wrong = sum(h["side"] != side for h in used)
+    if clip.mirror != "auto":
+        return clip.mirror == "on", None
+    if not used or not wrong:
+        return False, None
+    if wrong * 2 > len(used):
+        return True, (
+            f"사용한 손 {len(used)}프레임 중 {wrong}프레임의 라벨이 리그 {SIDE_KO[side]}과 반대라 "
+            "영상을 좌우 반전해 처리합니다 (라벨 기반 추정, 검증 불가)"
+        )
+    return False, (
+        f"{wrong}프레임은 손 라벨이 리그 {SIDE_KO[side]}과 다르지만 다수가 일치해 반전하지 않았습니다"
+    )
+
+
+def camera_view(clip, r, m, side):
+    """(camera->rig matrix or None, camera tilt matrix, note) for absolute wrist rotation."""
+    # Composition blends the tracked wrist into a base animation's own local rotations,
+    # which only makes sense as the old turn from the rest pose.
+    if clip.orientation != "absolute" or clip.composite:
+        return None, None, None
+    axes, source = camera.body_axes(r, m, side)
+    kind = (
+        clip.view
+        if clip.view != "auto"
+        else ("first_person" if clip.arm.first_person else "third_person")
+    )
+    note = f"손목 회전은 영상 속 실제 손바닥 방향을 쓰며 카메라는 {'1인칭(캐릭터 시선과 같은 방향)' if kind == 'first_person' else '3인칭(캐릭터를 마주 봄)'}으로 가정했습니다"
+    if source != "rig":
+        note += " (몸 축을 리그에서 읽지 못해 glTF 기본 축 사용)"
+    if not clip.roll and not clip.pitch:
+        note += ". 카메라 기울기(롤·피치)는 영상만으로 알 수 없어 0으로 둡니다"
+    return (
+        camera.camera_to_rig(axes, kind, clip.roll, clip.pitch),
+        camera.camera_tilt(clip.roll, clip.pitch),
+        note,
+    )
+
+
 def hand_rows(clip, r, side, m, frames, hands, warnings, pick_side=None):
     """Solve one hand's rotations for every frame. hands maps frame -> detected hand or None."""
+    flip, note = mirror_decision(clip, side, hands)
+    if note:
+        warnings.append(note)
+    if flip:
+        hands = {k: mirrored_hand(h) if h else h for k, h in hands.items()}
+    view, _tilt, view_note = camera_view(clip, r, m, side)
+    if view_note:
+        warnings.append(view_note)
 
     def points(row):
         hand = hands.get(row["frame"])
@@ -562,10 +634,12 @@ def hand_rows(clip, r, side, m, frames, hands, warnings, pick_side=None):
         else:
             hand = follow.pick(one, pick_side or side, clip.swaps, clip.any_hand)[0]
         ref = hand["world"] if hand else None
+        if ref is not None and flip:
+            ref = rig.mirror_points(ref)
     if ref is None:
         raise ValueError("No detected hand at reference")
     try:
-        solver = rig.Solver(r, m, clip.selected, ref)
+        solver = rig.Solver(r, m, clip.selected, ref, view)
     except ValueError as e:
         raise AppError(
             issue(
@@ -577,6 +651,10 @@ def hand_rows(clip, r, side, m, frames, hands, warnings, pick_side=None):
                 detail=str(e),
             )
         ) from e
+    if view is not None and not solver.absolute:
+        warnings.append(
+            "손바닥 기준(index1·middle1·pinky1) 본이 없어 손목은 첫 프레임 기준 상대 회전으로 출력합니다"
+        )
     size = clip.meta() if clip.arm.enabled else None
     if size and not (size.get("width") and size.get("height")):
         size = None
@@ -593,6 +671,7 @@ def hand_rows(clip, r, side, m, frames, hands, warnings, pick_side=None):
         except ValueError:
             warnings.append(f"Invalid axes at {row['frame']}")
             row["rotations"] = None
+        row["absolute"] = solver.absolute
         rows.append(row)
     return rows
 
@@ -662,6 +741,7 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                 clip.smoothing,
                 clip.gap,
                 warnings,
+                camera.camera_tilt(clip.roll, clip.pitch),
             )
             if not plan.alignment["aligned"]:
                 warnings.append(

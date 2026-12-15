@@ -125,6 +125,15 @@ export interface ArmOptions {
 }
 export type FbxPreset = "default" | "ue5";
 export interface Clip {
+  /** 손목: "absolute"(기본)=영상 속 실제 손바닥 방향을 첫 프레임부터, "relative"=첫 프레임 기준 상대 회전 */
+  orientation?: "absolute" | "relative";
+  /** 카메라 구도. auto 는 arm.first_person 이면 1인칭 */
+  view?: "auto" | "first_person" | "third_person";
+  /** 카메라 롤·피치(도). 영상만으로는 알 수 없어 기본 0 */
+  roll?: number;
+  pitch?: number;
+  /** 좌우 반전. auto 는 손 라벨이 리그 쪽과 반대인 프레임이 다수일 때 */
+  mirror?: "auto" | "off" | "on";
   arm?: ArmOptions;
   strict?: boolean;
   fbx_preset?: FbxPreset;

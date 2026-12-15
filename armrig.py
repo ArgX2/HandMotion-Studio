@@ -339,7 +339,8 @@ class ArmPlan:
         target = anchor + x * self.view_right + y * self.view_up - z * self.view_forward
         return target, anchor, -self.view_up + 0.25 * outward
 
-    def first_person_wrist(self, rotation, arm_rotations):
+    def parent_world(self, arm_rotations):
+        """World rotation of the wrist's parent once the arm tracks in ``arm_rotations`` apply."""
         parent = R.identity()
         for n in self.r.chain(self.wrist)[:-1]:
             local = arm_rotations.get(n)
@@ -348,6 +349,17 @@ class ArmPlan:
                 if local is not None
                 else R.from_matrix(rigmod.orientation(self.r.local[n]))
             )
+        return parent
+
+    def hold_world_orientation(self, rotation, arm_rotations):
+        """Re-express a wrist rotation given under the rest parent so it keeps the same
+        world orientation under the animated parent (the forearm swings, the hand does not
+        follow it unless the video says so)."""
+        rest_parent = R.from_matrix(self.wrist_parent_rotation)
+        return self.parent_world(arm_rotations).inv() * rest_parent * rotation
+
+    def first_person_wrist(self, rotation, arm_rotations):
+        parent = self.parent_world(arm_rotations)
         direction = (parent * rotation).apply(self.palm_axis)
         downward = np.dot(direction, self.view_up)
         limit = -0.60
@@ -538,13 +550,17 @@ def smooth(values, times, amount):
     return out
 
 
-def track(plan, m, rows, frames, options, smoothing, gap, warnings):
+def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None):
     """Per output sample arm transforms.
 
-    rows: source rows with time and optional position (video metres).
+    rows: source rows with time and optional position (video metres). A row with
+        ``absolute`` set carries wrist rotations that are real world orientations under
+        the rest parent (see rig.Solver); they are kept in world space under the IK arm.
     frames: motion.process output frames (time, missing).
     gap: "hold", "rest" or None (missing samples then stay None).
+    tilt: 3x3 camera roll/pitch that also turns the estimated hand motion, or None.
     """
+    absolute = any(row.get("absolute") for row in rows)
     plan.share = options.shoulder
     lengths = [row["hand_length"] for row in rows if row.get("hand_length")]
     hand_len = float(np.median(lengths)) if lengths else None
@@ -562,6 +578,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
         anchor = np.median(raw[valid][:5], axis=0)
         k = plan.finger_length(m) / hand_len if hand_len else (plan.l1 + plan.l2) / 0.55
         rel = raw - anchor
+        if tilt is not None:
+            rel = rel @ np.asarray(tilt, float).T
         # (x right, y up, z toward the camera) of the video map onto rig world X, Y, Z.
         wish = rel * k * options.strength
         positions = fill(wish, times)
@@ -623,10 +641,17 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
             target, direction, options.strength, anchor=anchor, pole=pole
         )
         if rotation is not None:
-            if combine_wrist:
-                rotation = R.from_quat(q[plan.wrist]) * plan.wrist_rest.inv() * rotation
-            if pole is not None:
-                rotation = plan.first_person_wrist(rotation, q)
+            if absolute:
+                # Observed orientation: independent of where the forearm swung. The
+                # first-person downward limit is skipped, it would rewrite real data.
+                rotation = plan.hold_world_orientation(rotation, q)
+            else:
+                if combine_wrist:
+                    rotation = (
+                        R.from_quat(q[plan.wrist]) * plan.wrist_rest.inv() * rotation
+                    )
+                if pole is not None:
+                    rotation = plan.first_person_wrist(rotation, q)
             q_wrist = rotation.as_quat()
             if np.dot(q_wrist, wrist if last_wrist is None else last_wrist) < 0:
                 q_wrist = -q_wrist
