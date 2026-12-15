@@ -331,10 +331,10 @@ class ArmPlan:
         length = self.l1 + self.l2
         outward = self.view_right if self.side == "Right" else -self.view_right
         anchor = self.a + length * (
-            0.82 * self.view_forward - 0.07 * self.view_up - 0.08 * outward
+            0.87 * self.view_forward + 0.23 * self.view_up - 0.08 * outward
         )
         # Compress large depth estimates smoothly instead of snapping at a box edge.
-        limits = length * np.array([0.27, 0.16, 0.11])
+        limits = length * np.array([0.24, 0.085, 0.10])
         x, y, z = limits * np.tanh(displacement / limits)
         target = anchor + x * self.view_right + y * self.view_up - z * self.view_forward
         return target, anchor, -self.view_up + 0.25 * outward
