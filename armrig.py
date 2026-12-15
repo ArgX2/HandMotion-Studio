@@ -274,6 +274,13 @@ class ArmPlan:
         other_wrist = r.auto(other_side).get("wrist")
         head = landmark(r"\b(?:head|neck)(?=$|[ _.:-])")
         hips = landmark(r"\b(?:pelvis|hips)(?=$|[ _.:-])")
+        world_up = np.array([0.0, 1.0, 0.0])
+        torso = head - hips if head is not None and hips is not None else None
+        torso_up = (
+            unit(torso)
+            if torso is not None and np.linalg.norm(torso) > 1e-8
+            else world_up
+        )
         sign = 1 if self.side == "Right" else -1
         right = None
         if other_shoulder is not None:
@@ -284,11 +291,14 @@ class ArmPlan:
             and other_wrist != self.wrist
         ):
             right = sign * (self.w - r.world[other_wrist][:3, 3])
+        body_center = hips if hips is not None else head
+        if right is None and body_center is not None:
+            lateral = self.a - body_center
+            right = sign * (lateral - torso_up * np.dot(lateral, torso_up))
         if right is not None and np.linalg.norm(right) > 1e-8:
             right = unit(right)
-            if head is not None and hips is not None:
-                torso = head - hips
-                forward = np.cross(torso, right)
+            if body_center is not None:
+                forward = np.cross(torso_up, right)
             else:
                 forward = self.w - self.a
                 if other_shoulder is not None and other_wrist is not None:
@@ -298,17 +308,21 @@ class ArmPlan:
                         - r.world[other_shoulder][:3, 3]
                     )
                 forward -= right * np.dot(forward, right)
+                if (
+                    np.linalg.norm(forward) < 1e-8
+                    or np.dot(unit(forward), world_up) < -0.9
+                ):
+                    forward = np.cross(world_up, right)
             if np.linalg.norm(forward) > 1e-8:
                 forward = unit(forward)
                 return right, unit(np.cross(right, forward)), forward
-        up = np.array([0.0, 1.0, 0.0])
-        forward = self.axes0 - up * np.dot(self.axes0, up)
+        forward = self.axes0 - world_up * np.dot(self.axes0, world_up)
         forward = (
             unit(forward)
             if np.linalg.norm(forward) > 1e-8
             else np.array([0.0, 0.0, -1.0])
         )
-        return unit(np.cross(forward, up)), up, forward
+        return unit(np.cross(forward, world_up)), world_up, forward
 
     def first_person_target(self, displacement):
         """Anchor tracked motion at a bent, forward-reaching stance."""
