@@ -441,10 +441,17 @@ class ArmPlan:
             opposite = -hand_direction + u1 * np.dot(hand_direction, u1)
             weight = np.linalg.norm(opposite)
             if weight > 1e-6:
-                angle = math.atan2(np.dot(opposite, n1), np.dot(opposite, p1))
-                cap = POLE_ADJUST_LIMIT if pole is None else POLE_ADJUST_LIMIT * 0.55
-                angle = np.clip(angle, -cap, cap)
-                swing_elbow = R.from_rotvec(u1 * angle * weight * correction_strength)
+                lateral = np.dot(opposite, n1)
+                if pole is None:
+                    angle = math.atan2(lateral, np.dot(opposite, p1))
+                    angle = (
+                        np.clip(angle, -POLE_ADJUST_LIMIT, POLE_ADJUST_LIMIT) * weight
+                    )
+                else:
+                    # A continuous bias avoids a pole flip when the palm crosses
+                    # the opposite side of the elbow plane.
+                    angle = POLE_ADJUST_LIMIT * 0.55 * lateral
+                swing_elbow = R.from_rotvec(u1 * angle * correction_strength)
                 p1, n1 = swing_elbow.apply([p1, n1])
         along = (self.l1**2 - self.l2**2 + dist**2) / (2 * dist)
         height = math.sqrt(max(self.l1**2 - along**2, 0))
