@@ -311,6 +311,8 @@ def test_default_selects_every_hand_bone_and_the_arm(client):
     assert response.status_code == 200, response.text
     doc, _ = rig.unpack(response.content)
     tracks = doc["animations"][-1]["channels"]
+    targets = {(ch["target"]["node"], ch["target"]["path"]) for ch in tracks}
+    assert len(targets) == len(tracks)
     rotation_nodes = {
         ch["target"]["node"] for ch in tracks if ch["target"]["path"] == "rotation"
     }

@@ -272,8 +272,10 @@ class ArmPlan:
             row["id"] for row in r.arm(other_side) if row["role"] == "upperarm"
         )
         other_wrist = r.auto(other_side).get("wrist")
-        head = landmark(r"\b(?:head|neck)(?=$|[ _.:-])")
-        hips = landmark(r"\b(?:pelvis|hips)(?=$|[ _.:-])")
+        head = landmark(r"(?:^|[ _.:-])head(?=$|[ _.:-])")
+        if head is None:
+            head = landmark(r"(?:^|[ _.:-])neck(?=$|[ _.:-])")
+        hips = landmark(r"(?:^|[ _.:-])(?:pelvis|hips)(?=$|[ _.:-])")
         world_up = np.array([0.0, 1.0, 0.0])
         torso = head - hips if head is not None and hips is not None else None
         torso_up = (
