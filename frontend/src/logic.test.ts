@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RawFrame, Hand } from "./api";
 import {
   followSingleHand,
+  parseWristOffsets,
   detectedSides,
   analyzeGaps,
   setRangeEdge,
@@ -395,5 +396,17 @@ describe("손 모드 · 양손 따라가기", () => {
     expect(suggestHands(one).mode).toBe("Left");
     const right = [f(0, [h("Right", 0.5)]), f(1, [h("Right", 0.5)])];
     expect(suggestHands(right).mode).toBe("Right");
+  });
+});
+
+describe("parseWristOffsets", () => {
+  it("영상별 보정을 읽는다", () => {
+    expect(parseWristOffsets('{"a":[0,0.1,0,0.99],"b":[0.5,0,0,0.8]}')).toEqual({ a: [0, 0.1, 0, 0.99], b: [0.5, 0, 0, 0.8] });
+  });
+  it("깨진 값은 버리고 나머지는 살린다", () => {
+    expect(parseWristOffsets('{"ok":[0,0,0,1],"len":[0,0,1],"str":["a",0,0,1],"zero":[0,0,0,0],"nul":null}')).toEqual({ ok: [0, 0, 0, 1] });
+  });
+  it("저장값이 없거나 JSON이 아니거나 배열이면 빈 객체", () => {
+    for (const raw of [null, "", "not json", "[1,2,3,4]", "5", "null"]) expect(parseWristOffsets(raw)).toEqual({});
   });
 });

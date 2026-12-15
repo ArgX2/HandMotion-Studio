@@ -22,6 +22,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation as R
 
 import rig as rigmod
+import wristfix
 from errors import AppError, issue
 
 GAP_LIMIT = 0.080000001  # same rule as motion.process
@@ -550,7 +551,7 @@ def smooth(values, times, amount):
     return out
 
 
-def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None):
+def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None):
     """Per output sample arm transforms.
 
     rows: source rows with time and optional position (video metres). A row with
@@ -559,6 +560,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None):
     frames: motion.process output frames (time, missing).
     gap: "hold", "rest" or None (missing samples then stay None).
     tilt: 3x3 camera roll/pitch that also turns the estimated hand motion, or None.
+    wrist_fix: wristfix.WristFix adding the player's wrist correction under the IK arm.
     """
     absolute = any(row.get("absolute") for row in rows)
     plan.share = options.shoulder
@@ -595,6 +597,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None):
     last = None
     limited = 0
     wrist_limited = 0
+    fix_held = 0
     last_wrist = None
     max_gap = 0.0
     for frame_ in frames:
@@ -652,6 +655,9 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None):
                     )
                 if pole is not None:
                     rotation = plan.first_person_wrist(rotation, q)
+            if wrist_fix is not None:
+                rotation, held = wrist_fix.apply(rotation, plan.parent_world(q))
+                fix_held += held
             q_wrist = rotation.as_quat()
             if np.dot(q_wrist, wrist if last_wrist is None else last_wrist) < 0:
                 q_wrist = -q_wrist
@@ -683,6 +689,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None):
         warnings.append(
             f"손목 가동 범위 때문에 {wrist_limited}개 프레임의 손목 회전을 제한했습니다"
         )
+    if fix_held:
+        warnings.append(wristfix.describe(fix_held))
     return {
         "nodes": [
             {"node": n, "role": r}

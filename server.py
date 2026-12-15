@@ -30,6 +30,7 @@ import follow
 import motion
 import outputs
 import rig
+import wristfix
 import tracking
 import validate
 from errors import INTERNAL, AppError, issue
@@ -545,6 +546,11 @@ class Clip(Span):
     # Mirror the picture. "auto" mirrors when most of the used hand's labels are the
     # opposite hand of the rig side (the hand shape is then the wrong way round).
     mirror: Literal["auto", "off", "on"] = "auto"
+    # The player's wrist correction: a rotation [x, y, z, w] in rig world axes that is
+    # multiplied onto the tracked wrist orientation of every frame (see wristfix.py).
+    wrist_offset: list[Annotated[float, Field(allow_inf_nan=False)]] | None = Field(
+        default=None, min_length=4, max_length=4
+    )
 
 
 def side_mapping(clip, r, side):
@@ -729,9 +735,14 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     if clip.composite:
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None
+    fix = None
+    if clip.wrist_offset is not None and side == clip.side and not clip.composite:
+        fix = wristfix.build(r, m, clip.wrist_offset)
     if clip.arm.enabled and not clip.composite:
         try:
             plan = arm_plan(clip, r, m, side)
+            if fix is not None:
+                fix = wristfix.build(r, m, clip.wrist_offset, plan.e)
             arm = armrig.track(
                 plan,
                 m,
@@ -742,7 +753,9 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                 clip.gap,
                 warnings,
                 camera.camera_tilt(clip.roll, clip.pitch),
+                fix,
             )
+            fix = None  # the arm track already added it under the animated forearm
             if not plan.alignment["aligned"]:
                 warnings.append(
                     "손 가지 루트가 전완 끝과 정확히 겹치지 않습니다. 손목 위치를 기준으로 팔을 맞춥니다"
@@ -753,6 +766,18 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
             warnings.append(e.issue.message + " 팔은 정지 자세로 둡니다")
     elif clip.arm.enabled:
         warnings.append("기존 애니메이션 합성 중에는 손목 위치 추적을 쓰지 않습니다")
+    if fix is not None:
+        held = 0
+        for f in result["frames"]:
+            wrist = (f.get("rotations") or {}).get("wrist")
+            if wrist is None:
+                continue
+            rot, was = fix.apply(R.from_quat(wrist))
+            f["rotations"]["wrist"] = rot.as_quat().tolist()
+            f["axes"]["wrist"] = rot.as_matrix().T.tolist()
+            held += was
+        if held:
+            warnings.append(wristfix.describe(held))
     if with_arm:
         return m, result, arm
     return m, result

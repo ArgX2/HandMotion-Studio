@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { PerspectiveCamera, Vector3 } from "three";
-import { FOV_MAX, FOV_MIN, cameraLimits, firstPersonBasis, inferEye, verticalFov } from "./hand3d";
+import { PerspectiveCamera, Quaternion, Vector3 } from "three";
+import { FOV_MAX, FOV_MIN, cameraLimits, composeTurn, eulerTurn, firstPersonBasis, inferEye, turnDegrees, turnEuler, verticalFov } from "./hand3d";
 
 describe("cameraLimits", () => {
   // 0.01배, 1배, 100배 리그: 줌아웃 한계 안에서 항상 far 클리핑 안쪽이어야 한다.
@@ -64,5 +64,64 @@ describe("head camera", () => {
     expect(hands.z).toBeLessThan(0); // 손 뒤쪽
     expect(hands.y).toBeGreaterThan(0);
     expect(hands.y / -hands.z).toBeLessThan(0.3); // 정면에 가깝게 위쪽으로만 조금
+  });
+});
+
+describe("손목 보정 회전", () => {
+  const about = (axis: Vector3, deg: number) => {
+    const q = new Quaternion().setFromAxisAngle(axis.normalize(), (deg * Math.PI) / 180);
+    return [q.x, q.y, q.z, q.w] as [number, number, number, number];
+  };
+  it("보정이 없으면 0도", () => {
+    expect(turnDegrees(null)).toBe(0);
+    expect(turnDegrees([0, 0, 0, 1])).toBeCloseTo(0);
+  });
+  it("회전 크기를 도로 돌려준다 (부호와 무관)", () => {
+    expect(turnDegrees(about(new Vector3(0, 1, 0), 30))).toBeCloseTo(30);
+    expect(turnDegrees(about(new Vector3(0, 1, 0), -30))).toBeCloseTo(30);
+    expect(turnDegrees(about(new Vector3(1, 1, 0), 120))).toBeCloseTo(120);
+  });
+  it("보정이 없던 상태에서는 새로 돌린 만큼이 그대로 보정이 된다", () => {
+    const turn = about(new Vector3(1, 0, 0), 40);
+    const q = composeTurn(turn, null);
+    q.forEach((v, i) => expect(v).toBeCloseTo(turn[i]));
+  });
+  it("같은 축으로 거듭 돌리면 각도가 더해진다", () => {
+    const a = about(new Vector3(0, 1, 0), 25);
+    expect(turnDegrees(composeTurn(a, composeTurn(a, null)))).toBeCloseTo(50);
+    expect(turnDegrees(composeTurn(about(new Vector3(0, 1, 0), -25), composeTurn(a, null)))).toBeCloseTo(0);
+  });
+  it("새로 돌린 만큼은 월드 축으로 기존 보정 뒤에 곱해진다", () => {
+    const first = about(new Vector3(0, 1, 0), 90);
+    const turn = about(new Vector3(1, 0, 0), 90);
+    const q = new Quaternion(...composeTurn(turn, first));
+    const v = new Vector3(0, 0, 1).applyQuaternion(q);
+    // 먼저 Y축 90도: z→x, 그다음 월드 X축 90도: x 는 그대로
+    expect(v.x).toBeCloseTo(1);
+    expect(v.y).toBeCloseTo(0);
+    expect(v.z).toBeCloseTo(0);
+  });
+});
+
+describe("손목 보정 X·Y·Z 각도", () => {
+  it("보정이 없으면 0,0,0 이고 0,0,0 은 보정 없음", () => {
+    expect(turnEuler(null)).toEqual([0, 0, 0]);
+    expect(eulerTurn([0, 0, 0])).toBeNull();
+  });
+  it("한 축만 돌리면 그 축 각도만 나온다", () => {
+    const [x, y, z] = turnEuler(eulerTurn([0, 35, 0]));
+    expect(x).toBeCloseTo(0);
+    expect(y).toBeCloseTo(35);
+    expect(z).toBeCloseTo(0);
+  });
+  it("X·Y·Z 각도를 보정으로 바꿨다가 되돌리면 같은 값", () => {
+    for (const deg of [[20, -30, 45], [-90, 10, 0], [5, 5, 5], [0, 0, -120]] as [number, number, number][]) {
+      const back = turnEuler(eulerTurn(deg));
+      deg.forEach((v, i) => expect(back[i]).toBeCloseTo(v, 6));
+    }
+  });
+  it("기즈모로 돌린 회전도 X·Y·Z 로 읽을 수 있다", () => {
+    const q = composeTurn(eulerTurn([0, 20, 0])!, eulerTurn([0, 15, 0]));
+    expect(turnEuler(q)[1]).toBeCloseTo(35);
   });
 });

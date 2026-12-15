@@ -134,6 +134,8 @@ export interface Clip {
   pitch?: number;
   /** 좌우 반전. auto 는 손 라벨이 리그 쪽과 반대인 프레임이 다수일 때 */
   mirror?: "auto" | "off" | "on";
+  /** 손목 보정 회전 [x,y,z,w]: 월드 축 기준으로 추적된 손목 회전 위에 곱한다 */
+  wrist_offset?: [number, number, number, number];
   arm?: ArmOptions;
   strict?: boolean;
   fbx_preset?: FbxPreset;

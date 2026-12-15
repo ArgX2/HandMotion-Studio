@@ -550,3 +550,20 @@ export function describeError(e: unknown): string {
   if (e instanceof Error && e.message) return e.message;
   return "알 수 없는 오류가 발생했습니다. 다시 시도하세요.";
 }
+
+/** 저장된 영상별 손목 보정(영상 id → 쿼터니언 [x,y,z,w])을 읽는다. 깨진 값은 버린다. */
+export function parseWristOffsets(raw: string | null): Record<string, [number, number, number, number]> {
+  try {
+    const data: unknown = JSON.parse(raw ?? "{}");
+    if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+    const out: Record<string, [number, number, number, number]> = {};
+    for (const [id, q] of Object.entries(data as Record<string, unknown>)) {
+      if (Array.isArray(q) && q.length === 4 && q.every((v) => typeof v === "number" && Number.isFinite(v)) && q.some((v) => v !== 0)) {
+        out[id] = q as [number, number, number, number];
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}

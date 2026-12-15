@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
@@ -13,6 +14,35 @@ export function cameraLimits(radius: number) {
 }
 
 /** 머리 시점 시야각(수평, 도). 60~110 범위, 기본 85. */
+export type Quat4 = [number, number, number, number];
+
+/** 손목 보정 회전 두 개를 합친다. 새로 돌린 만큼(turn)을 기존 보정(offset) 위에 월드 축으로 더한다. */
+export function composeTurn(turn: Quat4, offset: Quat4 | null): Quat4 {
+  const q = new THREE.Quaternion(...turn).multiply(new THREE.Quaternion(...(offset ?? [0, 0, 0, 1]))).normalize();
+  return [q.x, q.y, q.z, q.w];
+}
+
+/** 보정 회전을 월드 X·Y·Z 각도(도, three.js 오일러 XYZ 순서)로 바꾼다. 없으면 [0,0,0]. */
+export function turnEuler(q: Quat4 | null): [number, number, number] {
+  if (!q) return [0, 0, 0];
+  const e = new THREE.Euler().setFromQuaternion(new THREE.Quaternion(...q).normalize(), "XYZ");
+  return [e.x, e.y, e.z].map((v) => (v * 180) / Math.PI) as [number, number, number];
+}
+
+/** 월드 X·Y·Z 각도(도)를 보정 회전으로. 모두 0이면 보정 없음(null). */
+export function eulerTurn(deg: [number, number, number]): Quat4 | null {
+  if (deg.every((v) => Math.abs(v) < 1e-9)) return null;
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(...(deg.map((v) => (v * Math.PI) / 180) as [number, number, number]), "XYZ"));
+  return [q.x, q.y, q.z, q.w];
+}
+
+/** 보정 회전의 크기(도). 없으면 0. */
+export function turnDegrees(q: Quat4 | null): number {
+  if (!q) return 0;
+  const w = Math.min(1, Math.abs(new THREE.Quaternion(...q).normalize().w));
+  return (2 * Math.acos(w) * 180) / Math.PI;
+}
+
 export const FOV_MIN = 60;
 export const FOV_MAX = 110;
 export const FOV_DEFAULT = 85;
@@ -160,6 +190,15 @@ export class Hand3D {
   private sun = new THREE.DirectionalLight(0xffffff, 1.4);
   private raf = 0;
   private disposed = false;
+  /** 손목 기즈모로 돌린 만큼(월드 축 회전)이 확정될 때 호출된다. */
+  onWristTurn: (turn: Quat4) => void = () => {};
+  /** 기즈모 드래그가 시작될 때(재생 중이면 멈추게 하려고) 호출된다. */
+  onWristDragStart: () => void = () => {};
+  private gizmo: TransformControls | null = null;
+  private gizmoProxy = new THREE.Object3D();
+  private gizmoWrist: number | null = null;
+  private dragging = false;
+  private dragBase: { local: THREE.Quaternion; parent: THREE.Quaternion } | null = null;
   private layers: Layers3D = { mesh: true, joints: true };
   onPick: (role: string | null) => void = () => {};
   /** 머리 시점에서 마우스로 카메라를 움직이기 시작해 자유 카메라로 바뀌었을 때. */
@@ -187,6 +226,7 @@ export class Hand3D {
       if (this.disposed) return;
       this.raf = requestAnimationFrame(loop);
       this.resize();
+      this.followGizmo();
       this.renderer.render(this.scene, this.camera);
     };
     loop();
@@ -690,6 +730,7 @@ export class Hand3D {
 
   /** 양손: 손마다 회전·팔 자세를 한 번에 적용한다. 목록에 없는 손과 팔은 기준 자세. */
   setPoses(items: { rotations: Record<string, number[]> | null; mapping: Record<string, number>; arm?: { info: ArmResult; frame: ArmFrame | null } | null }[]) {
+    if (this.dragging) return; // 기즈모로 돌리는 중에는 프레임 갱신이 돌린 모양을 덮어쓰지 않게 한다
     if (this.baseIndex != null) this.stopBase();
     this.restoreArm();
     for (const [id, o] of this.objs) {
@@ -703,6 +744,70 @@ export class Hand3D {
   }
 
   private driven = new Set<number>();
+
+  /** 손목 회전 기즈모를 켜거나(손목 본 노드 번호) 끈다(null). 회전은 월드 축이다. */
+  setWristGizmo(wristId: number | null) {
+    const o = wristId == null ? null : this.objs.get(wristId);
+    if (!o) {
+      this.removeGizmo();
+      return;
+    }
+    this.gizmoWrist = wristId;
+    if (this.gizmo) return;
+    const g = new TransformControls(this.camera, this.renderer.domElement);
+    g.setMode("rotate");
+    g.setSpace("world");
+    g.setSize(0.9);
+    this.scene.add(this.gizmoProxy, g.getHelper());
+    g.attach(this.gizmoProxy);
+    g.addEventListener("dragging-changed", (e) => {
+      const on = !!(e as unknown as { value: boolean }).value;
+      this.controls.enabled = !on;
+      const wrist = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
+      if (on && wrist) {
+        this.dragging = true;
+        this.onWristDragStart();
+        this.dragBase = { local: wrist.quaternion.clone(), parent: wrist.parent ? wrist.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion() };
+      } else if (!on && this.dragging) {
+        this.dragging = false;
+        const q = this.gizmoProxy.quaternion;
+        this.dragBase = null;
+        if (Math.abs(q.w) < 1 - 1e-9) this.onWristTurn([q.x, q.y, q.z, q.w]);
+        this.gizmoProxy.quaternion.identity();
+      }
+    });
+    g.addEventListener("objectChange", () => {
+      const wrist = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
+      const base = this.dragBase;
+      if (!wrist || !base) return;
+      // 월드 회전 q 를 부모 기준 로컬 회전으로 바꿔 지금 보이는 손목에 바로 보여 준다(한계는 확정 후 서버가 적용).
+      const q = this.gizmoProxy.quaternion;
+      wrist.quaternion.copy(base.parent.clone().invert().multiply(q).multiply(base.parent).multiply(base.local));
+      this.refreshGeometry();
+    });
+    this.gizmo = g;
+  }
+
+  private followGizmo() {
+    if (!this.gizmo || this.dragging || this.gizmoWrist == null) return;
+    const o = this.objs.get(this.gizmoWrist);
+    if (!o) return;
+    o.updateWorldMatrix(true, false);
+    o.getWorldPosition(this.gizmoProxy.position);
+    this.gizmoProxy.quaternion.identity();
+  }
+
+  private removeGizmo() {
+    this.gizmoWrist = null;
+    this.dragging = false;
+    this.dragBase = null;
+    if (!this.gizmo) return;
+    this.controls.enabled = true;
+    this.gizmo.detach();
+    this.scene.remove(this.gizmo.getHelper(), this.gizmoProxy);
+    this.gizmo.dispose();
+    this.gizmo = null;
+  }
 
   private applyPose(
     rotations: Record<string, number[]> | null,
@@ -967,6 +1072,7 @@ export class Hand3D {
     dom.removeEventListener("pointerdown", this.pointerDown, true);
     dom.removeEventListener("wheel", this.leaveHead, true);
     dom.removeEventListener("pointerup", this.pick);
+    this.removeGizmo();
     this.controls.removeEventListener("change", this.clampPan);
     this.controls.dispose();
     this.grid.geometry.dispose();
