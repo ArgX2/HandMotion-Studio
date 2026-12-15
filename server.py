@@ -158,7 +158,7 @@ def ingest(file, extensions, limit=None):
 
 @app.get("/api/files/{name}")
 def asset(
-    name: Annotated[str, Field(pattern=r"^(standard|[0-9a-f]{64})\.(mp4|mov|glb)$")],
+    name: Annotated[str, Field(pattern=r"^(?:standard\.glb|mannequin\.glb|[0-9a-f]{64}\.(?:mp4|mov|glb))$")],
 ):
     path = DATA / name
     if not path.is_file():
@@ -497,6 +497,7 @@ def capabilities():
         "fbx_import": bool(blender),
         "fbx_export": bool(blender),
         "fbx_presets": list(fbxio.PRESETS),
+        "mannequin_available": (DATA / "mannequin.glb").is_file(),
         "limits": {
             "rig_mb": validate.MAX_RIG_BYTES // 2**20,
             "video_mb": validate.MAX_VIDEO_BYTES // 2**20,

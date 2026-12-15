@@ -65,7 +65,7 @@ interface Settings {
   gapLimit: number;
   composite: Required<api.Composite> | null;
   /** 손목 위치를 따라 어깨부터 팔을 움직일지와 반영 강도(0~1). */
-  arm: { enabled: boolean; strength: number };
+  arm: { enabled: boolean; strength: number; correctFromWrist?: boolean };
   /** 모호한 전완 중 팔 체인으로 쓸 본. null 이면 서버 추천(상완 아래). */
   armForearm: number | null;
   armSkip: ("clavicle" | "deltoid")[];
@@ -95,7 +95,7 @@ const DEFAULTS: Settings = {
   strict: false,
   fbxPreset: "default",
 };
-type Mode = "numeric" | "standard" | "custom";
+type Mode = "numeric" | "standard" | "mannequin" | "custom";
 
 const HAND_LINES = [
   [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
@@ -196,7 +196,7 @@ export function App() {
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [speed, setSpeed] = useState(1);
-  const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true });
+  const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true, meshOpacity: 1 });
   const [fixedCam, setFixedCam] = useState(true);
   const [projectId, setProjectId] = useState("project1");
   const [projects, setProjects] = useState<string[]>([]);
@@ -347,7 +347,7 @@ export function App() {
       const up = r.arm?.find((a) => a.role === "upperarm")?.id;
       const fore = r.arm?.find((a) => a.role === "forearm");
       update({
-        arm: { enabled: up != null && (fore?.id != null || fore?.suggested != null), strength: 1 },
+        arm: { enabled: up != null && (fore?.id != null || fore?.suggested != null), strength: 1, correctFromWrist: false },
         armForearm: null,
         armSkip: [],
       });
@@ -376,8 +376,13 @@ export function App() {
     }
   };
   const chooseMode = async (m: Mode) => {
-    setMode(m);
-    if (m !== "custom" && rig?.id !== "standard") await adoptRig(await api.getRig("standard"), s.side);
+    const preset = m === "mannequin" ? "mannequin" : "standard";
+    try {
+      if (m !== "custom" && rig?.id !== preset) await adoptRig(await api.getRig(preset), s.side);
+      setMode(m);
+    } catch (e) {
+      setRigError(errText(e));
+    }
   };
   const replaceBone = (role: string, id: number) => {
     if (!rig) return;
@@ -456,8 +461,8 @@ export function App() {
   }, [focus, effMapping.wrist, effOther.wrist, s.both, rig]);
   useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
   useEffect(
-    () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid }),
-    [layers.mesh, layers.joints, layers.grid, rig],
+    () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity }),
+    [layers.mesh, layers.joints, layers.grid, layers.meshOpacity, rig],
   );
   useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
 
@@ -489,13 +494,14 @@ export function App() {
         arm: {
           enabled: armOn,
           strength: s.arm.strength,
+          correct_from_wrist: tuned && !!s.arm.correctFromWrist,
           ...(s.armForearm != null ? { forearm: s.armForearm } : {}),
           ...(s.armSkip.length ? { skip: s.armSkip } : {}),
         },
         ...(s.strict ? { strict: true } : {}),
       };
     },
-    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
+    [video, rig, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -759,7 +765,7 @@ export function App() {
       }
       setMapping(m);
       if (p.ui) {
-        setLayers({ ...p.ui.layers, grid: p.ui.layers.grid ?? true });
+        setLayers({ ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1 });
         setFixedCam(p.ui.fixedCam);
         setLoop(p.ui.loop);
         setSpeed(p.ui.speed);
@@ -927,7 +933,8 @@ export function App() {
           <div className="seg" role="radiogroup" aria-label="대상 모드">
             <button className={mode === "numeric" ? "on" : ""} onClick={() => chooseMode("numeric")}>수치만 받기</button>
             <button className={mode === "standard" ? "on" : ""} onClick={() => chooseMode("standard")}>기본 손</button>
-            <button className={mode === "custom" ? "on" : ""} onClick={() => setMode("custom")} disabled={rig?.id === "standard"}>내 모델</button>
+            {caps?.mannequin_available && <button className={mode === "mannequin" ? "on" : ""} onClick={() => chooseMode("mannequin")}>UE 마네킹</button>}
+            <button className={mode === "custom" ? "on" : ""} onClick={() => setMode("custom")} disabled={mode !== "custom"}>내 모델</button>
           </div>
           <label className="drop small">
             내 GLB / FBX 모델 불러오기
@@ -981,6 +988,9 @@ export function App() {
           <label><input type="checkbox" checked={layers.video} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
           <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
           <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
+          {!!meshInfo?.meshes && <label>메시 투명도 {Math.round((1 - layers.meshOpacity) * 100)}%
+            <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} />
+          </label>}
           <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
           <span className="sep" />
           <div className="seg">
@@ -1183,6 +1193,10 @@ export function App() {
                 <label className="slider">팔 이동 반영 강도 {Math.round(s.arm.strength * 100)}%
                   <input type="range" min={0} max={100} step={5} value={Math.round(s.arm.strength * 100)} disabled={!s.arm.enabled || !armCapable} onChange={(e) => update({ arm: { ...s.arm, strength: +e.target.value / 100 } }, "arm")} />
                 </label>
+                <label>
+                  <input type="checkbox" checked={!!s.arm.correctFromWrist} disabled={!armOn || !selected.includes("wrist") || s.arm.strength === 0} onChange={(e) => update({ arm: { ...s.arm, correctFromWrist: e.target.checked } })} />{" "}
+                  손 각도로 팔꿈치·손목 보정
+                </label>
                 <p className="muted">{ARM_ESTIMATE_NOTE}</p>
                 <p className="muted">끄면(또는 0%) 팔·어깨는 정지 자세를 유지하고 손가락만 출력합니다.</p>
               </div>
@@ -1300,7 +1314,7 @@ export function App() {
             <dt>손 적용 본</dt><dd>손당 {selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
             <dt>손</dt><dd>{s.both ? "양손 (두 손 모두 추적)" : `${s.side === "Right" ? "오른손" : "왼손"}만 · ${s.side === "Right" ? "왼손" : "오른손"}은 기본 자세`}</dd>
             <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지"}</dd>
-            <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
+            <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
             {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
             {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}
             <dt>파일명</dt><dd className="mono">{stem ? `${stem}_${s.fps}fps.*` : "—"}</dd>

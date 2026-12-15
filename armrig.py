@@ -30,11 +30,14 @@ ELBOW_MIN = math.radians(25)  # interior angle fully bent
 CLAVICLE_LIMIT = math.radians(18)
 DELTOID_LIMIT = math.radians(25)
 SWING_LIMIT = math.radians(150)
+WRIST_LIMIT = math.radians(75)
+POLE_ADJUST_LIMIT = math.radians(45)
 ROLE_OF_BRANCH = "handroot"
 
 
 class ArmOptions(BaseModel):
     enabled: bool = False
+    correct_from_wrist: bool = False
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
     shoulder: float = Field(default=0.35, ge=0, le=1, allow_inf_nan=False)
     forearm: int | None = None
@@ -238,6 +241,14 @@ class ArmPlan:
         self.pole = unit(perp)
         self.axes0 = unit(straight)
         self.normal0 = unit(np.cross(self.axes0, self.pole))
+        self.wrist_rest = R.from_matrix(rigmod.orientation(r.local[self.wrist]))
+        wrist_world = rigmod.orientation(r.world[self.wrist])
+        self.wrist_parent_rotation = wrist_world @ self.wrist_rest.as_matrix().T
+        middle = mapping.get("middle1")
+        direction = (
+            r.world[middle][:3, 3] - self.w if middle is not None else self.w - self.e
+        )
+        self.palm_axis = wrist_world.T @ unit(direction)
 
     def nodes(self):
         out = [self.ids[k] for k in self.order]
@@ -252,7 +263,7 @@ class ArmPlan:
                 return float(np.linalg.norm(self.r.world[m[role]][:3, 3] - self.w))
         return 0.12 * (self.l1 + self.l2)
 
-    def solve(self, target):
+    def solve(self, target, hand_direction=None, correction_strength=1.0):
         """Local transforms for a wrist target in rig world space.
 
         Returns ({node: local quaternion}, translation of the branch root or None,
@@ -303,6 +314,16 @@ class ArmPlan:
         swing = arc(self.axes0, u1)
         p1 = swing @ self.pole
         n1 = swing @ self.normal0
+        if hand_direction is not None:
+            # An elbow opposite the palm's lateral direction lets the forearm
+            # point toward the hand while keeping the wrist target and lengths.
+            opposite = -hand_direction + u1 * np.dot(hand_direction, u1)
+            weight = np.linalg.norm(opposite)
+            if weight > 1e-6:
+                angle = math.atan2(np.dot(opposite, n1), np.dot(opposite, p1))
+                angle = np.clip(angle, -POLE_ADJUST_LIMIT, POLE_ADJUST_LIMIT)
+                swing_elbow = R.from_rotvec(u1 * angle * weight * correction_strength)
+                p1, n1 = swing_elbow.apply([p1, n1])
         along = (self.l1**2 - self.l2**2 + dist**2) / (2 * dist)
         height = math.sqrt(max(self.l1**2 - along**2, 0))
         elbow = a + u1 * along + p1 * height
@@ -419,6 +440,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
     out = []
     last = None
     limited = 0
+    wrist_limited = 0
     max_gap = 0.0
     for frame_ in frames:
         t = frame_["time"]
@@ -441,7 +463,24 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
                 item = None
             out.append(item)
             continue
-        q, tr, tip, was = plan.solve(plan.w + p)
+        wrist = (frame_.get("rotations") or {}).get("wrist")
+        direction = None
+        if options.correct_from_wrist and options.strength and wrist is not None:
+            rotation = R.from_quat(wrist)
+            direction = plan.wrist_parent_rotation @ rotation.apply(plan.palm_axis)
+            relative = (plan.wrist_rest.inv() * rotation).as_rotvec()
+            angle = np.linalg.norm(relative)
+            if angle > WRIST_LIMIT:
+                rotation = plan.wrist_rest * R.from_rotvec(
+                    relative * WRIST_LIMIT / angle
+                )
+                q_wrist = rotation.as_quat()
+                if np.dot(q_wrist, wrist) < 0:
+                    q_wrist = -q_wrist
+                frame_["rotations"]["wrist"] = q_wrist.tolist()
+                frame_["axes"]["wrist"] = rotation.as_matrix().T.tolist()
+                wrist_limited += 1
+        q, tr, tip, was = plan.solve(plan.w + p, direction, options.strength)
         limited += was
         max_gap = max(max_gap, float(np.linalg.norm(tip - (plan.w + p))))
         last = (q, tr)
@@ -462,6 +501,10 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings):
     if limited:
         warnings.append(
             f"팔 도달 범위·관절 한계 때문에 {limited}개 프레임의 손목 위치를 제한했습니다"
+        )
+    if wrist_limited:
+        warnings.append(
+            f"손목 가동 범위 때문에 {wrist_limited}개 프레임의 손목 회전을 제한했습니다"
         )
     return {
         "nodes": [{"node": n, "role": r} for n, r in zip(nodes, plan.roles())],

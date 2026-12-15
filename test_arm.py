@@ -128,6 +128,55 @@ def test_unreachable_target_is_limited():
     assert limited and np.isfinite(tip).all()
 
 
+def test_wrist_guided_pole_preserves_reach_and_bone_lengths():
+    r = rig.Rig(arm_rig(under=True))
+    m = r.auto()
+    plan = armrig.ArmPlan(r, m, "Right")
+    baseline = plan.solve(plan.w)
+    guided = plan.solve(plan.w, plan.normal0)
+    elbow = evaluate(r, plan, guided, plan.ids["forearm"])
+    assert not np.allclose(elbow, evaluate(r, plan, baseline, plan.ids["forearm"]))
+    assert np.allclose(evaluate(r, plan, guided, m["wrist"]), baseline[2])
+    assert np.linalg.norm(elbow - plan.a) == pytest.approx(plan.l1)
+    assert np.linalg.norm(guided[2] - elbow) == pytest.approx(plan.l2)
+
+
+@pytest.mark.parametrize("enabled, expected", [(False, 95), (True, 75)])
+def test_optional_wrist_limit_updates_rotations_and_axes(enabled, expected):
+    r = rig.Rig(arm_rig(under=True))
+    m = r.auto()
+    plan = armrig.ArmPlan(r, m, "Right")
+    rotation = plan.wrist_rest * R.from_euler("x", 95, degrees=True)
+    frame = {
+        "time": 0.0,
+        "missing": False,
+        "rotations": {"wrist": rotation.as_quat().tolist()},
+        "axes": {"wrist": rotation.as_matrix().T.tolist()},
+    }
+    armrig.track(
+        plan,
+        m,
+        [{"time": 0.0, "position": [0, 0, 0]}],
+        [frame],
+        armrig.ArmOptions(correct_from_wrist=enabled),
+        0,
+        None,
+        [],
+    )
+    corrected = R.from_quat(frame["rotations"]["wrist"])
+    assert np.degrees((plan.wrist_rest.inv() * corrected).magnitude()) == pytest.approx(
+        expected
+    )
+    assert np.allclose(frame["axes"]["wrist"], corrected.as_matrix().T)
+
+
+def test_biped_mannequin_names_keep_finger_number_and_side():
+    assert rig.names("Bip001 L Finger0_011") == ("Left", "thumb1")
+    assert rig.names("Bones R Finger22_047") == ("Right", "middle3")
+    assert rig.names("Bip001 R Finger2Nub_048") == ("Right", None)
+    assert rig.arm_role("Bip001 L UpperArm_08") == ("Left", "upperarm")
+
+
 def test_ambiguous_forearm_choice_and_errors():
     doc = arm_rig("R")
     r = rig.Rig(doc)

@@ -54,6 +54,7 @@ export interface Layers3D {
   mesh: boolean;
   joints: boolean;
   grid?: boolean;
+  meshOpacity?: number;
 }
 
 /** GLB 리그를 그리고 역할별 로컬 회전(XYZW)을 적용하는 Three.js 뷰어. */
@@ -63,6 +64,7 @@ export class Hand3D {
   private camera = new THREE.PerspectiveCamera(40, 1, 0.001, 100);
   private controls: OrbitControls;
   private root: THREE.Object3D | null = null;
+  private meshMaterials = new Map<THREE.Material, { opacity: number; transparent: boolean; depthWrite: boolean }>();
   private objs = new Map<number, THREE.Object3D>();
   private nodes: RigNode[] = [];
   private rest = new Map<number, THREE.Quaternion>();
@@ -154,6 +156,7 @@ export class Hand3D {
     const gltf = await new GLTFLoader().loadAsync(url);
     if (this.disposed) return;
     this.root = gltf.scene;
+    this.meshMaterials.clear();
     this.scene.add(this.root);
     const loaded: RigNode[] = [];
     for (const n of nodes) {
@@ -175,6 +178,9 @@ export class Hand3D {
       if (m.isMesh) {
         this.meshInfo.meshes++;
         if (m.isSkinnedMesh) this.meshInfo.skinned++;
+        for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
+          this.meshMaterials.set(mat, { opacity: mat.opacity, transparent: mat.transparent, depthWrite: mat.depthWrite });
+        }
       }
     });
     const box = new THREE.Box3().setFromObject(this.root);
@@ -202,15 +208,20 @@ export class Hand3D {
     const shoulder = /(?:^|[_.\s-])(?:clavicle|shoulder)(?:$|[_.\s-])/i;
     const left = landmark(wrist, leftSide);
     const right = landmark(wrist, rightSide);
+    const span = left && right ? right.clone().sub(left) : undefined;
+    const head = position(this.nodes.find(({ name }) => /(?:^|[_.\s-])head(?:$|[_.\s-])/i.test(name))?.id);
+    const pelvis = position(this.nodes.find(({ name }) => /(?:^|[_.\s-])pelvis(?:$|[_.\s-])/i.test(name))?.id);
     const shoulders = [landmark(shoulder, leftSide), landmark(shoulder, rightSide)].filter((p): p is THREE.Vector3 => p != null);
     const wrists = [left, right].filter((p): p is THREE.Vector3 => p != null);
     const hand = position(mapping.wrist);
     const knuckle = position(mapping.middle1);
-    const forward = shoulders.length && wrists.length
+    const forward = head && pelvis && span
+      ? head.sub(pelvis).cross(span)
+      : shoulders.length && wrists.length
       ? wrists.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(wrists.length)
         .sub(shoulders.reduce((sum, p) => sum.add(p), new THREE.Vector3()).divideScalar(shoulders.length))
       : hand && knuckle ? knuckle.sub(hand) : new THREE.Vector3(0, 0, -1);
-    this.viewBasis = firstPersonBasis(forward, left && right ? right.clone().sub(left) : undefined);
+    this.viewBasis = firstPersonBasis(forward, span);
     this.camera.up.copy(this.viewBasis.up);
     // OrbitControls caches the camera up axis at construction time.
     this.controls.removeEventListener("change", this.clampPan);
@@ -271,10 +282,18 @@ export class Hand3D {
 
   setLayers(l: Layers3D) {
     this.layers = l;
+    const opacity = l.meshOpacity ?? 1;
     this.guides.visible = this.root != null && l.grid !== false;
     this.root?.traverse((o) => {
-      if ((o as THREE.Mesh).isMesh) o.visible = l.mesh;
+      if ((o as THREE.Mesh).isMesh) o.visible = l.mesh && opacity > 0;
     });
+    for (const [mat, original] of this.meshMaterials) {
+      const transparent = original.transparent || opacity < 1;
+      if (transparent !== mat.transparent) mat.needsUpdate = true;
+      mat.opacity = original.opacity * opacity;
+      mat.transparent = transparent;
+      mat.depthWrite = original.depthWrite && opacity === 1;
+    }
     if (this.bones) this.bones.visible = l.joints;
     if (this.knuckles) this.knuckles.visible = l.joints;
     this.overlayStyle();
@@ -282,12 +301,13 @@ export class Hand3D {
 
   /** 스킨 메시가 보이면 관절 표시를 옅고 작게 해서 메시가 가려지지 않게 한다. */
   private overlayStyle() {
-    const skin = this.layers.mesh && this.meshInfo.skinned > 0;
+    const opacity = this.layers.meshOpacity ?? 1;
+    const skin = this.layers.mesh && opacity > 0 && this.meshInfo.skinned > 0;
     for (const m of [this.bones, this.knuckles]) {
       if (!m) continue;
       const mat = m.material as THREE.MeshStandardMaterial;
       mat.transparent = skin;
-      mat.opacity = skin ? 0.35 : 1;
+      mat.opacity = skin ? 1 - 0.65 * opacity : 1;
       mat.depthWrite = !skin;
       // 스킨 메시 안쪽에 있는 손가락 관절은 깊이 검사 때문에 가려져 엄지·검지 끝만 보일 수 있다: 메시 위에 겹쳐 그린다.
       mat.depthTest = !skin;

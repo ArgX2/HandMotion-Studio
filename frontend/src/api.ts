@@ -114,6 +114,7 @@ export interface CompositeTrack {
 }
 export interface ArmOptions {
   enabled: boolean;
+  correct_from_wrist?: boolean;
   /** 0~1: 영상에서 추정한 손목 이동을 얼마나 반영할지 */
   strength?: number;
   shoulder?: number;
@@ -179,6 +180,7 @@ export interface ExportReport {
   fbx?: { preset: string; bytes: number };
 }
 export interface Capabilities {
+  mannequin_available?: boolean;
   blender: { available: boolean; version: string | null; install: string };
   fbx_import: boolean;
   fbx_export: boolean;

@@ -122,6 +122,20 @@ ARM_NAMES = {
     "forearm": "forearm",
     "lowerarm": "forearm",
 }
+BIPED = re.compile(r"^(?:Bip001|Bones) ([LR]) ([A-Za-z]+\d*)(?:_\d+)?$", re.IGNORECASE)
+
+
+def biped_role(name):
+    match = BIPED.fullmatch(name.strip())
+    if not match:
+        return None
+    side, bone = match.groups()
+    side = "Left" if side.upper() == "L" else "Right"
+    bone = bone.lower()
+    finger = re.fullmatch(r"finger([0-4])([12])?", bone)
+    if finger:
+        return side, FINGERS[int(finger[1])] + str(int(finger[2] or 0) + 1)
+    return side, "wrist" if bone == "hand" else ARM_NAMES.get(bone)
 
 
 def exported(name):
@@ -146,14 +160,14 @@ def exported(name):
 
 def arm_role(name):
     """(side, arm role) for a clavicle/deltoid/upper arm/forearm bone, else None."""
-    found = exported(name)
+    found = biped_role(name) or exported(name)
     if found and found[1] in ARM_ROLES:
         return found
     return None
 
 
 def names(name):
-    found = exported(name)
+    found = biped_role(name) or exported(name)
     if found:
         return found
     tokens = re.findall(
