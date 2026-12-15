@@ -990,6 +990,7 @@ export function App() {
           <div className="seg" title="3D 카메라 범위">
             <button className={focus === "all" ? "on" : ""} onClick={() => setFocus("all")}>양손·양팔 전체</button>
             <button className={focus === "hand" ? "on" : ""} onClick={() => setFocus("hand")}>추적 손 확대</button>
+            <button onClick={() => viewer.current?.fitView()} title="카메라를 모델 크기에 맞춰 되돌립니다">모델에 맞춤</button>
           </div>
           <span className="sep" />
           <div className="seg" title="같은 시점에서 비교">
