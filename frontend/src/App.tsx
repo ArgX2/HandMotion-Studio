@@ -96,6 +96,25 @@ const DEFAULTS: Settings = {
   fbxPreset: "default",
 };
 type Mode = "numeric" | "standard" | "mannequin" | "custom";
+type TrackAttempt = { video: VideoMeta; start: number; end: number; backend: api.Backend; adoptSide: boolean; job?: JobInfo };
+type ExportSnapshot = { clip: api.Clip; format: "glb" | "fbx"; filename: string };
+type ExportPreset = { name: string; settings: Pick<Settings, "fps" | "fbxPreset" | "smoothing" | "denoise" | "outliers" | "gap" | "gapLimit" | "strict" | "arm"> };
+const EXPORT_PRESET_KEY = "handmotion.export-presets.v1";
+const LAST_EXPORT_KEY = "handmotion.last-export.v1";
+
+function loadExportPresets(): ExportPreset[] {
+  try {
+    const data: unknown = JSON.parse(localStorage.getItem(EXPORT_PRESET_KEY) ?? "[]");
+    return Array.isArray(data) ? data.filter((p) => typeof p?.name === "string" && p.settings?.arm && [24, 30, 60].includes(p.settings.fps)) : [];
+  } catch { return []; }
+}
+
+function loadLastExport(): ExportSnapshot | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAST_EXPORT_KEY) ?? "null");
+    return (saved?.format === "glb" || saved?.format === "fbx") && typeof saved.filename === "string" && typeof saved.clip?.video === "string" ? saved : null;
+  } catch { return null; }
+}
 
 const HAND_LINES = [
   [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
@@ -159,12 +178,19 @@ export function App() {
   const { s, update, undo, redo, reset, canUndo, canRedo } = useHistory(DEFAULTS);
   const [video, setVideo] = useState<VideoMeta | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [previewUnavailable, setPreviewUnavailable] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [operationError, setOperationError] = useState<string | null>(null);
+  const operationBusy = useRef(false);
 
   const [job, setJob] = useState<JobInfo | null>(null);
   const [trackError, setTrackError] = useState<string | null>(null);
-  const [rawSrc, setRawAll] = useState<{ start: number; end: number; frames: RawFrame[] } | null>(null);
+  const [tracking, setTracking] = useState(false);
+  const trackAttempt = useRef<TrackAttempt | null>(null);
+  const retryAttempt = useRef<TrackAttempt | null>(null);
+  const [rawSrc, setRawAll] = useState<{ start: number; end: number; backend: api.Backend; frames: RawFrame[] } | null>(null);
+  const handModeFixed = useRef(false);
   const jobId = useRef<string | null>(null);
 
   const [mode, setMode] = useState<Mode>("standard");
@@ -191,6 +217,7 @@ export function App() {
   const [axes, setAxes] = useState<AxesResult | null>(null);
   const [rawAxes, setRawAxes] = useState<AxesResult | null>(null);
   const [axesError, setAxesError] = useState<string | null>(null);
+  const [axesPending, setAxesPending] = useState(false);
   const [compare, setCompare] = useState<"corrected" | "raw">("corrected");
 
   const [time, setTime] = useState(0);
@@ -200,8 +227,15 @@ export function App() {
   const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true, meshOpacity: 1 });
   const [fixedCam, setFixedCam] = useState(true);
   const [fov, setFov] = useState(FOV_DEFAULT);
+  const [only3d, setOnly3d] = useState(false);
+  const [showInput, setShowInput] = useState(true);
+  const [showInspector, setShowInspector] = useState(true);
+  const [trimWindow, setTrimWindow] = useState<{ start: number; end: number } | null>(null);
   const [projectId, setProjectId] = useState("project1");
   const [projects, setProjects] = useState<string[]>([]);
+  const [exportPresets, setExportPresets] = useState(loadExportPresets);
+  const [presetName, setPresetName] = useState("");
+  const [lastExport, setLastExport] = useState(loadLastExport);
 
   const videoEl = useRef<HTMLVideoElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
@@ -210,6 +244,7 @@ export function App() {
   const rigReady = useRef<Promise<void>>(Promise.resolve());
   const [viewerReady, setViewerReady] = useState(false);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+  const outputRef = useRef<HTMLElement>(null);
 
   const times = useMemo(() => video?.times ?? [], [video]);
   const frame = video ? frameAt(times, time) : 0;
@@ -226,10 +261,10 @@ export function App() {
   const armOn = s.arm.enabled && armCapable && !s.composite;
 
   const rawAll = useMemo(() => {
-    if (!rawSrc) return rawSrc;
+    if (!rawSrc || rawSrc.backend !== s.backend) return null;
     if (s.both) return { ...rawSrc, frames: bothView(rawSrc.frames, s.swaps) };
     return s.anyHand ? { ...rawSrc, frames: followSingleHand(rawSrc.frames, s.side, s.swaps) } : rawSrc;
-  }, [rawSrc, s.anyHand, s.both, s.side, s.swaps]);
+  }, [rawSrc, s.backend, s.anyHand, s.both, s.side, s.swaps]);
   const selRaw = useMemo(() => {
     if (!rawAll || !video || s.start < rawAll.start || s.end > rawAll.end) return null;
     return rawAll.frames.slice(s.start - rawAll.start, s.end - rawAll.start + 1);
@@ -257,11 +292,21 @@ export function App() {
 
   // ---------- 영상 가져오기 ----------
   const adoptVideo = (v: VideoMeta, settings?: Settings) => {
+    if (jobId.current) void api.cancelJob(jobId.current).catch(() => undefined);
+    trackAttempt.current = null;
+    retryAttempt.current = null;
+    handModeFixed.current = !!settings;
+    jobId.current = null;
+    setTracking(false);
+    setTrackError(null);
+    setTrimWindow(null);
     setVideo(v);
     setRawAll(null);
     setJob(null);
     setAxes(null);
     setRawAxes(null);
+    setPlaying(false);
+    setPreviewUnavailable(false);
     setTime(v.times[0] ?? 0);
     reset(
       settings ?? {
@@ -279,7 +324,6 @@ export function App() {
     try {
       adoptVideo(await api.uploadVideo(file));
     } catch (e) {
-      setVideo(null);
       setVideoError(errText(e));
     } finally {
       setBusy(null);
@@ -287,22 +331,46 @@ export function App() {
   };
 
   // ---------- 추적 ----------
-  const runTrack = async (v: VideoMeta, start: number, end: number, backend: api.Backend = s.backend, adoptSide = true) => {
+  const runTrack = async (v: VideoMeta, start: number, end: number, backend: api.Backend = s.backend, adoptSide = true, resume?: JobInfo) => {
+    if (trackAttempt.current) return;
+    const attempt: TrackAttempt = { video: v, start, end, backend, adoptSide, job: resume };
+    trackAttempt.current = attempt;
+    retryAttempt.current = null;
     setTrackError(null);
+    setTracking(true);
     try {
-      let info = await api.startTrack(v.id, start, end, backend);
+      let info = resume;
+      if (resume) {
+        try {
+          info = await api.getJob(resume.id);
+        } catch (e) {
+          if (!(e instanceof api.ApiError && e.status === 404)) throw e;
+          attempt.job = undefined;
+          info = undefined;
+        }
+      }
+      info ??= await api.startTrack(v.id, start, end, backend);
+      if (trackAttempt.current !== attempt) {
+        if (info.status === "running") void api.cancelJob(info.id).catch(() => undefined);
+        return;
+      }
+      attempt.job = info;
       jobId.current = info.id;
       setJob(info);
       while (info.status === "running") {
         await new Promise((r) => setTimeout(r, 250));
         info = await api.getJob(info.id);
+        if (trackAttempt.current !== attempt) return;
+        attempt.job = info;
         setJob(info);
       }
       if (info.status === "error") throw new Error(info.error ?? "추적 중 오류");
       if (info.status === "cancelled") return;
       const frames = await api.getRaw(v.id, start, end, backend);
-      setRawAll({ start, end, frames });
-      if (adoptSide) {
+      if (trackAttempt.current !== attempt) return;
+      setRawAll({ start, end, backend, frames });
+      if (adoptSide && !handModeFixed.current) {
+        handModeFixed.current = true;
         const sg = suggestHands(frames);
         if (sg.mode === "Both") {
           update({ both: true });
@@ -310,19 +378,31 @@ export function App() {
         } else {
           if (sg.mode !== s.side) changeSide(sg.mode);
           if (s.both) update({ both: false });
-          setNotice(`검출된 손에 맞춰 손 모드를 ${sg.mode === "Right" ? "오른손" : "왼손"}으로 제안했습니다 (영상 라벨 기준: 오른손 ${sg.counts.Right} · 왼손 ${sg.counts.Left}). 선택하지 않은 손은 기본 자세로 둡니다.`);
+          setNotice(`첫 분석의 영상 라벨에 따라 ${sg.mode === "Right" ? "오른손" : "왼손"} 모드를 선택했습니다. 원하는 출력 손으로 바꿀 수 있습니다.`);
         }
       }
     } catch (e) {
-      setTrackError(errText(e));
+      if (trackAttempt.current === attempt) {
+        if (attempt.job?.status === "error") attempt.job = undefined;
+        retryAttempt.current = attempt;
+        setJob(null);
+        setTrackError(errText(e));
+      }
     } finally {
-      jobId.current = null;
+      if (trackAttempt.current === attempt) {
+        trackAttempt.current = null;
+        jobId.current = null;
+        setTracking(false);
+      }
     }
   };
   const cancelTrack = async () => {
     if (jobId.current) await api.cancelJob(jobId.current).catch(() => undefined);
   };
-  const tracking = job?.status === "running";
+  const retryTrack = () => {
+    const failed = retryAttempt.current;
+    if (failed) void runTrack(failed.video, failed.start, failed.end, failed.backend, failed.adoptSide, failed.job);
+  };
 
   // ---------- 리그 · 매핑 ----------
   const remap = useCallback(async (rigId: string, m: Record<string, number>, l: string[], side: Side) => {
@@ -427,6 +507,7 @@ export function App() {
     };
   }, [s.both, rig, otherSide]);
   const setHandMode = (m: HandMode) => {
+    handModeFixed.current = true;
     if (m === "Both") update({ both: true });
     else {
       update({ both: false });
@@ -513,8 +594,11 @@ export function App() {
     if (!ready) {
       setAxes(null);
       setRawAxes(null);
+      setAxesPending(false);
+      setAxesError(null);
       return;
     }
+    setAxesPending(true);
     let live = true;
     const id = setTimeout(async () => {
       try {
@@ -522,12 +606,14 @@ export function App() {
         if (!live) return;
         setAxes(a);
         setAxesError(null);
+        setAxesPending(false);
         const raw = await api.computeAxes(clipBody(0, null, false, false)!).catch(() => null);
         if (live) setRawAxes(raw);
       } catch (e) {
         if (live) {
           setAxes(null);
           setAxesError(errText(e));
+          setAxesPending(false);
         }
       }
     }, 300);
@@ -598,7 +684,7 @@ export function App() {
   // ---------- 재생 ----------
   useEffect(() => {
     const v = videoEl.current;
-    if (!v || !video) return;
+    if (!v || !video || previewUnavailable) return;
     let raf = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -608,7 +694,28 @@ export function App() {
     };
     tick();
     return () => cancelAnimationFrame(raf);
-  }, [video, loop, s.start, s.end, times]);
+  }, [video, loop, s.start, s.end, times, previewUnavailable]);
+  useEffect(() => {
+    if (!previewUnavailable || !video || !playing) return;
+    const start = loop ? times[s.start] : 0;
+    const end = loop ? (times[s.end + 1] ?? video.duration) : video.duration;
+    let last = performance.now();
+    let raf = 0;
+    const tick = (now: number) => {
+      const elapsed = Math.min(0.25, (now - last) / 1000) * speed;
+      last = now;
+      setTime((value) => {
+        const next = Math.max(start, value) + elapsed;
+        return loop && next >= end ? start + (next - start) % Math.max(end - start, 0.001) : Math.min(end, next);
+      });
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [previewUnavailable, playing, video, loop, times, s.start, s.end, speed]);
+  useEffect(() => {
+    if (previewUnavailable && video && !loop && time >= video.duration) setPlaying(false);
+  }, [previewUnavailable, video, loop, time]);
   useEffect(() => {
     if (videoEl.current) videoEl.current.playbackRate = speed;
   }, [speed, video]);
@@ -618,17 +725,29 @@ export function App() {
       const c = Math.max(0, Math.min(video.times.length - 1, f));
       const gapToNext = (video.times[c + 1] ?? video.duration) - video.times[c];
       const t = video.times[c] + Math.min(1e-4, gapToNext / 2);
-      if (videoEl.current) videoEl.current.currentTime = t;
+      if (videoEl.current && !previewUnavailable) videoEl.current.currentTime = t;
       setTime(t);
     },
-    [video],
+    [video, previewUnavailable],
   );
   const togglePlay = () => {
+    if (previewUnavailable && video) {
+      if (!playing && (time >= video.duration || (loop && (frame < s.start || frame > s.end)))) seek(loop ? s.start : 0);
+      setPlaying((value) => !value);
+      return;
+    }
     const v = videoEl.current;
     if (!v) return;
     if (v.paused) {
       if (loop && (frame < s.start || frame > s.end)) seek(s.start);
-      void v.play();
+      void v.play().catch((e: unknown) => {
+        if (v.error || (e instanceof DOMException && e.name === "NotSupportedError")) {
+          setPreviewUnavailable(true);
+          setPlaying(true);
+        } else if (!(e instanceof DOMException && e.name === "AbortError")) {
+          setOperationError("브라우저에서 원본 영상 재생을 시작할 수 없습니다.");
+        }
+      });
     } else v.pause();
   };
 
@@ -668,7 +787,8 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
-      if (/INPUT|SELECT|TEXTAREA/.test(t.tagName) || !video) return;
+      if (!video || !(t instanceof HTMLElement) || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || t.isContentEditable || t.closest("input, select, textarea")) return;
+      if (e.key === " " && t.closest("button, summary, a, [role=button]")) return;
       const step = e.shiftKey ? 10 : 1;
       if (e.key === "i" || e.key === "I") update({ start: frame, end: Math.max(frame, s.end) });
       else if (e.key === "o" || e.key === "O") update({ end: frame, start: Math.min(frame, s.start) });
@@ -690,9 +810,9 @@ export function App() {
   };
 
   // ---------- 출력 ----------
-  const stem = video ? `HandMotion_${video.id.slice(0, 8)}_${s.start}-${s.end}_${s.both ? "LR" : s.side === "Right" ? "R" : "L"}` : "";
+  const stem = video ? `${safeProjectId(projectId) ?? "HandMotion"}_${rig?.id.slice(0, 9) ?? "standard"}_${video.id.slice(0, 8)}_${s.start}-${s.end}_${s.both ? "LR" : s.side === "Right" ? "R" : "L"}` : "";
   const glbBlockers: string[] = [];
-  if (mode === "numeric") glbBlockers.push("수치 모드에서는 GLB를 만들지 않습니다. 기본 손 또는 내 모델을 선택하세요.");
+  if (mode === "numeric") glbBlockers.push("수치 모드입니다. 애니메이션을 저장하려면 대상 리그를 선택하세요.");
   if (!selRaw) glbBlockers.push("선택한 구간을 먼저 분석하세요.");
   if (s.both && mode !== "numeric" && !otherReady)
     glbBlockers.push(`양손 모드: ${otherSide === "Right" ? "오른손" : "왼손"} 본이 모델에서 모두 연결되지 않았습니다. 이 모델에 그쪽 손이 없으면 ${s.side === "Right" ? "오른손" : "왼손"} 모드를 쓰세요.`);
@@ -703,14 +823,20 @@ export function App() {
   if (s.composite && mode !== "numeric" && anim && !compositeFits(s.composite.insert, duration, anim.duration))
     glbBlockers.push(`합성 구간(삽입 ${s.composite.insert}초 + 길이 ${duration.toFixed(3)}초)이 기존 애니메이션 길이 ${anim.duration.toFixed(3)}초를 넘습니다.`);
   if (axesError) glbBlockers.push("결과 계산 오류: " + axesError);
+  else if (tracking) glbBlockers.unshift("영상 분석 중입니다.");
+  else if (selRaw && (axesPending || (!axes && mappingOk))) glbBlockers.unshift("현재 설정으로 모션을 계산하고 있습니다.");
   const busyGuard = async (label: string, fn: () => Promise<void>) => {
+    if (operationBusy.current) return;
+    operationBusy.current = true;
     setBusy(label);
     setNotice(null);
+    setOperationError(null);
     try {
       await fn();
     } catch (e) {
-      setNotice(errText(e));
+      setOperationError(errText(e));
     } finally {
+      operationBusy.current = false;
       setBusy(null);
     }
   };
@@ -726,24 +852,40 @@ export function App() {
     busyGuard("축·회전 JSON 만드는 중…", async () => {
       saveJson(await api.computeAxes(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps_axes.json`);
     });
-  const exportGlb = () =>
-    busyGuard("GLB 만드는 중…", async () => {
+  const runExport = (snapshot: ExportSnapshot) =>
+    busyGuard(snapshot.format === "fbx" ? "FBX 만드는 중… (Blender 변환)" : "GLB 만드는 중…", async () => {
       setReport(null);
-      const out = await api.buildGlb(clipBody(s.smoothing, s.gap)!);
-      saveBlob(out.blob, `${stem}_${s.fps}fps.glb`);
+      const out = await (snapshot.format === "fbx" ? api.buildFbx(snapshot.clip) : api.buildGlb(snapshot.clip));
+      saveBlob(out.blob, snapshot.filename);
       setReport(out.report);
-      setNotice("GLB를 저장했습니다. 아래 처리 내용을 확인하세요.");
+      setLastExport(snapshot);
+      try { localStorage.setItem(LAST_EXPORT_KEY, JSON.stringify(snapshot)); } catch { /* The current session still retains the settings. */ }
+      setNotice(`${snapshot.filename} 다운로드를 시작했습니다.`);
     });
-
-  const exportFbx = () =>
-    busyGuard("FBX 만드는 중… (Blender 변환)", async () => {
-      setReport(null);
-      const out = await api.buildFbx({ ...clipBody(s.smoothing, s.gap)!, fbx_preset: s.fbxPreset });
-      saveBlob(out.blob, `${stem}_${s.fps}fps${s.fbxPreset === "ue5" ? "_ue5" : ""}.fbx`);
-      setReport(out.report);
-      setNotice("FBX를 저장했습니다. 아래 처리 내용을 확인하세요.");
-    });
+  const exportMotion = (format: ExportSnapshot["format"], preset = s.fbxPreset) => {
+    const clip = clipBody(s.smoothing, s.gap);
+    if (!clip || glbBlockers.length || busy || (format === "fbx" && fbxBlocked)) return;
+    const ue5 = format === "fbx" && preset === "ue5";
+    void runExport({ format, clip: { ...clip, ...(format === "fbx" ? { fbx_preset: preset } : {}) }, filename: `${stem}_${s.fps}fps${ue5 ? "_ue5" : ""}.${format}` });
+  };
   const fbxBlocked = caps ? !caps.blender.available : false;
+  const ueExportHint = !caps ? "Blender 확인 중" : fbxBlocked ? "FBX는 Blender가 필요합니다." : glbBlockers[0] ?? `${s.fps}fps · ${duration.toFixed(2)}초 · Z 위, −Y 앞`;
+  const showOutput = () => {
+    setShowInspector(true);
+    requestAnimationFrame(() => outputRef.current?.scrollIntoView({ block: "start" }));
+  };
+  const saveExportPreset = () => {
+    const name = presetName.trim();
+    if (!name) return;
+    const { fps, fbxPreset, smoothing, denoise, outliers, gap, gapLimit, strict, arm } = s;
+    const next = [...exportPresets.filter((preset) => preset.name !== name), { name, settings: { fps, fbxPreset, smoothing, denoise, outliers, gap, gapLimit, strict, arm } }];
+    try {
+      localStorage.setItem(EXPORT_PRESET_KEY, JSON.stringify(next));
+      setExportPresets(next);
+      setOperationError(null);
+      setNotice(`출력 프리셋 ${name} 저장 완료`);
+    } catch { setOperationError("이 브라우저에서 출력 프리셋을 저장할 수 없습니다."); }
+  };
 
   // ---------- 프로젝트 ----------
   const projectState = () => ({
@@ -756,7 +898,7 @@ export function App() {
     locked,
     excluded,
     tracked: rawAll ? { start: rawAll.start, end: rawAll.end } : null,
-    ui: { layers, fixedCam, fov, loop, speed },
+    ui: { layers, fixedCam, fov, only3d, loop, speed },
   });
   const pid = safeProjectId(projectId);
   const saveProj = () =>
@@ -787,6 +929,7 @@ export function App() {
         setLayers({ ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1 });
         setFixedCam(p.ui.fixedCam);
         setFov(p.ui.fov ?? FOV_DEFAULT);
+        setOnly3d(p.ui.only3d ?? false);
         setLoop(p.ui.loop);
         setSpeed(p.ui.speed);
       }
@@ -823,20 +966,16 @@ export function App() {
   ];
 
   return (
-    <div className="app">
+    <div className={`app${showInput ? "" : " input-closed"}${showInspector ? "" : " inspector-closed"}`}>
       <header>
         <b className="logo">HandMotion Studio</b>
         <span className="muted">로컬 처리 · 외부 업로드 없음</span>
         <span className="spacer" />
-        {stats && (
-          <span className="summary" data-testid="summary" title="선택 구간 프레임 기준. 검출=영상에서 손이 보인 프레임, 보간=앞뒤 검출로 이어 계산, 유지=구간 맨 앞/뒤 또는 한도 초과로 가까운 포즈 유지">
-            검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
-            {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
-          </span>
-        )}
-        <span className="build mono" data-testid="build" title={build ? `실행 폴더: ${build.folder}` : ""}>
-          {build ? `빌드 ${build.sha}${build.dirty ? "+수정" : ""} · ${build.folder.split(/[\\/]/).slice(-2).join("/")} · 추적 ${s.backend}` : "빌드 확인 중…"}
+        <span className="build mono" data-testid="build" title={build ? `실행 폴더 ${build.folder} · 추적 ${s.backend}` : ""}>
+          {build ? `빌드 ${build.sha}${build.dirty ? "+수정" : ""}` : "빌드 확인 중…"}
         </span>
+        <button type="button" aria-controls="input-panel" aria-expanded={showInput} onClick={() => setShowInput((v) => !v)}>가져오기</button>
+        <button type="button" aria-controls="inspector-panel" aria-expanded={showInspector} onClick={() => setShowInspector((v) => !v)}>편집 패널</button>
         <button onClick={undo} disabled={!canUndo}>실행 취소</button>
         <button onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
@@ -851,14 +990,17 @@ export function App() {
         <button onClick={saveProj} disabled={!video || !pid}>프로젝트 저장</button>
         <button onClick={loadProj} disabled={!pid || !projects.includes(projectId)}>불러오기</button>
       </header>
-      {(busy || notice) && <div className={busy ? "banner" : "banner ok"}>{busy ?? notice}</div>}
+      {(busy || operationError || notice) && <div className={`banner ${operationError ? "failure" : busy ? "" : "ok"}`} role={operationError ? "alert" : "status"}>
+        {busy ?? operationError ?? notice}
+        {operationError && <button onClick={() => setOperationError(null)}>닫기</button>}
+      </div>}
 
-      <aside className="left">
+      <aside className="left" id="input-panel" aria-label="가져오기 및 분석" hidden={!showInput}>
         <section>
           <h3>1 · 가져오기</h3>
           <label className="drop">
             MP4 / MOV 영상 선택
-            <input type="file" accept=".mp4,.mov,video/mp4,video/quicktime" hidden onChange={(e) => e.target.files?.[0] && openVideo(e.target.files[0])} />
+            <input type="file" accept=".mp4,.mov,video/mp4,video/quicktime" hidden onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void openVideo(file); }} />
           </label>
           {videoErr && (
             <div className="error" role="alert">
@@ -875,7 +1017,7 @@ export function App() {
               <dt>길이</dt><dd>{video.duration.toFixed(3)}초 · {video.times.length}프레임</dd>
               <dt>원본 FPS</dt><dd>{fpsText(video)}</dd>
               <dt>코덱</dt><dd>{video.codec}</dd>
-              <dt>디코딩</dt><dd>✓ 가능</dd>
+              <dt>서버 디코딩</dt><dd>✓ 가능</dd>
             </dl>
           )}
           {video?.vfr && <p className="warn">⚠ 가변 프레임률 영상입니다. 프레임 번호가 아닌 디코더의 표시 시각을 사용합니다.</p>}
@@ -917,21 +1059,28 @@ export function App() {
               <label><input type="checkbox" checked={s.anyHand || s.both} disabled={s.both} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
               <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
               <div className="calc">
-                선택 {s.end - s.start + 1}프레임 · {duration.toFixed(3)}초<br />
+                선택 <b>{s.end - s.start + 1}</b> / 전체 {video.times.length}프레임<br />
+                {duration.toFixed(3)} / {video.duration.toFixed(3)}초<br />
                 원본 {fpsText(video)} → 출력 {s.fps}fps · 표본 <b>{outSamples}개</b>
               </div>
-              <div className="row">
+              <div className="row wrap">
                 {!tracking ? (
-                  <button className="primary" onClick={() => runTrack(video, s.start, s.end)}>
-                    {selRaw ? "다시 분석 (캐시 사용)" : "분석 시작"}
-                  </button>
+                  <>
+                    <button className="primary" onClick={() => runTrack(video, s.start, s.end)}>{selRaw ? "선택 구간 다시 분석" : "선택 구간 분석"}</button>
+                    <button onClick={() => {
+                      const end = video.times.length - 1;
+                      update({ start: 0, end });
+                      setTrimWindow(null);
+                      void runTrack(video, 0, end);
+                    }}>전체 영상 분석</button>
+                  </>
                 ) : (
-                  <button className="danger" onClick={cancelTrack}>취소</button>
+                  <button className="danger" disabled={!jobId.current} onClick={cancelTrack}>분석 취소</button>
                 )}
               </div>
               {job && (
                 <div className="progress">
-                  <progress value={job.done} max={job.total} />
+                  <progress aria-label="영상 분석 진행률" value={job.done} max={job.total} />
                   <div className="muted">
                     {job.status === "running" && `분석 중 ${job.done}/${job.total}`}
                     {job.status === "complete" && `완료 ${job.done}/${job.total}`}
@@ -940,7 +1089,11 @@ export function App() {
                   </div>
                 </div>
               )}
-              {trackError && <div className="error" role="alert">{trackError}</div>}
+              {trackError && <div className="error" role="alert">
+                {trackError}
+                <span>완료된 프레임은 캐시에 남아 있습니다.</span>
+                <button onClick={retryTrack} disabled={tracking}>실패한 분석 다시 시도</button>
+              </div>}
               {!selRaw && !tracking && <p className="muted">선택 구간을 분석하면 관절과 3D 손이 표시됩니다.</p>}
             </>
           ) : (
@@ -954,7 +1107,7 @@ export function App() {
             <button className={mode === "numeric" ? "on" : ""} onClick={() => chooseMode("numeric")}>수치만 받기</button>
             <button className={mode === "standard" ? "on" : ""} onClick={() => chooseMode("standard")}>기본 손</button>
             {caps?.mannequin_available && <button className={mode === "mannequin" ? "on" : ""} onClick={() => chooseMode("mannequin")}>UE 마네킹</button>}
-            <button className={mode === "custom" ? "on" : ""} onClick={() => setMode("custom")} disabled={mode !== "custom"}>내 모델</button>
+            {mode === "custom" && <span className="target-current">내 모델</span>}
           </div>
           <label className="drop small">
             내 GLB / FBX 모델 불러오기
@@ -1004,8 +1157,17 @@ export function App() {
       </aside>
 
       <main>
+        <div className="workbar">
+          <div className="output-state">
+            <strong>게임용 내보내기</strong>
+            <span className="muted" data-testid="export-readiness" role="status">{ueExportHint}</span>
+          </div>
+          <button onClick={showOutput}>출력 설정</button>
+          <button className="primary" onClick={() => exportMotion("fbx", "ue5")} disabled={!caps || fbxBlocked || !!busy || glbBlockers.length > 0}>UE5 FBX 저장</button>
+        </div>
         <div className="toolbar">
-          <label><input type="checkbox" checked={layers.video} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
+          <button type="button" aria-pressed={only3d} className={only3d ? "on" : ""} onClick={() => setOnly3d((value) => !value)}>{only3d ? "영상과 3D 나란히" : "3D 크게 보기"}</button>
+          <label><input type="checkbox" checked={layers.video} disabled={only3d} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
           <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
           <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
           {!!meshInfo?.meshes && <label>메시 투명도 {Math.round((1 - layers.meshOpacity) * 100)}%
@@ -1032,16 +1194,17 @@ export function App() {
             <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!rawAxes}>원본(무보정)</button>
           </div>
         </div>
-        <div className="stage">
+        <div className={only3d ? "stage only-3d" : "stage"}>
           <div className="pane video-pane">
             {video ? (
               <div className="vwrap" style={{ aspectRatio: `${video.width}/${video.height}` }}>
-                <video ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onSeeked={() => setTime(videoEl.current!.currentTime)} />
+                <video key={video.id} ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video && !previewUnavailable ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => { if (!previewUnavailable) setPlaying(false); }} onSeeked={() => { if (!previewUnavailable && videoEl.current) setTime(videoEl.current.currentTime); }} onError={() => setPreviewUnavailable(true)} />
                 <canvas ref={overlay} />
               </div>
             ) : (
               <div className="empty">원본 영상이 여기에 표시됩니다</div>
             )}
+            {previewUnavailable && <span className="badge info">이 브라우저에서 원본 영상을 재생할 수 없습니다. 3D 재생과 출력은 계속 사용할 수 있습니다.</span>}
           </div>
           <div className="pane three-pane">
             <div ref={host3d} className="host3d" />
@@ -1058,7 +1221,13 @@ export function App() {
           <select value={speed} onChange={(e) => setSpeed(+e.target.value)} aria-label="재생 속도">
             <option value={0.25}>0.25배속</option><option value={0.5}>0.5배속</option><option value={1}>1배속</option>
           </select>
-          <span className="muted">미리보기에만 적용</span>
+          <button onClick={() => {
+            if (trimWindow) setTrimWindow(null);
+            else if (video) {
+              const padding = Math.max(4, Math.ceil((s.end - s.start + 1) * 0.15));
+              setTrimWindow({ start: Math.max(0, s.start - padding), end: Math.min(video.times.length - 1, s.end + padding) });
+            }
+          }} aria-pressed={!!trimWindow} disabled={!video}>{trimWindow ? "전체 타임라인" : "선택 구간 확대"}</button>
           <span className="spacer" />
           <span className="mono">프레임 {frame} · {fmtTime(time)}</span>
           <button onClick={() => update({ start: frame, end: Math.max(frame, s.end) })} disabled={!video}>시작 지정 (I)</button>
@@ -1066,9 +1235,16 @@ export function App() {
         </div>
         <div className="tlwrap">
           {video ? (
-            <Timeline count={video.times.length} start={s.start} end={s.end} frame={frame} status={status} statusStart={s.start} onSeek={seek} onRange={(a, b) => update({ start: a, end: b }, "drag")} />
+            <Timeline count={video.times.length} start={s.start} end={s.end} frame={frame} status={status} statusStart={s.start} view={trimWindow} onSeek={seek} onRange={(a, b) => update({ start: a, end: b }, "drag")} />
           ) : (
             <div className="empty small">타임라인</div>
+          )}
+          {video && <p className="shortcut-guide muted">Space 재생 · ← / → 한 프레임 · Shift + ← / → 열 프레임 · I / O 구간 지정 · L 반복</p>}
+          {stats && (
+            <span className="summary" data-testid="summary" aria-label="선택 구간 검출 요약">
+              검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
+              {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
+            </span>
           )}
           <div className="legend">
             {[
@@ -1088,7 +1264,7 @@ export function App() {
         </div>
       </main>
 
-      <aside className="right">
+      <aside className="right" id="inspector-panel" aria-label="편집 및 출력" hidden={!showInspector}>
         <section>
           <h3>분석 결과 · 신뢰도</h3>
           {stats ? (
@@ -1328,28 +1504,30 @@ export function App() {
           </section>
         )}
 
-        <section>
+        <section ref={outputRef}>
           <h3>출력</h3>
           <dl className="meta">
             <dt>원본 구간</dt><dd>{video ? `프레임 ${s.start}~${s.end} (${duration.toFixed(3)}초)` : "—"}</dd>
             <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
             <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
             <dt>손 적용 본</dt><dd>손당 {selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
-            <dt>손</dt><dd>{s.both ? "양손 (두 손 모두 추적)" : `${s.side === "Right" ? "오른손" : "왼손"}만 · ${s.side === "Right" ? "왼손" : "오른손"}은 기본 자세`}</dd>
+            <dt>손</dt><dd>{s.both ? "양손" : `${s.side === "Right" ? "오른손" : "왼손"}만 · 반대쪽 ${armOn ? "내림" : "기본 자세"}`}</dd>
             <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지"}</dd>
             <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
             {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
             {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}
             <dt>파일명</dt><dd className="mono">{stem ? `${stem}_${s.fps}fps.*` : "—"}</dd>
+            <dt>보정</dt><dd>부드럽게 {s.smoothing} · 떨림 {s.denoise} · 이상치 {s.outliers}</dd>
+            <dt>누락</dt><dd>{s.gap === "hold" ? "직전 자세 유지" : s.gap === "rest" ? "기준 자세" : s.strict ? "엄격 검사" : "자동 처리"} · 보간 한도 {s.gapLimit}ms</dd>
           </dl>
           {axes?.warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
           {axesError && <div className="error" role="alert">{axesError}</div>}
           <div className="col">
             <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
             <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
-            <button className="primary" disabled={glbBlockers.length > 0} onClick={exportGlb}>애니메이션 GLB 저장</button>
-            <div className="row">
-              <button disabled={glbBlockers.length > 0 || fbxBlocked} onClick={exportFbx}>애니메이션 FBX 저장 (Blender 필요)</button>
+            <button disabled={glbBlockers.length > 0 || !!busy} onClick={() => exportMotion("glb")}>애니메이션 GLB 저장</button>
+            <div className="row wrap">
+              <button disabled={!caps || glbBlockers.length > 0 || fbxBlocked || !!busy} onClick={() => exportMotion("fbx")}>현재 축으로 FBX 저장</button>
               <select value={s.fbxPreset} onChange={(e) => update({ fbxPreset: e.target.value as FbxPreset })} aria-label="FBX 축·단위" disabled={fbxBlocked}>
                 <option value="default">Y 위 · −Z 앞 (glTF 기준)</option>
                 <option value="ue5">Unreal Engine 5 (Z 위 · −Y 앞)</option>
@@ -1359,6 +1537,31 @@ export function App() {
             {caps?.blender.available && <p className="muted">FBX는 Blender {caps.blender.version ?? ""}로 변환합니다. 프레임율은 위 출력 FPS({s.fps}fps)입니다. 크기 단위는 FBX 단위 정보에 기록됩니다.</p>}
           </div>
           {glbBlockers.length > 0 && <ul className="muted blockers">{glbBlockers.map((b) => <li key={b}>{b}</li>)}</ul>}
+          <details>
+            <summary>출력 프리셋과 마지막 내보내기</summary>
+            <div className="col preset-panel">
+              {exportPresets.length > 0 && <label>저장한 프리셋
+                <select value="" onChange={(e) => {
+                  const preset = exportPresets.find((p) => p.name === e.target.value);
+                  if (preset) { update(preset.settings); setPresetName(preset.name); }
+                }}>
+                  <option value="" disabled>적용할 프리셋 선택</option>
+                  {exportPresets.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </label>}
+              <div className="row wrap">
+                <input aria-label="출력 프리셋 이름" value={presetName} maxLength={40} onChange={(e) => setPresetName(e.target.value)} placeholder="예: UE5 기본 모션" />
+                <button disabled={!presetName.trim()} onClick={saveExportPreset}>{exportPresets.some(({ name }) => name === presetName.trim()) ? "프리셋 갱신" : "프리셋 저장"}</button>
+              </div>
+              {lastExport && <>
+                <span className="muted mono last-export">{lastExport.filename}</span>
+                <div className="row wrap">
+                  <button disabled={!!busy || (lastExport.format === "fbx" && fbxBlocked)} onClick={() => runExport(lastExport)}>같은 설정으로 다시 저장</button>
+                  <button onClick={() => saveJson(lastExport, `${lastExport.filename}.settings.json`)}>출력 설정 JSON</button>
+                </div>
+              </>}
+            </div>
+          </details>
           {report && (
             <div className="report" role="status">
               <b>저장한 파일 처리 내용</b>
