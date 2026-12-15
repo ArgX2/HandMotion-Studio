@@ -49,6 +49,7 @@ def seed_two(n=120, make=None):
         "outliers": 0,
         "denoise": 0,
         "selected": ["index1", "index2", "index3"],
+        "arm": {"enabled": False},
     }
 
 

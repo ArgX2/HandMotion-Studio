@@ -72,6 +72,7 @@ def scenario(api):
         seed(),
         start=120,
         selected=["index1", "index2", "index3"],
+        arm={"enabled": False},
         rig=info["id"],
         composite={"animation": 0, "insert": 1},
     )

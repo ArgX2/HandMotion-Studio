@@ -80,7 +80,7 @@ const DEFAULTS: Settings = {
   smoothing: 0.2,
   gap: null,
   reference: null,
-  selected: ROLES.filter((r) => r !== "wrist"),
+  selected: [...ROLES],
   swaps: [],
   anyHand: true,
   both: false,
@@ -486,16 +486,12 @@ export function App() {
         ...(s.swaps.length ? { swaps: s.swaps } : {}),
         ...(s.anyHand ? { any_hand: true } : {}),
         ...(withComposite && s.composite && mode !== "numeric" && !s.both ? { composite: s.composite } : {}),
-        ...(armOn
-          ? {
-              arm: {
-                enabled: true,
-                strength: s.arm.strength,
-                ...(s.armForearm != null ? { forearm: s.armForearm } : {}),
-                ...(s.armSkip.length ? { skip: s.armSkip } : {}),
-              },
-            }
-          : {}),
+        arm: {
+          enabled: armOn,
+          strength: s.arm.strength,
+          ...(s.armForearm != null ? { forearm: s.armForearm } : {}),
+          ...(s.armSkip.length ? { skip: s.armSkip } : {}),
+        },
         ...(s.strict ? { strict: true } : {}),
       };
     },
@@ -797,7 +793,7 @@ export function App() {
     ["무보정", { smoothing: 0, outliers: 0, denoise: 0 }],
     ["자연스러운 동작", { smoothing: 0.2, outliers: 0.5, denoise: 0.4 }],
     ["빠른 탭", { smoothing: 0.05, outliers: 0.3, denoise: 0.15 }],
-    ["1인칭 손가락 전용", { smoothing: 0.2, selected: s.selected.filter((r) => r !== "wrist") }],
+    ["1인칭 손가락 전용", { smoothing: 0.2, selected: ROLES.filter((r) => r !== "wrist"), arm: { ...s.arm, enabled: false } }],
   ];
 
   return (
@@ -1107,7 +1103,7 @@ export function App() {
                   const options = (rig?.nodes ?? []).filter((n) => n.id === id || !needle || (n.name + n.path).toLowerCase().includes(needle));
                   return (
                     <tr key={role} ref={(el) => { rowRefs.current[role] = el; }} className={(activeRole === role ? "active " : "") + (err ? "err" : "")} onClick={() => setActiveRole(role)}>
-                      <td>{role !== "wrist" && <input type="checkbox" disabled={isEx} checked={s.selected.includes(role) && !isEx} onChange={() => toggleSel(role)} aria-label={`${roleLabel(role)} 적용`} />}</td>
+                      <td><input type="checkbox" disabled={isEx} checked={s.selected.includes(role) && !isEx} onChange={() => toggleSel(role)} aria-label={`${roleLabel(role)} 적용`} /></td>
                       <td>{roleLabel(role)}</td>
                       <td>
                         {isEx ? <span className="muted">제외됨</span> : (
@@ -1299,9 +1295,9 @@ export function App() {
             <dt>원본 구간</dt><dd>{video ? `프레임 ${s.start}~${s.end} (${duration.toFixed(3)}초)` : "—"}</dd>
             <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
             <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
-            <dt>적용 본</dt><dd>{selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
+            <dt>손 적용 본</dt><dd>손당 {selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
             <dt>손</dt><dd>{s.both ? "양손 (두 손 모두 추적)" : `${s.side === "Right" ? "오른손" : "왼손"}만 · ${s.side === "Right" ? "왼손" : "오른손"}은 기본 자세`}</dd>
-            <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지(손가락만)"}</dd>
+            <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지"}</dd>
             <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
             {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
             {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}

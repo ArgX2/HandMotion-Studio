@@ -128,7 +128,12 @@ def seed(n=240, missing=(), times=None):
 
 
 def test_T01_T08(client, monkeypatch):
-    clip = dict(seed(), start=120, selected=["index1", "index2", "index3"])
+    clip = dict(
+        seed(),
+        start=120,
+        selected=["index1", "index2", "index3"],
+        arm={"enabled": False},
+    )
     for fps in (24, 30, 60):
         clip.update(fps=fps)
         res = client.post("/api/axes", json=clip).json()
@@ -297,10 +302,21 @@ def test_editor_cross_site_origin(client):
     assert client.get("/api/projects").json() == []
 
 
-def test_default_selects_every_finger_bone(client):
-    res = client.post("/api/axes", json=dict(seed(), start=120)).json()
-    roles = set(res["frames"][0]["rotations"])
-    assert len(roles) == 15 and "wrist" not in roles
+def test_default_selects_every_hand_bone_and_the_arm(client):
+    clip = dict(seed(), start=120)
+    res = client.post("/api/axes", json=clip).json()
+    assert set(res["frames"][0]["rotations"]) == set(rig.ROLES)
+    assert res["arm"]["nodes"]
+    response = client.post("/api/glb", json=clip)
+    assert response.status_code == 200, response.text
+    doc, _ = rig.unpack(response.content)
+    tracks = doc["animations"][-1]["channels"]
+    rotation_nodes = {
+        ch["target"]["node"] for ch in tracks if ch["target"]["path"] == "rotation"
+    }
+    assert rotation_nodes == set(res["mapping"].values()) | {
+        n["node"] for n in res["arm"]["nodes"]
+    }
 
 
 def test_bent_finger_roll_ignores_palm_noise():
