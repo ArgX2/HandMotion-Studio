@@ -1144,7 +1144,7 @@ export function App() {
               <div className="error" key={role}><b>{roleLabel(role)}</b>: {translateMapError(msg)}</div>
             ))}
             <p className="muted">본을 직접 교체하면 그 행은 자동으로 잠깁니다. 3D 뷰의 관절 점을 클릭하면 해당 행이 강조됩니다.</p>
-            {rig?.id !== "standard" && rigMeta.arm && (
+            {rigMeta.arm && (
               <div className="armchain">
                 <h4>팔·어깨 구조</h4>
                 <p className="muted">{structureText(rigMeta.structure, rigMeta.arm.some((a) => a.candidates.length > 0))}</p>
@@ -1187,7 +1187,7 @@ export function App() {
                 )}
                 <label>
                   <input type="checkbox" checked={s.arm.enabled} disabled={!armCapable} onChange={(e) => update({ arm: { ...s.arm, enabled: e.target.checked } })} />{" "}
-                  손목 위치를 따라 어깨부터 팔 움직이기 <b className="est">추정</b>
+                  팔을 앞으로 뻗은 자세에서 손목 움직임 따라가기 <b className="est">추정</b>
                 </label>
                 {!armCapable && <p className="warn">⚠ 상완·전완·손목 본이 모두 연결되어야 팔을 움직일 수 있습니다. 지금은 손가락만 출력하고 팔은 정지 자세를 유지합니다.</p>}
                 {s.composite && armCapable && <p className="warn">⚠ 기존 애니메이션과 합성 중에는 팔 추적을 쓰지 않습니다.</p>}
