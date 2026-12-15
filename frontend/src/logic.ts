@@ -567,3 +567,31 @@ export function parseWristOffsets(raw: string | null): Record<string, [number, n
     return {};
   }
 }
+
+export interface HandCorrections {
+  rot: [number, number, number, number] | null;
+  shift: [number, number, number] | null;
+  curl: number;
+}
+
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** 영상별 손 보정(손목 회전·위치, 손가락 구부림)을 읽는다. 깨진 항목은 버리고 나머지는 살린다. */
+export function parseHandCorrections(raw: string | null): Record<string, HandCorrections> {
+  try {
+    const data: unknown = JSON.parse(raw ?? "{}");
+    if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+    const out: Record<string, HandCorrections> = {};
+    for (const [id, v] of Object.entries(data as Record<string, unknown>)) {
+      if (!v || typeof v !== "object") continue;
+      const { rot, shift, curl } = v as Record<string, unknown>;
+      const r = Array.isArray(rot) && rot.length === 4 && rot.every(finite) && rot.some((x) => x !== 0) ? (rot as HandCorrections["rot"]) : null;
+      const s = Array.isArray(shift) && shift.length === 3 && shift.every(finite) && shift.some((x) => x !== 0) ? (shift as HandCorrections["shift"]) : null;
+      const c = finite(curl) ? Math.max(-90, Math.min(90, curl)) : 0;
+      if (r || s || c) out[id] = { rot: r, shift: s, curl: c };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}

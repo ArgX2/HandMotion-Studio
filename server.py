@@ -25,6 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import armrig
 import camera
 import composition
+import fingerfix
 import fbxio
 import follow
 import motion
@@ -551,6 +552,14 @@ class Clip(Span):
     wrist_offset: list[Annotated[float, Field(allow_inf_nan=False)]] | None = Field(
         default=None, min_length=4, max_length=4
     )
+    # Position correction: metres in rig world axes added to the wrist target of the arm IK
+    # (needs arm tracking). At most 1 m so a typo cannot throw the arm across the scene.
+    wrist_shift: list[Annotated[float, Field(allow_inf_nan=False, ge=-1, le=1)]] | None = Field(
+        default=None, min_length=3, max_length=3
+    )
+    # Finger correction: degrees of extra curl for every finger joint together
+    # (positive closes the hand, negative opens it), see fingerfix.py.
+    finger_curl: float = Field(default=0.0, ge=-90, le=90, allow_inf_nan=False)
 
 
 def side_mapping(clip, r, side):
@@ -736,7 +745,27 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None
     fix = None
-    if clip.wrist_offset is not None and side == clip.side and not clip.composite:
+    mine = side == clip.side and not clip.composite  # corrections are for the clip's own hand
+    if mine:
+        curl = fingerfix.build(r, m, side, clip.finger_curl)
+        if curl is not None:
+            held = 0
+            for f in result["frames"]:
+                if not f.get("rotations"):
+                    continue
+                for role in clip.selected:
+                    if role == "wrist" or role not in curl.joints:
+                        continue
+                    rot, was = curl.apply(role, R.from_quat(f["rotations"][role]))
+                    f["rotations"][role] = rot.as_quat().tolist()
+                    f["axes"][role] = rot.as_matrix().T.tolist()
+                    held += was
+            if held:
+                warnings.append(fingerfix.describe(held))
+    shift = None
+    if clip.wrist_shift is not None and mine and any(clip.wrist_shift):
+        shift = np.asarray(clip.wrist_shift, float)
+    if clip.wrist_offset is not None and mine:
         fix = wristfix.build(r, m, clip.wrist_offset)
     if clip.arm.enabled and not clip.composite:
         try:
@@ -754,6 +783,7 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                 warnings,
                 camera.camera_tilt(clip.roll, clip.pitch),
                 fix,
+                shift,
             )
             fix = None  # the arm track already added it under the animated forearm
             if not plan.alignment["aligned"]:
@@ -766,6 +796,8 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
             warnings.append(e.issue.message + " 팔은 정지 자세로 둡니다")
     elif clip.arm.enabled:
         warnings.append("기존 애니메이션 합성 중에는 손목 위치 추적을 쓰지 않습니다")
+    if shift is not None and arm is None:
+        warnings.append("위치 보정은 팔 추적을 켜야 반영됩니다(팔 본이 연결되어 있어야 합니다)")
     if fix is not None:
         held = 0
         for f in result["frames"]:

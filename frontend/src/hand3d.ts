@@ -36,6 +36,27 @@ export function eulerTurn(deg: [number, number, number]): Quat4 | null {
   return [q.x, q.y, q.z, q.w];
 }
 
+/** 보정 회전의 역회전. */
+export function invertTurn(q: Quat4 | null): Quat4 | null {
+  if (!q) return null;
+  const r = new THREE.Quaternion(...q).normalize().invert();
+  return [r.x, r.y, r.z, r.w];
+}
+
+/** 이미 화면에 반영된 보정(applied) 위에 더 얹어야 하는 회전: current = pending * applied. 없으면 null. */
+export function pendingTurn(current: Quat4 | null, applied: Quat4 | null): Quat4 | null {
+  const q = composeTurn(current ?? [0, 0, 0, 1], invertTurn(applied));
+  return turnDegrees(q) < 1e-6 ? null : q;
+}
+
+export type Vec3 = [number, number, number];
+
+/** 위치 보정(미터)을 더한다. 모두 0이면 null. */
+export function addShift(a: Vec3 | null, b: Vec3): Vec3 | null {
+  const s: Vec3 = [(a?.[0] ?? 0) + b[0], (a?.[1] ?? 0) + b[1], (a?.[2] ?? 0) + b[2]];
+  return s.every((v) => Math.abs(v) < 1e-9) ? null : s;
+}
+
 /** 보정 회전의 크기(도). 없으면 0. */
 export function turnDegrees(q: Quat4 | null): number {
   if (!q) return 0;
@@ -194,6 +215,12 @@ export class Hand3D {
   onWristTurn: (turn: Quat4) => void = () => {};
   /** 기즈모 드래그가 시작될 때(재생 중이면 멈추게 하려고) 호출된다. */
   onWristDragStart: () => void = () => {};
+  /** 이동 기즈모로 옮긴 만큼(월드 축, 미터)이 확정될 때 호출된다. */
+  onWristShift: (delta: Vec3) => void = () => {};
+  private gizmoMode: "rotate" | "translate" = "rotate";
+  private dragFrom = new THREE.Vector3();
+  /** 서버 결과가 아직 반영하지 못한 손목 보정: 새 결과가 올 때까지 화면이 보정 전 포즈로 돌아가지 않게 얹어 둔다. */
+  private pending: { node: number; q: THREE.Quaternion } | null = null;
   private gizmo: TransformControls | null = null;
   private gizmoProxy = new THREE.Object3D();
   private gizmoWrist: number | null = null;
@@ -746,16 +773,20 @@ export class Hand3D {
   private driven = new Set<number>();
 
   /** 손목 회전 기즈모를 켜거나(손목 본 노드 번호) 끈다(null). 회전은 월드 축이다. */
-  setWristGizmo(wristId: number | null) {
+  setWristGizmo(wristId: number | null, mode: "rotate" | "translate" = "rotate") {
     const o = wristId == null ? null : this.objs.get(wristId);
     if (!o) {
       this.removeGizmo();
       return;
     }
     this.gizmoWrist = wristId;
-    if (this.gizmo) return;
+    this.gizmoMode = mode;
+    if (this.gizmo) {
+      this.gizmo.setMode(mode);
+      return;
+    }
     const g = new TransformControls(this.camera, this.renderer.domElement);
-    g.setMode("rotate");
+    g.setMode(this.gizmoMode);
     g.setSpace("world");
     g.setSize(0.9);
     this.scene.add(this.gizmoProxy, g.getHelper());
@@ -767,25 +798,41 @@ export class Hand3D {
       if (on && wrist) {
         this.dragging = true;
         this.onWristDragStart();
+        this.dragFrom.copy(this.gizmoProxy.position);
         this.dragBase = { local: wrist.quaternion.clone(), parent: wrist.parent ? wrist.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion() };
       } else if (!on && this.dragging) {
         this.dragging = false;
         const q = this.gizmoProxy.quaternion;
         this.dragBase = null;
-        if (Math.abs(q.w) < 1 - 1e-9) this.onWristTurn([q.x, q.y, q.z, q.w]);
+        if (this.gizmoMode === "translate") {
+          const d = this.gizmoProxy.position.clone().sub(this.dragFrom);
+          if (d.length() > 1e-6) this.onWristShift([d.x, d.y, d.z]);
+        } else if (Math.abs(q.w) < 1 - 1e-9) this.onWristTurn([q.x, q.y, q.z, q.w]);
         this.gizmoProxy.quaternion.identity();
       }
     });
     g.addEventListener("objectChange", () => {
       const wrist = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
       const base = this.dragBase;
-      if (!wrist || !base) return;
+      if (!wrist || !base || this.gizmoMode !== "rotate") return;
       // 월드 회전 q 를 부모 기준 로컬 회전으로 바꿔 지금 보이는 손목에 바로 보여 준다(한계는 확정 후 서버가 적용).
       const q = this.gizmoProxy.quaternion;
       wrist.quaternion.copy(base.parent.clone().invert().multiply(q).multiply(base.parent).multiply(base.local));
       this.refreshGeometry();
     });
     this.gizmo = g;
+  }
+
+  /** 월드 축 회전을 본의 현재 자세 위에 얹는다(부모의 현재 회전 기준으로 로컬 값을 바꾼다). */
+  private addWorldTurn(o: THREE.Object3D, turn: THREE.Quaternion) {
+    o.parent?.updateWorldMatrix(true, false);
+    const parent = o.parent ? o.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
+    o.quaternion.copy(parent.clone().invert().multiply(turn).multiply(parent).multiply(o.quaternion));
+  }
+
+  /** 서버가 아직 반영하지 못한 손목 보정(월드 축 회전)을 화면에 임시로 얹는다. 없으면 null. */
+  setPendingWristTurn(node: number | null, turn: Quat4 | null) {
+    this.pending = node != null && turn ? { node, q: new THREE.Quaternion(...turn).normalize() } : null;
   }
 
   private followGizmo() {
@@ -836,6 +883,7 @@ export class Hand3D {
         if (o && q.length === 4) {
           o.quaternion.set(q[0], q[1], q[2], q[3]);
           this.driven.add(mapping[role]);
+          if (role === "wrist" && this.pending?.node === mapping[role]) this.addWorldTurn(o, this.pending.q);
         }
       }
   }

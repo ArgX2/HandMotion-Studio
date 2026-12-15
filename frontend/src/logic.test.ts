@@ -3,6 +3,7 @@ import type { RawFrame, Hand } from "./api";
 import {
   followSingleHand,
   parseWristOffsets,
+  parseHandCorrections,
   detectedSides,
   analyzeGaps,
   setRangeEdge,
@@ -408,5 +409,26 @@ describe("parseWristOffsets", () => {
   });
   it("저장값이 없거나 JSON이 아니거나 배열이면 빈 객체", () => {
     for (const raw of [null, "", "not json", "[1,2,3,4]", "5", "null"]) expect(parseWristOffsets(raw)).toEqual({});
+  });
+});
+
+describe("parseHandCorrections", () => {
+  it("영상별 손목 회전·위치·손가락 구부림을 읽는다", () => {
+    expect(parseHandCorrections('{"a":{"rot":[0,0.1,0,0.99],"shift":[0.01,0,0],"curl":20}}')).toEqual({
+      a: { rot: [0, 0.1, 0, 0.99], shift: [0.01, 0, 0], curl: 20 },
+    });
+  });
+  it("일부만 있어도 되고, 아무 보정도 없는 항목은 버린다", () => {
+    expect(parseHandCorrections('{"a":{"curl":-15},"b":{"rot":null,"shift":null,"curl":0},"c":{}}')).toEqual({
+      a: { rot: null, shift: null, curl: -15 },
+    });
+  });
+  it("깨진 값은 버리고 구부림은 ±90도로 제한한다", () => {
+    expect(parseHandCorrections('{"a":{"rot":[1,2,3],"shift":["x",0,0],"curl":500},"b":5,"c":null}')).toEqual({
+      a: { rot: null, shift: null, curl: 90 },
+    });
+  });
+  it("저장값이 없거나 JSON이 아니면 빈 객체", () => {
+    for (const raw of [null, "", "not json", "[1]", "5"]) expect(parseHandCorrections(raw)).toEqual({});
   });
 });

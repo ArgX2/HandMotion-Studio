@@ -136,6 +136,10 @@ export interface Clip {
   mirror?: "auto" | "off" | "on";
   /** 손목 보정 회전 [x,y,z,w]: 월드 축 기준으로 추적된 손목 회전 위에 곱한다 */
   wrist_offset?: [number, number, number, number];
+  /** 손목 위치 보정(미터, 월드 축): 팔 IK 의 손목 목표에 더한다. 팔 추적이 켜져 있어야 반영 */
+  wrist_shift?: [number, number, number];
+  /** 손가락 구부림 보정(도): 모든 손가락 관절에 함께 더한다(양수=쥐기, 음수=펴기) */
+  finger_curl?: number;
   arm?: ArmOptions;
   strict?: boolean;
   fbx_preset?: FbxPreset;

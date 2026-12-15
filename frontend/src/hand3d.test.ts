@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PerspectiveCamera, Quaternion, Vector3 } from "three";
-import { FOV_MAX, FOV_MIN, cameraLimits, composeTurn, eulerTurn, firstPersonBasis, inferEye, turnDegrees, turnEuler, verticalFov } from "./hand3d";
+import { FOV_MAX, FOV_MIN, cameraLimits, addShift, composeTurn, eulerTurn, firstPersonBasis, inferEye, pendingTurn, turnDegrees, turnEuler, verticalFov } from "./hand3d";
 
 describe("cameraLimits", () => {
   // 0.01배, 1배, 100배 리그: 줌아웃 한계 안에서 항상 far 클리핑 안쪽이어야 한다.
@@ -123,5 +123,31 @@ describe("손목 보정 X·Y·Z 각도", () => {
   it("기즈모로 돌린 회전도 X·Y·Z 로 읽을 수 있다", () => {
     const q = composeTurn(eulerTurn([0, 20, 0])!, eulerTurn([0, 15, 0]));
     expect(turnEuler(q)[1]).toBeCloseTo(35);
+  });
+});
+
+describe("서버 결과가 못 따라온 보정(pendingTurn)", () => {
+  it("화면 결과가 이미 같은 보정이면 얹을 것이 없다", () => {
+    const q = eulerTurn([0, 30, 0]);
+    expect(pendingTurn(q, q)).toBeNull();
+    expect(pendingTurn(null, null)).toBeNull();
+  });
+  it("보정이 없던 결과 위에는 보정 전체를 얹는다", () => {
+    const q = eulerTurn([0, 30, 0]);
+    expect(turnEuler(pendingTurn(q, null))[1]).toBeCloseTo(30);
+  });
+  it("30도 반영된 결과 위에서 50도가 되려면 20도를 더 얹는다", () => {
+    expect(turnEuler(pendingTurn(eulerTurn([0, 50, 0]), eulerTurn([0, 30, 0])))[1]).toBeCloseTo(20);
+  });
+  it("보정을 지웠으면 반영된 만큼을 되돌린다", () => {
+    expect(turnEuler(pendingTurn(null, eulerTurn([0, 30, 0])))[1]).toBeCloseTo(-30);
+  });
+});
+
+describe("손목 위치 보정(addShift)", () => {
+  it("더하고, 모두 0이면 보정 없음", () => {
+    expect(addShift(null, [0.01, 0, -0.02])).toEqual([0.01, 0, -0.02]);
+    expect(addShift([0.01, 0, 0], [0.02, 0.01, 0])).toEqual([0.03, 0.01, 0]);
+    expect(addShift([0.01, 0, 0], [-0.01, 0, 0])).toBeNull();
   });
 });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import type { ArmResult, AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
-import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, composeTurn, eulerTurn, turnDegrees, turnEuler, type Quat4 } from "./hand3d";
+import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn, pendingTurn, turnEuler, type Quat4, type Vec3 } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import type { Swaps } from "./logic";
@@ -44,6 +44,8 @@ import {
   droppedByHand,
   poseNotice,
   parseWristOffsets,
+  parseHandCorrections,
+  type HandCorrections,
   DEFAULT_GAP_LIMIT_MS,
 } from "./logic";
 
@@ -78,6 +80,10 @@ interface Settings {
   mirror: "auto" | "off" | "on";
   /** 기즈모로 돌린 손목 보정: 추적된 손목 회전 위에 월드 축으로 더하는 쿼터니언(x,y,z,w). */
   wristOffset: Quat4 | null;
+  /** 손목 위치 보정(미터, 월드 축): 팔 IK 의 손목 목표에 더한다. 팔 추적이 켜져 있어야 반영된다. */
+  wristShift: Vec3 | null;
+  /** 손가락 구부림 보정(도): 모든 손가락 관절에 함께 더한다. 양수는 쥐는 쪽, 음수는 펴는 쪽. */
+  fingerCurl: number;
 }
 const DEFAULTS: Settings = {
   start: 0,
@@ -104,6 +110,8 @@ const DEFAULTS: Settings = {
   view: "first_person",
   mirror: "auto",
   wristOffset: null,
+  wristShift: null,
+  fingerCurl: 0,
 };
 type Mode = "numeric" | "standard" | "mannequin" | "custom";
 type TrackAttempt = { video: VideoMeta; start: number; end: number; backend: api.Backend; adoptSide: boolean; job?: JobInfo };
@@ -111,19 +119,25 @@ type ExportSnapshot = { clip: api.Clip; format: "glb" | "fbx"; filename: string 
 type ExportPreset = { name: string; settings: Pick<Settings, "fps" | "fbxPreset" | "smoothing" | "denoise" | "outliers" | "gap" | "gapLimit" | "strict" | "arm"> };
 const EXPORT_PRESET_KEY = "handmotion.export-presets.v1";
 const LAST_EXPORT_KEY = "handmotion.last-export.v1";
-const WRIST_OFFSET_KEY = "handmotion.wrist-offsets.v1";
+const WRIST_OFFSET_KEY = "handmotion.wrist-offsets.v1"; // 예전 형식(손목 회전만). 읽기만 한다.
+const HAND_CORRECTION_KEY = "handmotion.hand-corrections.v1";
 
-/** 영상마다 기즈모로 정한 손목 보정을 기억해 두었다가, 같은 영상을 다시 열면 그대로 반영한다. */
-function loadWristOffsets(): Record<string, Quat4> {
-  try { return parseWristOffsets(localStorage.getItem(WRIST_OFFSET_KEY)); } catch { return {}; }
+/** 영상마다 정한 손 보정(손목 회전·위치, 손가락 구부림)을 기억해 두었다가, 같은 영상을 다시 열면 그대로 반영한다. */
+function loadHandCorrections(): Record<string, HandCorrections> {
+  try {
+    const legacy = Object.fromEntries(
+      Object.entries(parseWristOffsets(localStorage.getItem(WRIST_OFFSET_KEY))).map(([id, rot]) => [id, { rot, shift: null, curl: 0 } as HandCorrections]),
+    );
+    return { ...legacy, ...parseHandCorrections(localStorage.getItem(HAND_CORRECTION_KEY)) };
+  } catch { return {}; }
 }
 
-function storeWristOffset(videoId: string, offset: Quat4 | null) {
+function storeHandCorrections(videoId: string, c: HandCorrections) {
   try {
-    const all = loadWristOffsets();
-    if (offset) all[videoId] = offset;
+    const all = loadHandCorrections();
+    if (c.rot || c.shift || c.curl) all[videoId] = c;
     else delete all[videoId];
-    localStorage.setItem(WRIST_OFFSET_KEY, JSON.stringify(all));
+    localStorage.setItem(HAND_CORRECTION_KEY, JSON.stringify(all));
   } catch { /* 저장이 막혀도 이번 작업에서는 그대로 쓸 수 있다. */ }
 }
 
@@ -252,6 +266,9 @@ export function App() {
   const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true, meshOpacity: 1 });
   const [fixedCam, setFixedCam] = useState(true);
   const [gizmoOn, setGizmoOn] = useState(false);
+  const [gizmoMode, setGizmoMode] = useState<"rotate" | "translate">("rotate");
+  /** 지금 화면에 보이는 계산 결과(axes)에 들어 있는 손목 보정. 아직 못 따라온 만큼을 화면에 임시로 얹는 데 쓴다. */
+  const [axesOffset, setAxesOffset] = useState<Quat4 | null>(null);
   const [fov, setFov] = useState(FOV_DEFAULT);
   const [only3d, setOnly3d] = useState(false);
   const [showInput, setShowInput] = useState(true);
@@ -340,7 +357,9 @@ export function App() {
         arm: s.arm,
         armForearm: s.armForearm,
         armSkip: s.armSkip,
-        wristOffset: loadWristOffsets()[v.id] ?? null,
+        wristOffset: loadHandCorrections()[v.id]?.rot ?? null,
+        wristShift: loadHandCorrections()[v.id]?.shift ?? null,
+        fingerCurl: loadHandCorrections()[v.id]?.curl ?? 0,
         end: Math.min(v.times.length - 1, Math.round(v.fps * 2) - 1),
       },
     );
@@ -573,17 +592,20 @@ export function App() {
   useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
   const offsetRef = useRef<Quat4 | null>(null);
   offsetRef.current = s.wristOffset ?? null;
+  const shiftRef = useRef<Vec3 | null>(null);
+  shiftRef.current = s.wristShift ?? null;
   useEffect(() => {
     if (!viewer.current) return;
     viewer.current.onWristTurn = (turn) => update({ wristOffset: composeTurn(turn, offsetRef.current) });
+    viewer.current.onWristShift = (d) => update({ wristShift: addShift(shiftRef.current, d) });
     viewer.current.onWristDragStart = () => { // 재생 중에 돌리면 프레임이 바뀌며 돌린 모양이 사라지므로 멈춘다
       videoEl.current?.pause();
       setPlaying(false);
     };
   }, [viewerReady, update]);
   useEffect(() => {
-    if (video) storeWristOffset(video.id, s.wristOffset ?? null);
-  }, [video, s.wristOffset]);
+    if (video) storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0 });
+  }, [video, s.wristOffset, s.wristShift, s.fingerCurl]);
   useEffect(
     () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity }),
     [layers.mesh, layers.joints, layers.grid, layers.meshOpacity, rig],
@@ -627,10 +649,13 @@ export function App() {
         ...(s.strict ? { strict: true } : {}),
         view: s.view ?? "first_person",
         ...((s.mirror ?? "auto") !== "auto" ? { mirror: s.mirror } : {}),
-        ...(s.wristOffset ? { wrist_offset: s.wristOffset } : {}),
+        // 손으로 정한 보정은 "원본(무보정)" 비교용 계산에는 넣지 않는다.
+        ...(tuned && s.wristOffset ? { wrist_offset: s.wristOffset } : {}),
+        ...(tuned && s.wristShift ? { wrist_shift: s.wristShift } : {}),
+        ...(tuned && s.fingerCurl ? { finger_curl: s.fingerCurl } : {}),
       };
     },
-    [video, rig, s.view, s.mirror, s.wristOffset, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
+    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -645,9 +670,11 @@ export function App() {
     let live = true;
     const id = setTimeout(async () => {
       try {
-        const a = await api.computeAxes(clipBody(s.smoothing, s.gap)!);
+        const body = clipBody(s.smoothing, s.gap)!;
+        const a = await api.computeAxes(body);
         if (!live) return;
         setAxes(a);
+        setAxesOffset((body.wrist_offset as Quat4 | undefined) ?? null);
         setAxesError(null);
         setAxesPending(false);
         const raw = await api.computeAxes(clipBody(0, null, false, false)!).catch(() => null);
@@ -719,15 +746,20 @@ export function App() {
   // 손목 회전 기즈모: 추적 결과가 있고 손목이 출력에 포함될 때만, 기존 애니메이션 합성 중에는 쓰지 않는다.
   const gizmoWrist = gizmoOn && !!shown && !comp && selected.includes("wrist") && !s.both ? (effMapping.wrist ?? null) : null;
   useEffect(() => {
-    void rigReady.current.then(() => viewer.current?.setWristGizmo(gizmoWrist));
-  }, [gizmoWrist, rig]);
+    void rigReady.current.then(() => viewer.current?.setWristGizmo(gizmoWrist, gizmoMode));
+  }, [gizmoWrist, gizmoMode, rig]);
+  // 서버 계산이 끝나기 전에도 방금 돌린 손목 보정이 화면에서 되돌아가지 않게, 결과에 아직 없는 만큼을 얹어 둔다.
+  const pendingRot = shown && shown === axes ? pendingTurn(s.wristOffset ?? null, axesOffset) : null;
+  const pendingKey = pendingRot ? pendingRot.map((v) => v.toFixed(6)).join() : "";
   useEffect(() => {
     void rigReady.current.then(() => {
+      viewer.current?.setPendingWristTurn(effMapping.wrist ?? null, pendingRot);
       if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
       else if (poseInfo.has) viewer.current?.setPoses(poseList);
       else viewer.current?.resetPose();
     });
-  }, [poseInfo, poseList, rig, comp, compTime]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, effMapping.wrist]);
 
   // ---------- 재생 ----------
   useEffect(() => {
@@ -1237,31 +1269,6 @@ export function App() {
           </label>}
           <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
           <span className="sep" />
-          <label title="3D 화면의 손목에 회전 기즈모를 표시합니다. 돌린 만큼이 추적된 손목 회전 위에 클립 전체 보정으로 더해지며, 사람 손목이 꺾일 수 있는 범위까지만 적용됩니다.">
-            <input type="checkbox" checked={gizmoOn} disabled={!shown || !!comp || s.both || !selected.includes("wrist")} onChange={(e) => setGizmoOn(e.target.checked)} /> 손목 회전 보정
-          </label>
-          {!!s.wristOffset && <>
-            <span className="muted" data-testid="wrist-offset" title="이 영상에 저장되어 다시 열어도 그대로 반영됩니다. 월드 축 기준 X·Y·Z 회전(도)이며, 숫자를 입력하고 Enter를 누르면 적용됩니다.">보정 {Math.round(turnDegrees(s.wristOffset))}°</span>
-            {(["X", "Y", "Z"] as const).map((axis, i) => {
-              const euler = turnEuler(s.wristOffset);
-              const commit = (el: HTMLInputElement) => {
-                const v = el.valueAsNumber;
-                if (!Number.isFinite(v)) { el.value = euler[i].toFixed(1); return; }
-                const next: [number, number, number] = [...euler];
-                next[i] = Math.max(-180, Math.min(180, v));
-                update({ wristOffset: eulerTurn(next) });
-              };
-              return (
-                <label key={axis} className="axis-input">{axis}
-                  <input type="number" step={1} min={-180} max={180} key={euler.map((v) => v.toFixed(1)).join()} defaultValue={euler[i].toFixed(1)} aria-label={`손목 보정 ${axis}축 각도(도)`}
-                    style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />°
-                </label>
-              );
-            })}
-            {!!shown?.warnings?.some((w) => w.includes("가동 범위")) && <span className="warn" title="사람 손목이 꺾일 수 있는 범위를 넘는 부분은 제한하고 적용했습니다">⚠ 일부 프레임은 가동 범위로 제한</span>}
-            <button type="button" onClick={() => update({ wristOffset: null })}>보정 초기화</button>
-          </>}
-          <span className="sep" />
           <div className="seg">
             <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
             <button className={fixedCam ? "on" : ""} title="눈 높이에서 몸 정면을 봅니다. 이미 머리 시점이면 시점을 처음으로 되돌립니다. 마우스를 쓰면 자유 카메라로 바뀝니다." onClick={() => { setFixedCam(true); viewer.current?.setCameraMode(true, true); }}>머리 시점</button>
@@ -1280,6 +1287,62 @@ export function App() {
             <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정본</button>
             <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!rawAxes}>원본(무보정)</button>
           </div>
+        </div>
+        <div className="toolbar" data-testid="hand-correction">
+          <b>손 보정</b>
+          <label title="3D 화면의 손목에 기즈모를 표시합니다. 돌리거나 옮긴 만큼이 추적된 모션 위에 클립 전체 보정으로 더해집니다. 회전은 사람 손목이 꺾일 수 있는 범위까지만 적용됩니다.">
+            <input type="checkbox" checked={gizmoOn} disabled={!shown || !!comp || s.both || !selected.includes("wrist")} onChange={(e) => setGizmoOn(e.target.checked)} /> 기즈모
+          </label>
+          <div className="seg" title="기즈모 종류">
+            <button type="button" className={gizmoMode === "rotate" ? "on" : ""} onClick={() => setGizmoMode("rotate")}>회전</button>
+            <button type="button" className={gizmoMode === "translate" ? "on" : ""} disabled={!armOn} title={armOn ? "손목 위치를 옮깁니다(팔이 따라옵니다)" : "위치 보정은 팔 추적을 켜야 반영됩니다"} onClick={() => setGizmoMode("translate")}>이동</button>
+          </div>
+          <span className="sep" />
+          <span className="muted" data-testid="wrist-offset" title="월드 축 기준 X·Y·Z 회전(도). 숫자를 입력하고 Enter를 누르면 적용됩니다.">손목 회전</span>
+          {(["X", "Y", "Z"] as const).map((axis, i) => {
+            const euler = turnEuler(s.wristOffset);
+            const commit = (el: HTMLInputElement) => {
+              const v = el.valueAsNumber;
+              if (!Number.isFinite(v)) { el.value = euler[i].toFixed(1); return; }
+              const next: [number, number, number] = [...euler];
+              next[i] = Math.max(-180, Math.min(180, v));
+              update({ wristOffset: eulerTurn(next) });
+            };
+            return (
+              <label key={axis} className="axis-input">{axis}
+                <input type="number" step={1} min={-180} max={180} key={euler.map((v) => v.toFixed(1)).join()} defaultValue={euler[i].toFixed(1)} aria-label={`손목 보정 ${axis}축 각도(도)`}
+                  style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />°
+              </label>
+            );
+          })}
+          <span className="sep" />
+          <span className="muted" data-testid="wrist-shift" title="월드 축 기준 손목 위치 이동(cm). 팔 IK 의 손목 목표에 더해지며 팔이 닿는 범위까지만 따라갑니다. 숫자를 입력하고 Enter를 누르면 적용됩니다.">손목 위치</span>
+          {(["X", "Y", "Z"] as const).map((axis, i) => {
+            const cm = (s.wristShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
+            const commit = (el: HTMLInputElement) => {
+              const v = el.valueAsNumber;
+              if (!Number.isFinite(v)) { el.value = cm[i].toFixed(1); return; }
+              const next: Vec3 = [cm[0] / 100, cm[1] / 100, cm[2] / 100];
+              next[i] = Math.max(-100, Math.min(100, v)) / 100;
+              update({ wristShift: next.every((x) => x === 0) ? null : next });
+            };
+            return (
+              <label key={axis} className="axis-input">{axis}
+                <input type="number" step={0.5} min={-100} max={100} disabled={!armOn} key={cm.map((v) => v.toFixed(1)).join()} defaultValue={cm[i].toFixed(1)} aria-label={`손목 위치 ${axis}축 이동(cm)`}
+                  style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />cm
+              </label>
+            );
+          })}
+          <span className="sep" />
+          <label title="모든 손가락 관절을 한꺼번에 더 구부리거나(+) 폅니다(−). 관절마다 사람 손가락이 구부러질 수 있는 범위까지만 적용됩니다.">손가락 구부림 {s.fingerCurl > 0 ? "+" : ""}{s.fingerCurl}°
+            <input type="range" min={-90} max={90} step={1} value={s.fingerCurl ?? 0} disabled={!shown || !!comp || s.both} aria-label="손가락 구부림 보정(도)" onChange={(e) => update({ fingerCurl: +e.target.value }, "curl")} />
+          </label>
+          <span className="sep" />
+          {(!!s.wristOffset || !!s.wristShift || !!s.fingerCurl) && <button type="button" onClick={() => update({ wristOffset: null, wristShift: null, fingerCurl: 0 })}>보정 모두 초기화</button>}
+          {axesPending && (!!s.wristOffset || !!s.wristShift || !!s.fingerCurl) && <span className="muted" role="status">보정 반영 중…</span>}
+          {!!s.wristShift && !armOn && <span className="warn">⚠ 위치 보정은 팔 추적을 켜야 반영됩니다</span>}
+          {!!shown?.warnings?.some((w) => w.includes("가동 범위")) && <span className="warn" title="사람이 꺾을 수 있는 범위를 넘는 부분은 제한하고 적용했습니다">⚠ 일부는 가동 범위로 제한</span>}
+          <span className="muted" title="이 영상에 저장되어 다시 열어도 그대로 반영됩니다">영상별로 기억</span>
         </div>
         <div className={only3d ? "stage only-3d" : "stage"}>
           <div className="pane video-pane">

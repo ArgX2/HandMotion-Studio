@@ -352,12 +352,14 @@ class ArmPlan:
             )
         return parent
 
-    def hold_world_orientation(self, rotation, arm_rotations):
+    def hold_world_orientation(self, rotation, arm_rotations, parent=None):
         """Re-express a wrist rotation given under the rest parent so it keeps the same
         world orientation under the animated parent (the forearm swings, the hand does not
         follow it unless the video says so)."""
         rest_parent = R.from_matrix(self.wrist_parent_rotation)
-        return self.parent_world(arm_rotations).inv() * rest_parent * rotation
+        if parent is None:
+            parent = self.parent_world(arm_rotations)
+        return parent.inv() * rest_parent * rotation
 
     def first_person_wrist(self, rotation, arm_rotations):
         parent = self.parent_world(arm_rotations)
@@ -551,7 +553,7 @@ def smooth(values, times, amount):
     return out
 
 
-def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None):
+def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None):
     """Per output sample arm transforms.
 
     rows: source rows with time and optional position (video metres). A row with
@@ -561,6 +563,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     gap: "hold", "rest" or None (missing samples then stay None).
     tilt: 3x3 camera roll/pitch that also turns the estimated hand motion, or None.
     wrist_fix: wristfix.WristFix adding the player's wrist correction under the IK arm.
+    shift: world offset (metres) added to every wrist target: the player's position correction.
     """
     absolute = any(row.get("absolute") for row in rows)
     plan.share = options.shoulder
@@ -624,6 +627,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         target, anchor, pole = plan.w + p, None, None
         if options.first_person and options.strength:
             target, anchor, pole = plan.first_person_target(p)
+        if shift is not None:
+            target = target + shift
         wrist = (frame_.get("rotations") or {}).get("wrist")
         rotation = None if wrist is None else R.from_quat(wrist)
         direction = None
@@ -644,10 +649,11 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             target, direction, options.strength, anchor=anchor, pole=pole
         )
         if rotation is not None:
+            parent = plan.parent_world(q)  # once per frame: used by the hold and by the player's correction
             if absolute:
                 # Observed orientation: independent of where the forearm swung. The
                 # first-person downward limit is skipped, it would rewrite real data.
-                rotation = plan.hold_world_orientation(rotation, q)
+                rotation = plan.hold_world_orientation(rotation, q, parent)
             else:
                 if combine_wrist:
                     rotation = (
@@ -656,7 +662,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 if pole is not None:
                     rotation = plan.first_person_wrist(rotation, q)
             if wrist_fix is not None:
-                rotation, held = wrist_fix.apply(rotation, plan.parent_world(q))
+                rotation, held = wrist_fix.apply(rotation, parent)
                 fix_held += held
             q_wrist = rotation.as_quat()
             if np.dot(q_wrist, wrist if last_wrist is None else last_wrist) < 0:
