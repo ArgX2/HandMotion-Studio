@@ -35,7 +35,10 @@ DELTOID_LIMIT = math.radians(25)
 SWING_LIMIT = math.radians(150)
 WRIST_LIMIT = math.radians(75)
 POLE_ADJUST_LIMIT = math.radians(45)
-CLAVICLE_ASSIST = 0.15  # small axial share of large elbow swivels
+CLAVICLE_ASSIST = 0.24
+WRIST_TRAVEL = 0.045  # metres, maximum displacement from the reached IK tip
+SHOULDER_ASSIST = math.radians(8)
+ASSIST_SPEED = 0.18  # m/s, change of the requested wrist displacement
 ROLE_OF_BRANCH = "handroot"
 
 
@@ -409,6 +412,7 @@ class ArmPlan:
         history=None,
         time=0.0,
         pose=None,
+        reach_only=False,
     ):
         """Local transforms for a wrist target in rig world space.
 
@@ -459,6 +463,8 @@ class ArmPlan:
         if dist > hi or dist < lo:
             dist, limited = min(max(dist, lo), hi), True
         t = a + u1 * dist
+        if reach_only:
+            return None, None, t, limited
         swing = arc(self.axes0, u1)
         p1 = swing @ self.pole
         n1 = swing @ self.normal0
@@ -544,6 +550,97 @@ class ArmPlan:
             out[b] = R.from_matrix(rigmod.orientation(mpar).T @ rot).as_quat()
         return out, translation
 
+    def swing_assist(self, pose, turn, previous, dt):
+        """Change the reach ray and elbow flexion within a small wrist sphere.
+
+        In the elbow plane, changing reach length changes the angle between
+        forearm and reach ray. Perpendicular travel tilts the ray itself.
+        Use both instead of trying to express every swing as pronation.
+        """
+        a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
+        u, f = unit(t - a), unit(t - e)
+        d = np.linalg.norm(t - a)
+        pole = e - a - u * ((e - a) @ u)
+        height = np.linalg.norm(pole)
+        if height < 1e-8:
+            return a, t, R.identity(), R.identity(), np.zeros(3)
+        pole /= height
+        normal = np.cross(u, pole)
+        # First-order direction of the requested bend, excluding axial roll.
+        rv = turn.as_rotvec()
+        lateral = np.cross(rv, f)
+        amount = np.linalg.norm(lateral)
+        weight = min(1, amount / math.radians(60))
+        budget = min(WRIST_TRAVEL, 0.14 * (self.l1 + self.l2)) * weight
+        # Choose the most useful bend plane before taking the derivative.
+        # d(forearm direction)/d(reach) has a radial term from the cosine
+        # rule and two tangential terms from transporting the bend plane.
+        goal = turn.apply(f)
+        swivel = math.atan2(-goal @ normal, -goal @ pole)
+        cap = math.radians(wristfix.SWIVEL_LIMIT)
+        swivel = np.clip(swivel, -cap, cap)
+        plane = R.from_rotvec(u * swivel).apply(pole)
+        cosine, sine = f @ u, height / self.l2
+        radial = min(4, (d - self.l2 * cosine) / height)
+        gradient = cosine * (goal - u * (goal @ u)) + sine * plane * (goal @ u)
+        gradient += u * radial * ((sine * u + cosine * plane) @ goal)
+        direction = gradient / max(1e-8, np.linalg.norm(gradient))
+        offset = budget * direction
+        if previous is not None:
+            change = offset - previous
+            offset = previous + change * min(1, ASSIST_SPEED * dt / max(np.linalg.norm(change), 1e-9))
+        rotation = np.zeros(3)
+        if "clavicle" in self.order and self.share:
+            n = self.ids["clavicle"]
+            axis = a - pose["pos"][n]
+            if np.linalg.norm(axis) > 1e-9:
+                axis = unit(axis)
+                # Move the socket opposite the hand to increase the leverage.
+                rotation = np.cross(offset, axis) * (SHOULDER_ASSIST / WRIST_TRAVEL)
+                room = max(0, CLAVICLE_LIMIT - R.from_matrix(pose["delta"][n]).magnitude())
+                rotation *= min(1, self.share / 0.35, room / max(np.linalg.norm(rotation), 1e-9))
+        origin = pose["pos"][self.ids["clavicle"]] if "clavicle" in self.order else a
+
+        def project(scale):
+            shoulder = R.from_rotvec(rotation * scale)
+            socket = origin + shoulder.apply(a - origin)
+            ray = t + offset * scale - socket
+            distance = np.linalg.norm(ray)
+            length = max(distance, self.reach_min)
+            # Ease the extra extension before the straight-arm singularity.
+            start = max(d, 0.95 * self.reach_max)
+            if length > start:
+                room = self.reach_max - start
+                length = start + room * math.tanh((length - start) / max(room, 1e-9))
+            direction = ray / distance if distance > 1e-9 else u
+            v = limited_arc(self.axes0, direction, SWING_LIMIT) @ self.axes0
+            return shoulder, socket, v, length, socket + v * length
+
+        shoulder, socket, v, length, tip = project(1)
+        if np.linalg.norm(tip - t) > WRIST_TRAVEL + 1e-10:
+            # Back off continuously when a joint cap would push the hand
+            # outside its allowed travel. Zero is the original solved pose.
+            lo, hi = 0.0, 1.0
+            for _ in range(10):
+                mid = (lo + hi) / 2
+                if np.linalg.norm(project(mid)[-1] - t) <= WRIST_TRAVEL:
+                    lo = mid
+                else:
+                    hi = mid
+            shoulder, socket, v, length, tip = project(lo)
+            offset *= lo
+        if "clavicle" in self.order and self.share:
+            for role in self.order[:self.order.index("upperarm")]:
+                node = self.ids[role]
+                pose["delta"][node] = shoulder.as_matrix() @ pose["delta"][node]
+        transport = R.from_matrix(arc(u, v))
+        along = (self.l1**2 - self.l2**2 + length**2) / (2 * length)
+        h = math.sqrt(max(0, self.l1**2 - along**2))
+        new_upper = v * along + transport.apply(pole) * h
+        upper = R.from_matrix(arc(transport.apply(unit(e-a)), unit(new_upper))) * transport
+        fore = R.from_matrix(arc(transport.apply(f), unit(v * length - new_upper))) * transport
+        return socket, tip, upper, fore, offset
+
     def share_correction(self, fix, pose, rotation, parent, previous, dt):
         a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
         delta = pose["delta"]
@@ -554,17 +651,20 @@ class ArmPlan:
             virtual = R.from_matrix(delta[fore]) * parent
             rotation = virtual.inv() * parent * rotation
             parent = virtual
+        socket, tip, upper, fore_turn, offset = self.swing_assist(
+            pose, fix.delta, None if previous is None else previous[3], dt,
+        )
         local, held, swing, move, state = fix.share(
-            rotation, parent, unit(t - a), unit(t - e), previous, dt,
+            rotation, parent, unit(tip - socket), unit(t - e),
+            None if previous is None else previous[:3], dt, fore_turn,
         )
         if "clavicle" in self.order and self.share:
             n = self.ids["clavicle"]
-            axis = a - pose["pos"][n]
+            axis = socket - pose["pos"][n]
             # Axial rotation leaves the shoulder socket fixed. Propagate it
             # through any deltoid, then solve upper arm in the new parent.
             if np.linalg.norm(axis) > 1e-9:
-                swivel = state[0]
-                amount = math.copysign(max(abs(swivel) - 5, 0), swivel)
+                amount = state[0]
                 weight = min(1, self.share / 0.35) * (np.linalg.norm(t-a) / self.reach_max)**2
                 angle = math.radians(amount) * CLAVICLE_ASSIST * weight
                 room = max(0, CLAVICLE_LIMIT - R.from_matrix(delta[n]).magnitude())
@@ -573,12 +673,14 @@ class ArmPlan:
                     node = self.ids[role]
                     delta[node] = assist @ delta[node]
         up = self.ids["upperarm"]
-        delta[up] = swing.as_matrix() @ delta[up]
+        delta[up] = (swing * upper).as_matrix() @ delta[up]
         delta[fore] = move.as_matrix() @ delta[fore]
-        q, tr = self.transforms(delta, t)
+        q, tr = self.transforms(delta, tip)
+        pose["applied"] = np.degrees((move * parent * local * (parent * rotation).inv()).magnitude())
+        pose["travel"] = np.linalg.norm(tip - t) * 1000
         if self.branch == self.wrist:
             local = self.parent_world(q).inv() * move * parent * local
-        return q, tr, local, held, state
+        return q, tr, local, held, (*state, offset)
 
     def rest(self):
         out = {}
@@ -652,7 +754,24 @@ def shoulder_motion(plan, positions, times, first_person, shift, smoothing):
     return smooth(wishes, times, smoothing, extra_seconds=0.0825)
 
 
-def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None):
+def correction_summary(fix, samples, held):
+    """Unsigned local channel changes and composed world turn in degrees."""
+    def stats(values):
+        return dict(min=float(values.min()), mean=float(values.mean()), max=float(values.max()))
+
+    applied, travel, *angles = np.asarray(samples).T
+    roles = ("wrist", "forearm", "upperarm", "clavicle", "swivel")
+    return {
+        "requested": float(np.degrees(fix.delta.magnitude())),
+        "applied": stats(applied),
+        "displacement_mm": stats(travel),
+        "joints": {role: stats(values) for role, values in zip(roles, angles)},
+        "limited": held,
+        "kind": "wrist_rotation_limited" if held else None,
+    }
+
+
+def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None, *, reach_only=False):
     """Per output sample arm transforms.
 
     rows: source rows with time and optional position (video metres). A row with
@@ -705,6 +824,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     limited = 0
     wrist_limited = 0
     fix_held = 0
+    corrections = []
     previous_share = None
     previous_time = 0.0
     last_wrist = None
@@ -739,6 +859,10 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             target, anchor, pole = plan.first_person_target(p)
         if shift is not None:
             target = target + shift
+        if reach_only:
+            _, _, tip, _ = plan.solve(target, shoulder_wish=shoulder, reach_only=True)
+            max_gap = max(max_gap, float(np.linalg.norm(tip - target)))
+            continue
         wrist = (frame_.get("rotations") or {}).get("wrist")
         rotation = None if wrist is None else R.from_quat(wrist)
         direction = None
@@ -774,11 +898,25 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 if pole is not None:
                     rotation = plan.first_person_wrist(rotation, q)
             if wrist_fix is not None:
+                before, wrist_before = q, rotation
                 q, tr, rotation, held, previous_share = plan.share_correction(
                     wrist_fix, pose, rotation, parent, previous_share, max(0, t - previous_time),
                 )
                 previous_time = t
                 fix_held += held
+                angles = []
+                for role in ("forearm", "upperarm", "clavicle"):
+                    n = plan.ids.get(role)
+                    if n in q:
+                        change = R.from_quat(q[n]) * R.from_quat(before[n]).inv()
+                        angles.append(np.degrees(change.magnitude()))
+                    else:
+                        angles.append(0.0)
+                corrections.append((
+                    pose["applied"], pose["travel"],
+                    np.degrees((rotation * wrist_before.inv()).magnitude()),
+                    *angles, abs(previous_share[0]),
+                ))
             q_wrist = rotation.as_quat()
             if np.dot(q_wrist, wrist if last_wrist is None else last_wrist) < 0:
                 q_wrist = -q_wrist
@@ -789,6 +927,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         max_gap = max(max_gap, float(np.linalg.norm(tip - target)))
         last = (q, tr)
         out.append(last)
+    if reach_only:
+        return {"max_reach_error": max_gap}
     if gap == "hold" and any(x is None for x in out):
         first = next((x for x in out if x is not None), (rest_q, rest_t))
         out = [first if x is None else x for x in out]
@@ -811,8 +951,9 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             f"손목 가동 범위 때문에 {wrist_limited}개 프레임의 손목 회전을 제한했습니다"
         )
     if fix_held:
-        warnings.append(wristfix.describe(fix_held))
+        warnings.append(wristfix.describe(fix_held) + ". 카메라 구도(view)와 좌우 반전(mirror)을 확인하세요.")
     return {
+        **({"correction": correction_summary(wrist_fix, corrections, fix_held)} if corrections else {}),
         "nodes": [
             {"node": n, "role": r}
             for n, r in zip(nodes, plan.roles())
@@ -867,6 +1008,7 @@ def to_json(arm):
         )
     return {
         "nodes": arm["nodes"],
+        **({"correction": arm["correction"]} if "correction" in arm else {}),
         "translation_node": arm["translation_node"],
         "frames": frames,
         "limited": arm["limited"],

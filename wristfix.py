@@ -153,7 +153,7 @@ class WristFix:
         rel = R.from_rotvec([flexion, 0, deviation]) * R.from_rotvec([0, twist, 0])
         return self.wrist_rest * R.from_matrix(self.axes @ rel.as_matrix() @ self.axes.T)
 
-    def share(self, rot, parent, reach_axis, fore_axis, previous, dt):
+    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn):
         """Choose a bounded elbow swivel and forearm roll, then solve the wrist.
 
         Evaluate the possible bends together in the anatomical wrist basis.
@@ -178,26 +178,37 @@ class WristFix:
         preferred = np.clip(assist + 0.4 * (turn @ bend), -SWIVEL_LIMIT, SWIVEL_LIMIT)
         swivel = np.r_[np.arange(-SWIVEL_LIMIT, SWIVEL_LIMIT + 1), preferred]
         if previous is not None:
-            last, roll0 = previous
+            last, roll0, accepted = previous
             step = SWIVEL_SPEED * dt
             swivel = np.clip(swivel, last - step, last + step)
 
         world = parent * self.wrist_rest * R.from_matrix(self.axes)
         goal = self.delta * parent * rot * R.from_matrix(self.axes)
         around = R.from_rotvec(swivel[:, None] * reach_axis, degrees=True)
-        relative = world.inv() * around.inv() * goal
+        bends = around * fore_turn
+        relative = world.inv() * bends.inv() * goal
         _, y, _, w = relative.as_quat().T
         raw = 2 * np.arctan2(y, w)
-        total = base[0] + (np.degrees(raw) - base[0] + 180) % 360 - 180
+        # At the antipode both ends of the twist window may be equally
+        # distant. Continue from the last accepted side of the window.
+        centre = base[0] if previous is None else accepted
+        total = centre + (np.degrees(raw) - centre + 180) % 360 - 180
         swing = relative * R.from_rotvec(-raw[:, None] * [0, 1, 0])
         x, _, z = swing.as_rotvec(degrees=True).T
         # Project the requested world turn, avoiding a ±180° branch cut in
         # measured hand twist when the tracked palm points backwards.
-        desired = ROLL_SHARE * (twist - swivel * (reach_axis @ fore_axis))
+        residual = (bends.inv() * self.delta).as_quat()
+        projection = residual[:, :3] @ fore_axis
+        optimal = np.degrees(2 * np.arctan2(projection, residual[:, 3]))
+        centre = 0 if previous is None else roll0
+        optimal = centre + (optimal - centre + 180) % 360 - 180
+        swing_weight = min(1, np.linalg.norm(np.cross(turn, fore_axis)) / 55)
+        share = ROLL_SHARE + (1 - ROLL_SHARE) * swing_weight
+        desired = share * optimal
         # If pronation is exhausted, do not roll the forearm past the
         # accepted turn and force the wrist to counter-rotate it.
-        desired = np.clip(desired, ROLL_SHARE * (lo[0] - base[0]),
-                          ROLL_SHARE * (hi[0] - base[0]))
+        desired = np.clip(desired, share * (lo[0] - base[0]),
+                          share * (hi[0] - base[0]))
         desired = np.clip(desired, -ROLL_LIMIT, ROLL_LIMIT)
         # Try smaller rolls as well: a roll can turn flexion into a more
         # restricted deviation. Include zero to preserve feasible hand poses.
@@ -213,6 +224,10 @@ class WristFix:
         excess = np.sum((angles - clipped)**2, axis=-1)
         cost = excess + 0.0001 * (swivel[:, None] - preferred)**2
         cost += 0.00005 * (roll - desired[:, None])**2
+        # Minimise the geodesic residual left at the wrist for swings.
+        half = np.radians(roll) / 2
+        dot = residual[:, 3:4] * np.cos(half) + projection[:, None] * np.sin(half)
+        cost += swing_weight**3 * 60 * (1 - dot**2)
         if previous is not None:
             cost += 0.0002 * (swivel[:, None] - last)**2
         feasible = excess <= 1e-16
@@ -221,13 +236,14 @@ class WristFix:
         i, j = np.unravel_index(np.argmin(cost), cost.shape)
         held = not feasible[i, j]
         chosen = roll[i, j]
-        move = around[i] * R.from_rotvec(fore_axis * chosen, degrees=True)
+        accepted = clipped[i, j, 0]
+        move = bends[i] * R.from_rotvec(fore_axis * chosen, degrees=True)
         if held:
             clipped[i, j, 0] -= chosen
             local = self.rotation(clipped[i, j])
         else:
             local = (move * parent).inv() * self.delta * parent * rot
-        return local, held, around[i], move, (swivel[i], chosen)
+        return local, held, around[i], move, (swivel[i], chosen, accepted)
 
     def apply(self, rot, parent=None):
         """Wrist local rotation under ``parent`` (default: the rest parent) with the

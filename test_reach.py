@@ -70,6 +70,36 @@ def test_without_arm_tracking_nothing_limits_the_shift(client):
     assert out["wrist_shift"] == [0.9, 0, 0] and out["limited"] is False and out["arm"] is False
 
 
+@pytest.mark.parametrize("direction", [[0.8, -0.4, 0.3], [-0.45, 0.6, -0.83], [0.1, 0.7, -0.9]])
+def test_clamp_keeps_oblique_direction(client, direction):
+    body = clip(client, wrist_shift=direction)
+    result = reach(client, body)
+    assert result["limited"] and result["requested"] == direction
+    applied = np.array(result["wrist_shift"])
+    scale = applied / direction
+    assert 0 < scale[0] < 1
+    assert np.allclose(scale, scale[0], rtol=0, atol=1e-12)
+    again = reach(client, dict(body, wrist_shift=applied.tolist()))
+    assert not again["limited"] and again["wrist_shift"] == applied.tolist()
+
+
+def test_full_baseline_includes_unobserved_peak_and_cache_keeps_distinct_rays():
+    import reach as module
+
+    ctx = module.Context(None, None, [], list(range(23)), None, 0, None, None)
+
+    def error(sample, shift):
+        x = 0 if shift is None else shift[0]
+        return max(0.05 if 7 in sample else 0, x - 0.1)
+
+    ctx.run = error
+    first, limited = ctx.clamp([0.2, 0.1, 0])
+    assert limited and 0.154 <= first[0] <= 0.155
+    small, limited = ctx.clamp([0.1, 0.00001, 0])
+    other, _ = ctx.clamp([0.1, -0.00001, 0])
+    assert not limited and small[1] == -other[1] == 0.00001
+
+
 def test_no_shift_is_a_noop(client):
     out = reach(client, clip(client))
     assert out["wrist_shift"] == [0, 0, 0] and out["limited"] is False

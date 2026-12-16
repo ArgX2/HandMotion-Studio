@@ -2,12 +2,8 @@
 
 The arm IK stops at its reach (and at the joint limits of the shoulder swing), so a
 `wrist_shift` beyond that moves nothing more while a stored value would keep growing: a dead
-zone in front of the player's gizmo. `clamp` finds the largest shift, axis by axis, that the
-arm still reaches within a few millimetres in every frame it reached without any shift, so the stored correction
-never passes what is real.
+zone in front of the player's gizmo. Search one scalar along the requested direction.
 """
-
-import copy
 
 import numpy as np
 
@@ -15,7 +11,7 @@ import armrig
 
 STEP = 10  # frames are tried at every STEP-th output sample while searching, all at the end
 MIN_STEP = 0.001  # metres: precision of the stop
-ROUNDS = 5
+COARSE_ROUNDS = 6
 SLACK = 0.005  # metres the wrist may stop short of its target before the shift counts as out of reach
 
 
@@ -23,7 +19,7 @@ def shortfall(plan, m, rows, frames, options, smoothing, gap, tilt, shift):
     """Largest distance (metres) any frame's wrist stops short of its target with this shift."""
     shifted = None if shift is None or not np.any(shift) else np.asarray(shift, float)
     out = armrig.track(
-        plan, m, rows, copy.deepcopy(frames), options, smoothing, gap, [], tilt, None, shifted
+        plan, m, rows, frames, options, smoothing, gap, [], tilt, None, shifted, reach_only=True
     )
     return out["max_reach_error"]
 
@@ -40,7 +36,7 @@ class Context:
         self.args = (plan, m, rows, options, smoothing, gap, tilt)
         self.frames = frames
         self.coarse = frames[::STEP] or frames
-        self.base = None
+        self.baselines = {}
         self.results = {}
 
     def run(self, sample, shift):
@@ -48,45 +44,51 @@ class Context:
         return shortfall(plan, m, rows, sample, options, smoothing, gap, tilt, shift)
 
     def ok(self, sample, shift):
-        if self.base is None:  # what the arm misses with no shift at all (normally nothing)
-            self.base = self.run(self.coarse, None)
-        return self.run(sample, shift) <= self.base + SLACK
+        full = sample is self.frames
+        if full not in self.baselines:
+            self.baselines[full] = self.run(sample, None)
+        return self.run(sample, shift) <= self.baselines[full] + SLACK
 
     def clamp(self, request):
-        key = tuple(round(float(v), 4) for v in request)
+        # Exact keys only. Even a smaller component on one axis can remove
+        # compensation on another. Never reuse a result from a different ray.
+        key = tuple(request)
         if key not in self.results:
+            if len(self.results) >= 64:
+                self.results.pop(next(iter(self.results)))
             self.results[key] = self._clamp(np.asarray(request, float))
         return self.results[key]
 
     def _clamp(self, request):
-        applied = np.zeros(3)
-        for axis in range(3):
-            want = request[axis]
-            if abs(want) < MIN_STEP:
-                continue
-            trial = applied.copy()
-            trial[axis] = want
-            if self.ok(self.coarse, trial):
-                applied = trial
-                continue
-            lo, hi = 0.0, 1.0
-            for _ in range(ROUNDS):
-                mid = (lo + hi) / 2
-                trial[axis] = want * mid
-                if self.ok(self.coarse, trial):
-                    lo = mid
+        length = np.linalg.norm(request)
+        if not length or self.ok(self.frames, request):
+            return request, False
+        lo, hi = 0.0, 1.0
+        # A sample proposes a starting point only. Its baseline can be
+        # smaller than the full baseline, so neither boundary is conclusive.
+        if len(self.frames) > STEP:
+            left, right = lo, hi
+            for _ in range(COARSE_ROUNDS):
+                mid = (left + right) / 2
+                if self.ok(self.coarse, request * mid):
+                    left = mid
                 else:
-                    hi = mid
-            applied[axis] = want * lo
-        applied = np.round(applied, 3)
-        # the search looked at a sample of the frames: confirm on all of them, backing off if needed
-        for _ in range(8):
-            if self.ok(self.frames, applied):
-                break
-            applied = np.round(applied * 0.97, 3)
-        else:
-            applied = np.zeros(3)
-        return applied, bool(np.any(np.abs(applied - request) > MIN_STEP))
+                    right = mid
+            for scale in (left, right):
+                if scale in (0, 1):
+                    continue
+                if self.ok(self.frames, request * scale):
+                    lo = scale
+                else:
+                    hi = scale
+                    break
+        while (hi - lo) * length > MIN_STEP:
+            mid = (lo + hi) / 2
+            if self.ok(self.frames, request * mid):
+                lo = mid
+            else:
+                hi = mid
+        return request * lo, True
 
 
 def clamp(plan, m, rows, frames, options, smoothing, gap, tilt, request):
