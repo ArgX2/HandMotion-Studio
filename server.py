@@ -975,6 +975,7 @@ def axes(clip: Clip):
     else:
         m, result, arm = calculate(clip, r, doc, blob, with_arm=True)
         out = dict(result, mapping=m)
+        out["finger_hinges"] = fingerfix.hinges(r, m, clip.side)
         if arm:
             out["arm"] = armrig.to_json(arm)
         offhand = offhand_arm(clip, r, [clip.side])

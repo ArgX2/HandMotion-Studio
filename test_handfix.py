@@ -229,3 +229,37 @@ def test_corrections_are_not_applied_in_both_hands_mode(client, side):
     # the same request for one hand does change the pose
     one = axes(asked)
     assert any(a["rotations"] != b["rotations"] for a, b in zip(axes(base)["frames"], one["frames"]))
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_hinges_describe_what_apply_does(client, side):
+    """A client turning a joint by the hinge reproduces the server's curl (the instant preview)."""
+    import rig
+    from test_orientation import body_rig
+
+    r = rig.Rig(body_rig())
+    m = r.auto(side)
+    table = ff.hinges(r, m, side)
+    assert {v["finger"] for v in table.values()} == set(ff.FINGERS)
+    assert len(table) == 15
+    fix = ff.build(r, m, side, ff.per_finger(0, {"middle": 25}))
+    for role, hinge in table.items():
+        assert 0 < hinge["share"] <= 1 and hinge["limits"][0] < hinge["limits"][1]
+        rest = R.from_matrix(rig.orientation(r.local[m[role]]))
+        if hinge["finger"] != "middle":
+            continue
+        want, _ = fix.apply(role, rest)
+        extra = 25 * hinge["share"]
+        mine = R.from_rotvec(np.array(hinge["axis"]) * np.radians(extra)) * rest  # premultiply in the parent frame
+        assert (want * mine.inv()).magnitude() < 1e-9
+
+
+def test_axes_reply_carries_the_hinges(client):
+    from test_orientation import body_rig, seed
+    import rig
+
+    info = client.post("/api/rigs", files={"file": ("rig.glb", rig.pack(body_rig(True)))})
+    body = {"rig": info.json()["id"], "video": seed(client, hands("Right")), "start": 0, "end": 2, "side": "Right",
+            "smoothing": 0, "outliers": 0, "denoise": 0, "arm": OFF}
+    out = client.post("/api/axes", json=body).json()
+    assert len(out["finger_hinges"]) == 15

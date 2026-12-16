@@ -7,6 +7,9 @@ import {
   parseFingerCurls,
   migrateLegacyCorrections,
   clampShift,
+  parseFingerLimits,
+  fingerPreviewTurns,
+  fingerTotals,
   projectSettings,
   projectSummary,
   reachCovered,
@@ -569,5 +572,28 @@ describe("reachCovered", () => {
     expect(reachCovered(known, [0, 0.01, 0])).toBe(false);
     expect(reachCovered([], [0.01, 0, 0])).toBe(false);
     expect(reachCovered([], [0, 0, 0])).toBe(true);
+  });
+});
+
+describe("finger limit warnings and instant preview", () => {
+  it("reads per-finger limit counts from the server warning", () => {
+    expect(parseFingerLimits(["x", "손가락 관절 가동 범위 때문에 구부림 보정이 제한되었습니다: 검지 137개, 약지 981개, 소지 123개 관절 회전"])).toEqual({ index: 137, ring: 981, pinky: 123 });
+    expect(parseFingerLimits(["손목 가동 범위 때문에 3개 프레임의 손목 회전을 제한했습니다"])).toEqual({});
+    expect(parseFingerLimits(undefined)).toEqual({});
+  });
+  const hinges = {
+    index1: { finger: "index" as const, axis: [1, 0, 0] as [number, number, number], share: 1, limits: [-30, 90] as [number, number] },
+    index3: { finger: "index" as const, axis: [1, 0, 0] as [number, number, number], share: 0.7, limits: [-10, 80] as [number, number] },
+    ring1: { finger: "ring" as const, axis: [0, 1, 0] as [number, number, number], share: 1, limits: [-30, 90] as [number, number] },
+  };
+  it("previews only the difference from what the shown result already contains", () => {
+    const zero = fingerTotals({}, 0);
+    expect(fingerPreviewTurns(hinges, zero, zero)).toEqual([]);
+    const turns = fingerPreviewTurns(hinges, fingerTotals({ index: 40 }, 10), fingerTotals({ index: 20 }, 10));
+    expect(turns.map((t) => [t.role, t.degrees])).toEqual([["index1", 20], ["index3", 14]]); // ring unchanged; tip joint takes 70%
+    expect(fingerPreviewTurns(undefined, fingerTotals({ index: 5 }, 0), zero)).toEqual([]);
+  });
+  it("totals add the all-fingers value to each finger's own", () => {
+    expect(fingerTotals({ index: 20, pinky: -5 }, 10)).toEqual({ thumb: 10, index: 30, middle: 10, ring: 10, pinky: 5 });
   });
 });
