@@ -6,6 +6,10 @@ import type { ArmCorrection } from "./api";
 /** 손 보정 패널(우측 탭). 화면 배치만 맡고, 값 저장·서버 요청은 App 이 넘겨 준 함수가 한다. */
 export interface HandPanelProps {
   wristOffset: Quat4 | null;
+  /** 팔꿈치 방향(도, +는 바깥)과 바꿀 수 없는 이유. */
+  elbow: number;
+  elbowWhy: string | null;
+  onElbow: (deg: number) => void;
   /** 사용자가 지금 원하는 위치 보정(닿는 값 확인 중에는 요청한 값). */
   wantShift: Vec3 | null;
   fingerCurl: number;
@@ -59,6 +63,9 @@ export interface HandPanelProps {
   /** 요청 상태: 계산이 시작된 시각(ms, 없으면 null)과 오류. */
   pendingSince: number | null;
   axesError: string | null;
+  /** 서버에 닿지 않아 다시 연결하는 중인가, 그리고 지금 다시 시도. */
+  offline: boolean;
+  retryAxes: () => void;
   lastEdit: string | null;
   canUndo: boolean;
   canRedo: boolean;
@@ -209,8 +216,10 @@ export function HandPanel(p: HandPanelProps) {
   return (
     <div className="hand-panel" data-testid="hand-correction" id="hand-correction" role="group" aria-label="손 보정">
       <div className="hp-status" role="status" data-testid="correction-status" aria-live="polite">
-        {p.axesError ? (
-          <span className="warn">계산 실패: {p.axesError.slice(0, 60)}</span>
+        {p.offline ? (
+          <span className="warn">서버에 다시 연결하는 중… <button type="button" className="mini" onClick={p.retryAxes}>지금 다시 연결</button></span>
+        ) : p.axesError ? (
+          <span className="warn">계산 실패: {p.axesError.slice(0, 60)} <button type="button" className="mini" onClick={p.retryAxes}>다시 시도</button></span>
         ) : p.dragLimit ? (
           <span className="warn" data-testid="drag-limit">팔이 닿는 한계에서 멈춤 · 점선이 요청한 목표</span>
         ) : p.pendingSince != null ? (
@@ -313,6 +322,16 @@ export function HandPanel(p: HandPanelProps) {
             ⚠ 팔이 닿는 한계라 {p.reachNote.applied.map((v, i) => (Math.abs(v - p.reachNote!.asked[i]) > 0.0005 ? `${"XYZ"[i]} ${(v * 100).toFixed(1)}cm(요청 ${(p.reachNote!.asked[i] * 100).toFixed(1)}cm)` : null)).filter(Boolean).join(", ")}에서 멈췄습니다
           </div>
         )}
+      </fieldset>
+
+      <fieldset className="hp-group" data-testid="elbow-direction" aria-describedby="why-elbow">
+        <legend title="어깨-손목을 잇는 축 둘레로 팔꿈치를 돌립니다. 손목 위치와 손 방향은 그대로입니다. 영상 전체에 적용됩니다.">팔꿈치 방향 <span className="muted">(°, −안쪽 / +바깥)</span></legend>
+        <div className="hp-row">
+          <input type="range" min={-90} max={90} step={5} value={p.elbow} aria-label="팔꿈치 방향(도, 더하기가 바깥)" disabled={!!p.elbowWhy} onChange={(e) => p.onElbow(+e.target.value)} />
+          <b>{sign(p.elbow)}°</b>
+          <button type="button" className="mini fixed-h" disabled={!p.elbow || !!p.elbowWhy} onClick={() => p.onElbow(0)} title="자동 방향으로 되돌리기">초기화</button>
+        </div>
+        <span className="muted why" id="why-elbow" hidden={!p.elbowWhy}>{p.elbowWhy ?? ""}</span>
       </fieldset>
 
       <fieldset className="hp-group fingers" data-testid="finger-correction" aria-describedby="why-finger">

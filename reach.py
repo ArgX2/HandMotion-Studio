@@ -15,11 +15,12 @@ COARSE_ROUNDS = 6
 SLACK = 0.005  # metres the wrist may stop short of its target before the shift counts as out of reach
 
 
-def shortfall(plan, m, rows, frames, options, smoothing, gap, tilt, shift):
+def shortfall(plan, m, rows, frames, options, smoothing, gap, tilt, shift, cancel=None):
     """Largest distance (metres) any frame's wrist stops short of its target with this shift."""
     shifted = None if shift is None or not np.any(shift) else np.asarray(shift, float)
     out = armrig.track(
-        plan, m, rows, frames, options, smoothing, gap, [], tilt, None, shifted, reach_only=True
+        plan, m, rows, frames, options, smoothing, gap, [], tilt, None, shifted, reach_only=True,
+        state=armrig.TrackState(False, cancel=cancel),
     )
     return out["max_reach_error"]
 
@@ -42,29 +43,30 @@ class Context:
         self.latest_preview = None
         self.roll_bounds = (None, None)  # latest shift and its braking envelope
 
-    def run(self, sample, shift):
+    def run(self, sample, shift, cancel=None):
         plan, m, rows, options, smoothing, gap, tilt = self.args
-        return shortfall(plan, m, rows, sample, options, smoothing, gap, tilt, shift)
+        return shortfall(plan, m, rows, sample, options, smoothing, gap, tilt, shift, cancel)
 
-    def ok(self, sample, shift):
+    def ok(self, sample, shift, cancel=None):
+        extra = () if cancel is None else (cancel,)
         full = sample is self.frames
         if full not in self.baselines:
-            self.baselines[full] = self.run(sample, None)
-        return self.run(sample, shift) <= self.baselines[full] + SLACK
+            self.baselines[full] = self.run(sample, None, *extra)
+        return self.run(sample, shift, *extra) <= self.baselines[full] + SLACK
 
-    def clamp(self, request):
+    def clamp(self, request, cancel=None):
         # Exact keys only. Even a smaller component on one axis can remove
         # compensation on another. Never reuse a result from a different ray.
         key = tuple(request)
         if key not in self.results:
             if len(self.results) >= 64:
                 self.results.pop(next(iter(self.results)))
-            self.results[key] = self._clamp(np.asarray(request, float))
+            self.results[key] = self._clamp(np.asarray(request, float), cancel)
         return self.results[key]
 
-    def _clamp(self, request):
+    def _clamp(self, request, cancel=None):
         length = np.linalg.norm(request)
-        if not length or self.ok(self.frames, request):
+        if not length or self.ok(self.frames, request, cancel):
             return request, False
         lo, hi = 0.0, 1.0
         # A sample proposes a starting point only. Its baseline can be
@@ -73,21 +75,21 @@ class Context:
             left, right = lo, hi
             for _ in range(COARSE_ROUNDS):
                 mid = (left + right) / 2
-                if self.ok(self.coarse, request * mid):
+                if self.ok(self.coarse, request * mid, cancel):
                     left = mid
                 else:
                     right = mid
             for scale in (left, right):
                 if scale in (0, 1):
                     continue
-                if self.ok(self.frames, request * scale):
+                if self.ok(self.frames, request * scale, cancel):
                     lo = scale
                 else:
                     hi = scale
                     break
         while (hi - lo) * length > MIN_STEP:
             mid = (lo + hi) / 2
-            if self.ok(self.frames, request * mid):
+            if self.ok(self.frames, request * mid, cancel):
                 lo = mid
             else:
                 hi = mid

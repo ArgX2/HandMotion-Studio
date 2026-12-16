@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -7,7 +8,7 @@ import tempfile
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -18,6 +19,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from pydantic import BaseModel, Field
 from scipy.spatial.transform import Rotation as R
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -39,6 +42,7 @@ from errors import INTERNAL, AppError, issue
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
+MANNEQUIN = ROOT / "assets" / "manny.glb"  # bundled UE5 Manny (SKM_Manny_Simple)
 MODEL = ROOT / "hand.task"
 
 
@@ -65,16 +69,27 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def local(request: Request, call_next):
-    # localhost and 127.0.0.1 are distinct browser sites. Permit a cross-site
-    # preflight only when it names an explicitly allowed local editor origin.
-    origin = request.headers.get("origin")
-    if origin not in origins and (
-        origin is not None or request.headers.get("sec-fetch-site") == "cross-site"
-    ):
-        return JSONResponse({"detail": "Local clients only"}, 403)
-    return await call_next(request)
+class LocalOnly:
+    """Plain ASGI, not app.middleware("http"): that one hides client disconnects, which
+    while_connected needs to stop abandoned solves."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        # localhost and 127.0.0.1 are distinct browser sites. Permit a cross-site
+        # preflight only when it names an explicitly allowed local editor origin.
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            if origin not in origins and (
+                origin is not None or headers.get("sec-fetch-site") == "cross-site"
+            ):
+                return await JSONResponse({"detail": "Local clients only"}, 403)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(LocalOnly)
 
 
 log = logging.getLogger("handmotion")
@@ -403,6 +418,9 @@ def load_rig(key):
         data = motion.standard_glb()
         if not path.exists() or path.read_bytes() != data:
             path.write_bytes(data)  # refreshed whenever the built-in rig changes
+    elif key == "mannequin" and not path.exists() and MANNEQUIN.is_file():
+        DATA.mkdir(exist_ok=True)
+        path.write_bytes(MANNEQUIN.read_bytes())  # a user's own mannequin.glb is left alone
     if not path.exists():
         raise HTTPException(404, "Rig missing")
     data = path.read_bytes()
@@ -506,7 +524,7 @@ def capabilities():
         "fbx_import": bool(blender),
         "fbx_export": bool(blender),
         "fbx_presets": list(fbxio.PRESETS),
-        "mannequin_available": (DATA / "mannequin.glb").is_file(),
+        "mannequin_available": MANNEQUIN.is_file() or (DATA / "mannequin.glb").is_file(),
         "limits": {
             "rig_mb": validate.MAX_RIG_BYTES // 2**20,
             "video_mb": validate.MAX_VIDEO_BYTES // 2**20,
@@ -753,6 +771,8 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     # Keep the legacy settings payload. Both controls remain in the cache key.
     result["settings"]["arm"].pop("twist_bones", None)
     result["settings"]["arm"].pop("wrist_travel_mm", None)
+    if not result["settings"]["arm"].get("elbow_deg"):
+        result["settings"]["arm"].pop("elbow_deg", None)
     if clip.composite:
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None
@@ -970,6 +990,38 @@ def reach_context(clip, prepared=None):
     return ctx
 
 
+async def while_connected(request, work):
+    """Run work(cancelled) in a worker thread and stop it once the client has given up.
+
+    A gizmo drag replaces its requests many times a second. Left running, the abandoned ones
+    keep REACH_LOCK and the CPU, and the editor looks disconnected for minutes.
+    """
+    gone = threading.Event()
+    task = asyncio.ensure_future(run_in_threadpool(work, gone.is_set))
+    while not task.done():
+        if await request.is_disconnected():
+            gone.set()
+        await asyncio.wait([task], timeout=0.05)
+    try:
+        return task.result()
+    except armrig.Cancelled:
+        raise HTTPException(status_code=409, detail="superseded by a newer preview request") from None
+
+
+@contextmanager
+def reach_lock(cancelled):
+    """REACH_LOCK, but an abandoned request leaves the queue instead of waiting its turn."""
+    while not REACH_LOCK.acquire(timeout=0.05):
+        if cancelled():
+            raise armrig.Cancelled
+    try:
+        if cancelled():
+            raise armrig.Cancelled
+        yield
+    finally:
+        REACH_LOCK.release()
+
+
 class PreviewClip(Clip):
     frame: int = Field(default=0, ge=0)  # output sample whose arm pose is wanted
 
@@ -1030,11 +1082,15 @@ class ArmPreview:
 
 
 @app.post("/api/arm_preview")
-def arm_preview(clip: PreviewClip):
+async def arm_preview(clip: PreviewClip, request: Request):
+    return await while_connected(request, lambda cancelled: solve_preview(clip, cancelled))
+
+
+def solve_preview(clip, cancelled):
     """One exact sample of the corrected arm, including earlier IK history."""
     if not clip.arm.enabled or clip.both or clip.composite:
         return {"arm": None}
-    with REACH_LOCK:
+    with reach_lock(cancelled):
         ctx = reach_context(clip)
         if ctx is None:
             return {"arm": None}
@@ -1047,16 +1103,20 @@ def arm_preview(clip: PreviewClip):
         # Only the newest value matters while the user drags: an older value's history solve is abandoned.
         ctx.latest_preview = key
     try:
-        return preview.at(ctx, i, lambda: ctx.latest_preview != key)
+        return preview.at(ctx, i, lambda: cancelled() or ctx.latest_preview != key)
     except armrig.Cancelled:
         with REACH_LOCK:  # its solver state stopped half way: drop it rather than reuse it
             if ctx.previews.get(key) is preview:
                 del ctx.previews[key]
-        raise HTTPException(status_code=409, detail="superseded by a newer preview request")
+        raise
 
 
 @app.post("/api/reach")
-def reach_of_shift(clip: Clip):
+async def reach_of_shift(clip: Clip, request: Request):
+    return await while_connected(request, lambda cancelled: solve_reach(clip, cancelled))
+
+
+def solve_reach(clip, cancelled):
     """The wrist position correction the arm can actually follow (see reach.py).
 
     Scales the requested vector along its original ray. Without arm tracking, with two
@@ -1066,11 +1126,11 @@ def reach_of_shift(clip: Clip):
     plain = {"wrist_shift": request, "requested": request, "limited": False, "arm": False}
     if not any(request) or not clip.arm.enabled or clip.both or clip.composite:
         return plain
-    with REACH_LOCK:
+    with reach_lock(cancelled):
         ctx = reach_context(clip)
         if ctx is None:
             return plain
-        applied, limited = ctx.clamp(request)
+        applied, limited = ctx.clamp(request, cancelled)
     return {
         "wrist_shift": applied.tolist(),
         "requested": request,

@@ -67,6 +67,11 @@ def sample(axis, degrees, count=1, under=True, first_person=False):
         assert abs(np.linalg.norm(v - h) - plan.l2) < 1e-12
         u = armrig.unit(w - a)
         x = e - a - u * ((e - a) @ u)
+        # A wrist turn must not push the elbow in towards the body.
+        outward = plan.view_right if side == "Right" else -plan.view_right
+        u2 = armrig.unit(v - b)
+        bent = armrig.unit(h - b - u2 * ((h - b) @ u2))
+        assert bent @ outward >= min(0, armrig.unit(x) @ outward) - 0.02
         axis2 = armrig.unit(v - b)
         transport = R.from_matrix(armrig.arc(u, axis2))
         x = transport.apply(x)
@@ -106,7 +111,7 @@ def test_rotation_sharing(axis, degrees, count, under):
     assert np.all(abs(np.diff(swivel)) <= wristfix.SWIVEL_SPEED / 60 + 1e-8)
     assert np.all(abs(np.diff(roll)) <= wristfix.ROLL_SPEED / 60 + 1e-8)
     if degrees == 150:
-        assert np.all((error > 40) & (error < old - 15))
+        assert np.all((error > 40) & (error < old - 10))
         assert any("가동 범위" in message for message in warnings)
     else:
         assert not warnings
@@ -130,7 +135,7 @@ def test_left_ready_pose_shares_world_y_turn(under, count):
     data, warnings = sample("y", 80, count=count, under=under, first_person=True)
     assert not warnings
     assert data[:, 1].max() < 1e-6
-    assert data[:, 7].max() <= 40
+    assert data[:, 7].max() <= 45  # the elbow may not swivel inward to take more
     assert np.all((5 < data[:, 4]) & (data[:, 4] < 10))
     assert np.all(abs(np.diff(data[:, 2:], axis=0)) < 1)
 

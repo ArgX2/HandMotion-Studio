@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PerspectiveCamera, Quaternion, Vector3 } from "three";
-import { FOV_MAX, FOV_MIN, cameraLimits, addShift, composeTurn, eulerTurn, firstPersonBasis, inferEye, pendingTurn, turnDegrees, turnEuler, verticalFov } from "./hand3d";
+import { FOV_MAX, FOV_MIN, cameraLimits, addShift, composeTurn, eulerTurn, firstPersonBasis, inferEye, pendingTurn, turnDegrees, turnEuler, verticalFov, followArm } from "./hand3d";
 
 describe("cameraLimits", () => {
   // 0.01배, 1배, 100배 리그: 줌아웃 한계 안에서 항상 far 클리핑 안쪽이어야 한다.
@@ -223,4 +223,40 @@ describe("model unit from a synthetic rig", () => {
   it("이어지지 않은 노드는 NaN", () => {
     expect(pathLengthWorld(new Object3D(), new Object3D())).toBeNaN();
   });
+});
+
+describe("followArm", () => {
+  const rig = (detached: boolean) => {
+    const root = new Object3D(), upper = new Object3D(), fore = new Object3D(), wrist = new Object3D();
+    root.add(upper); upper.add(fore); fore.position.set(1, 0, 0);
+    let branch: Object3D | undefined;
+    if (detached) { branch = new Object3D(); branch.position.set(2, 0.5, 0); root.add(branch); branch.add(wrist); }
+    else { fore.add(wrist); wrist.position.set(1, 0.5, 0); }
+    root.updateMatrixWorld(true);
+    return { upper, fore, wrist, branch };
+  };
+  const at = (o: Object3D) => o.getWorldPosition(new Vector3());
+
+  for (const detached of [false, true]) {
+    const name = detached ? "detached hand" : "hand under forearm";
+    it(`${name}: arm reaches the target and keeps bone lengths and wrist facing`, () => {
+      const { upper, fore, wrist, branch } = rig(detached);
+      const lengths = [at(fore).distanceTo(at(upper)), at(wrist).distanceTo(at(fore))];
+      const facing = wrist.getWorldQuaternion(new Quaternion());
+      const target = new Vector3(0.8, 1.1, 0.6);
+      followArm(upper, fore, wrist, target, branch);
+      expect(at(wrist).distanceTo(target)).toBeLessThan(1e-6);
+      expect(at(fore).distanceTo(at(upper))).toBeCloseTo(lengths[0]);
+      expect(at(wrist).distanceTo(at(fore))).toBeCloseTo(lengths[1]);
+      expect(wrist.getWorldQuaternion(new Quaternion()).angleTo(facing)).toBeLessThan(1e-5);
+    });
+
+    it(`${name}: stops at full reach instead of stretching`, () => {
+      const { upper, fore, wrist, branch } = rig(detached);
+      const l1 = at(fore).distanceTo(at(upper)), l2 = at(wrist).distanceTo(at(fore));
+      followArm(upper, fore, wrist, new Vector3(20, 3, 0), branch);
+      expect(at(wrist).distanceTo(at(upper))).toBeLessThanOrEqual(l1 + l2 + 1e-9);
+      expect(at(wrist).distanceTo(at(fore))).toBeCloseTo(l2);
+    });
+  }
 });

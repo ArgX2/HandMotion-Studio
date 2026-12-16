@@ -255,7 +255,7 @@ class WristFix:
         wrist = self.rotation([twist[k,i,j], fx[k,i,j], dz[k,i,j]])
         return wrist, not exact[k,i,j], around[i], move, (swivel[i], chosen, twist[k,i,j]+chosen)
 
-    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False, roll_range=None):
+    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False, roll_range=None, elbow=None, hold_elbow=False):
         """Choose a bounded elbow swivel and forearm roll, then solve the wrist.
 
         Evaluate the possible bends together in the anatomical wrist basis.
@@ -289,6 +289,29 @@ class WristFix:
                 # Rate limiting usually leaves only a handful of distinct
                 # candidates. Retain their original order for tie-breaking.
                 swivel = swivel[np.sort(np.unique(swivel, return_index=True)[1])]
+
+        if hold_elbow:
+            # The player placed the elbow: the wrist turn may not move it.
+            swivel, preferred, elbow = np.zeros(1), 0.0, None
+
+        if elbow is not None:
+            # (bend direction, body outward, lowest allowed outward part): a wrist
+            # turn must not swivel the elbow in towards the body.
+            bend_dir, outward, floor = elbow
+            # The outward part over the swivel angle is size * cos(angle - peak). Offer the
+            # exact boundary too, so a limited elbow moves smoothly, not in 1 degree steps.
+            along, across = bend_dir @ outward, np.cross(reach_axis, bend_dir) @ outward
+            size, peak = np.hypot(along, across), np.degrees(np.arctan2(across, along))
+            if size > abs(floor):
+                half = np.degrees(np.arccos(floor / size))
+                edges = (np.array([peak - half, peak + half]) + 180) % 360 - 180
+                edges = np.clip(edges, -limit, limit)
+                if previous is not None:
+                    edges = np.clip(edges, last - step, last + step)
+                swivel = np.r_[swivel, edges]
+            out = R.from_rotvec(swivel[:, None] * reach_axis, degrees=True).apply(bend_dir) @ outward
+            ok = out >= floor - 1e-9
+            swivel = swivel[ok] if ok.any() else swivel[[np.argmax(out)]]
 
         world = parent * self.wrist_rest * R.from_matrix(self.axes)
         goal = self.delta * parent * rot * R.from_matrix(self.axes)

@@ -3,6 +3,8 @@
 import numpy as np
 import pytest
 
+import armrig
+
 import rig
 from test_orientation import (  # noqa: F401  (client is a fixture)
     OFF,
@@ -235,3 +237,33 @@ def test_superseded_preview_is_abandoned_and_does_not_poison_the_cache(client):
     pre = client.post("/api/arm_preview", json=dict(body, frame=last))
     assert pre.status_code == 200
     assert pre.json()["arm"]["frames"][0] == full["arm"]["frames"][last]
+
+
+def test_elbow_direction_swivels_the_elbow_and_keeps_the_wrist(client):
+    """The player's elbow angle turns the bend about the shoulder-wrist line only."""
+    from test_orientation import body_rig
+
+    r = rig.Rig(body_rig(False))
+    for side in ("Right", "Left"):
+        plan = armrig.ArmPlan(r, r.auto(side), side)
+        outward = plan.view_right if side == "Right" else -plan.view_right
+        length = plan.l1 + plan.l2
+        target = plan.a + length * 0.8 * plan.view_forward
+        elbows, tips = [], []
+        for deg in (-30, 0, 30):
+            pose = {}
+            tips.append(plan.solve(target, pole=-plan.view_up, pose=pose, elbow_deg=deg)[2])
+            elbows.append(pose["elbow"])
+        assert all(np.allclose(t, tips[0]) for t in tips)
+        out = [e @ outward for e in elbows]
+        assert out[0] < out[1] < out[2]
+
+
+def test_an_abandoned_request_stops_the_reach_search(client):
+    import server
+
+    body = clip(client, wrist_shift=[0.9, 0.0, 0.0])
+    with pytest.raises(armrig.Cancelled):
+        server.solve_reach(server.Clip(**body), lambda: True)
+    assert not server.REACH_LOCK.locked()
+    assert reach(client, body)["limited"]  # nothing half-done was cached

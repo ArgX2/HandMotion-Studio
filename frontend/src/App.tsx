@@ -87,7 +87,7 @@ interface Settings {
   gapLimit: number;
   composite: Required<api.Composite> | null;
   /** 손목 위치를 따라 어깨부터 팔을 움직일지와 반영 강도(0~1). */
-  arm: { enabled: boolean; strength: number; correctFromWrist?: boolean };
+  arm: { enabled: boolean; strength: number; correctFromWrist?: boolean; elbow?: number };
   /** 모호한 전완 중 팔 체인으로 쓸 본. null 이면 서버 추천(상완 아래). */
   armForearm: number | null;
   armSkip: ("clavicle" | "deltoid")[];
@@ -580,10 +580,26 @@ export function App() {
     },
     [remap, update],
   );
+  const loadStartRig = useCallback(() => {
+    // 시작 모델은 내장 UE 마네킹. 없거나 읽지 못하면 기본 손으로 연다.
+    const standard = () => api.getRig("standard").then((r) => adoptRig(r, "Right"));
+    api.getCapabilities()
+      .then(async (c) => {
+        setCaps(c);
+        if (!c.mannequin_available) return standard();
+        try {
+          await adoptRig(await api.getRig("mannequin"), "Right");
+          setMode("mannequin");
+        } catch {
+          await standard();
+        }
+      })
+      .catch(() => standard())
+      .catch((e) => setRigError(errText(e)));
+  }, [adoptRig]);
   useEffect(() => {
-    api.getRig("standard").then((r) => adoptRig(r, "Right")).catch((e) => setRigError(errText(e)));
+    loadStartRig();
     api.listProjects().then(setProjects).catch(() => undefined);
-    api.getCapabilities().then(setCaps).catch(() => undefined);
     api.getBuild().then(setBuild).catch(() => undefined);
     // 서버를 다시 시작했는지 확인하려고 창으로 돌아올 때마다 한 번 더 본다.
     const check = () => {
@@ -603,7 +619,34 @@ export function App() {
     check();
     window.addEventListener("focus", check);
     return () => window.removeEventListener("focus", check);
-  }, [adoptRig]);
+  }, [loadStartRig]);
+
+  // ---------- 서버 연결이 끊기면 돌아올 때까지 다시 시도한다 ----------
+  const [offline, setOffline] = useState(false);
+  const [retries, setRetries] = useState(0);
+  const [retryNow, setRetryNow] = useState(0);
+  useEffect(() => api.onConnectionLost(() => setOffline(true)), []);
+  const recover = useRef(() => {});
+  useEffect(() => {
+    if (!offline) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ping = async () => {
+      setRetries((n) => n + 1);
+      try {
+        await api.getCapabilities();
+        if (!live) return;
+        setOffline(false);
+        setRetries(0);
+        recover.current();
+      } catch {
+        if (live) timer = setTimeout(ping, 2000);
+      }
+    };
+    timer = setTimeout(ping, retryNow ? 0 : 1000);
+    return () => { live = false; clearTimeout(timer); };
+  }, [offline, retryNow]);
+  const retryServer = () => { if (offline) setRetryNow((n) => n + 1); else setAxesRetry((n) => n + 1); };
 
   const openRig = async (file: File) => {
     setBusy(file.name.toLowerCase().endsWith(".fbx") ? "FBX 읽는 중… (Blender 변환)" : "모델 검사 중…");
@@ -800,6 +843,7 @@ export function App() {
   // 서버가 이 표본 하나를 같은 풀이로 계산한 팔·손목 자세(약 0.1초): 끄는 동안과 놓은 뒤 전체 계산이 올 때까지 쓴다.
   const dragActive = useRef(false);
   const capTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const capCtrl = useRef<AbortController | null>(null);
   const previewGate = useRef(makeGate());
   const previewCtrl = useRef<AbortController | null>(null);
   const [exact, setExact] = useState<{ pose: NonNullable<Parameters<Hand3D["setExactPose"]>[0]>; frame: number; key: number[] | null } | null>(null);
@@ -846,7 +890,7 @@ export function App() {
       if (viewNoteTimer.current) clearTimeout(viewNoteTimer.current);
       viewNoteTimer.current = setTimeout(() => setViewNote(null), 7000);
     };
-    viewer.current.onWristDragEnd = () => { dragActive.current = false; viewer.current?.setMoveCap(null); };
+    viewer.current.onWristDragEnd = () => { capCtrl.current?.abort(); if (capTimer.current) clearTimeout(capTimer.current); dragActive.current = false; viewer.current?.setMoveCap(null); };
     viewer.current.onDragPreview = (info) => {
       if (info.kind === "rotate") requestPreview({ offset: composeTurn(info.q, offsetRef.current) }, [...info.q]);
       else {
@@ -857,7 +901,9 @@ export function App() {
         capTimer.current = setTimeout(() => {
           const body = reachBody.current();
           if (!body || !total || !dragActive.current) return;
-          api.computeReach({ ...body, wrist_shift: total }).then((res) => { if (dragActive.current) viewer.current?.setMoveCap(res.limited ? res.wrist_shift : null); }).catch(() => undefined);
+          capCtrl.current?.abort(); // 앞 확인은 서버 계산까지 멈춘다
+          capCtrl.current = new AbortController();
+          api.computeReach({ ...body, wrist_shift: total }, capCtrl.current.signal).then((res) => { if (dragActive.current) viewer.current?.setMoveCap(res.limited ? res.wrist_shift : null); }).catch(() => undefined);
         }, 150);
       }
     };
@@ -917,6 +963,7 @@ export function App() {
           first_person: (s.view ?? "first_person") === "first_person",
           strength: s.arm.strength,
           correct_from_wrist: tuned && !!s.arm.correctFromWrist,
+          ...(tuned && s.arm.elbow ? { elbow_deg: s.arm.elbow } : {}),
           ...(s.armForearm != null ? { forearm: s.armForearm } : {}),
           ...(s.armSkip.length ? { skip: s.armSkip } : {}),
         },
@@ -930,9 +977,20 @@ export function App() {
         ...(tuned && Object.keys(s.fingerCurls ?? {}).length ? { finger_curls: s.fingerCurls } : {}),
       };
     },
-    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
+    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.arm.elbow, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
   reachBody.current = () => clipBody(s.smoothing, s.gap);
+  // 서버가 돌아온 뒤: 끊겨 있는 동안 실패한 것들을 같은 설정으로 다시 요청한다.
+  recover.current = () => {
+    setPreviewFailure(null);
+    previewWarm.current = "";
+    prewarmed.current = "";
+    api.getCapabilities().then(setCaps).catch(() => undefined);
+    api.listProjects().then(setProjects).catch(() => undefined);
+    if (!rig) { setRigError(null); loadStartRig(); }
+    if (reachError) commitShift(reachError.next);
+    setAxesRetry((n) => n + 1);
+  };
   const hasCurls = Object.keys(s.fingerCurls ?? {}).length > 0;
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
@@ -1552,7 +1610,11 @@ export function App() {
         <button onClick={loadProj} disabled={!pid || !projects.includes(projectId)}>불러오기</button>
         {autosaveFailed && <span className="warn" role="status" data-testid="autosave-failed">⚠ 자동 저장 실패: 프로젝트 저장을 직접 하세요</span>}
       </header>
-      {(busy || operationError || notice) && <div className={`banner ${operationError ? "failure" : busy ? "" : "ok"}`} role={operationError ? "alert" : "status"}>
+      {offline && <div className="banner failure" role="alert" data-testid="offline-banner">
+        <span>서버에 연결할 수 없습니다. 자동으로 다시 연결하는 중…{retries > 0 && ` (${retries}번째 시도)`} 계속되면 서버(start.cmd)가 켜져 있는지 확인하세요.</span>
+        <button onClick={retryServer}>지금 다시 연결</button>
+      </div>}
+      {!offline && (busy || operationError || notice) && <div className={`banner ${operationError ? "failure" : busy ? "" : "ok"}`} role={operationError ? "alert" : "status"}>
         {busy ?? operationError ?? notice}
         {operationError && <button onClick={() => setOperationError(null)}>닫기</button>}
       </div>}
@@ -1870,11 +1932,13 @@ export function App() {
             rotRequestedDeg={turnDegrees(s.wristOffset ?? null)} frameIndex={curFrameIdx} approx={approxReasons} previewFailure={previewFailure}
             retryApprox={() => { setPreviewFailure(null); setSoftReply([]); previewWarm.current = ""; schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) setSoftSchema(missingOptionalFeatures(doc)); }); setAxesRetry((n) => n + 1); }}
             planeAssist={planeAssist} setPlaneAssist={setPlaneAssist}
+            elbow={s.arm.elbow ?? 0} elbowWhy={!armOn ? "팔 추적을 켜야 바꿀 수 있습니다." : compare === "raw" ? "원본 보기에서는 바꿀 수 없습니다." : null}
+            onElbow={(deg) => { setLastEdit("팔꿈치 방향"); update({ arm: { ...s.arm, elbow: deg } }, "arm"); }}
             nudge={(axis, cm) => { const cur = shiftRef.current ?? [0, 0, 0]; const next: Vec3 = [...cur]; next[axis] = Math.round((next[axis] + cm / 100) * 1000) / 1000; setTouched(true); setLastEdit("손목 이동"); commitShift(clampShift(next).every((x) => x === 0) ? null : clampShift(next)); }}
             correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
             jumpToCameraSettings={() => { setShowInput(true); setTimeout(() => { const el = document.getElementById("camera-view"); el?.scrollIntoView({ block: "center" }); el?.focus(); }, 60); }}
             readOnlyRaw={compare === "raw"} readOnlyLock={corrWhy} reachError={reachError} retryReach={() => { if (reachError) commitShift(reachError.next); }} dragLimit={dragLimit} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
-            fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError}
+            fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError} offline={offline} retryAxes={retryServer}
             lastEdit={lastEdit} canUndo={canUndo} canRedo={canRedo} undo={() => { undo(); setLastEdit(null); }} redo={redo}
             onRotate={(euler) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: eulerTurn(euler) }); }}
             onShift={(next) => { setTouched(true); setLastEdit("손목 이동"); commitShift(next); }}
@@ -2143,7 +2207,7 @@ export function App() {
             <dt>누락</dt><dd>{s.gap === "hold" ? "직전 자세 유지" : s.gap === "rest" ? "기준 자세" : s.strict ? "엄격 검사" : "자동 처리"} · 보간 한도 {s.gapLimit}ms</dd>
           </dl>
           {axes?.warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
-          {axesError && <div className="error" role="alert">{axesError}</div>}
+          {axesError && <div className="error" role="alert">{axesError} <button type="button" className="mini" onClick={retryServer}>다시 시도</button></div>}
           <div className="col">
             <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
             <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>

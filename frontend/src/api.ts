@@ -115,6 +115,8 @@ export interface CompositeTrack {
 export interface ArmOptions {
   enabled: boolean;
   correct_from_wrist?: boolean;
+  /** 팔꿈치 방향(도, -90~90): 어깨-손목 축 둘레로 돌린다. +는 몸 바깥쪽. */
+  elbow_deg?: number;
   first_person?: boolean;
   /** 0~1: 영상에서 추정한 손목 이동을 얼마나 반영할지 */
   strength?: number;
@@ -289,11 +291,16 @@ export function formatDetail(detail: unknown): string {
   return String(detail ?? "알 수 없는 오류");
 }
 
+let connectionLost: () => void = () => {};
+/** 어느 요청이든 서버에 닿지 못하면 알린다(취소한 요청은 제외). 화면은 이를 받아 다시 연결을 시도한다. */
+export const onConnectionLost = (listener: () => void) => { connectionLost = listener; };
+
 async function request(path: string, init?: RequestInit): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(BASE + path, init);
   } catch {
+    if (!init?.signal?.aborted) connectionLost();
     throw new ApiError(0, "로컬 서버에 연결할 수 없습니다. 서버(127.0.0.1:8000)가 실행 중인지 확인하세요.");
   }
   if (!res.ok) {

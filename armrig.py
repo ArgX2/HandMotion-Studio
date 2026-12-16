@@ -47,6 +47,8 @@ class ArmOptions(BaseModel):
     twist_bones: bool = True
     wrist_travel_mm: float = Field(default=45, ge=0, le=45, allow_inf_nan=False)
     correct_from_wrist: bool = False
+    # Player-chosen elbow swivel about the shoulder-wrist line; positive moves it outward.
+    elbow_deg: float = Field(default=0, ge=-90, le=90, allow_inf_nan=False)
     first_person: bool = False
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
     shoulder: float = Field(default=0.35, ge=0, le=1, allow_inf_nan=False)
@@ -464,6 +466,7 @@ class ArmPlan:
         time=0.0,
         pose=None,
         reach_only=False,
+        elbow_deg=0.0,
     ):
         """Local transforms for a wrist target in rig world space.
 
@@ -557,6 +560,13 @@ class ArmPlan:
                     remaining = twist - np.clip(twist * gain, -4 * dt, 4 * dt)
                     p1, n1 = R.from_rotvec(u1 * remaining).apply([p1, n1])
             history.pole, history.time = p1, time
+        if elbow_deg:
+            # After the history, which must keep following the unadjusted bend.
+            # "Outward" is defined for a forward reach with the elbow down, so the
+            # sign stays stable while the pole moves. The wrist does not move.
+            outward = self.view_right if self.side == "Right" else -self.view_right
+            sign = 1 if np.cross(self.view_forward, -self.view_up) @ outward > 0 else -1
+            p1, n1 = R.from_rotvec(u1 * sign * elbow_deg, degrees=True).apply([p1, n1])
         along = (self.l1**2 - self.l2**2 + dist**2) / (2 * dist)
         height = math.sqrt(max(self.l1**2 - along**2, 0))
         elbow = a + u1 * along + p1 * height
@@ -692,7 +702,7 @@ class ArmPlan:
         fore = R.from_matrix(arc(transport.apply(f), unit(v * length - new_upper))) * transport
         return socket, tip, upper, fore, offset
 
-    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False, travel=WRIST_TRAVEL, roll_range=None):
+    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False, travel=WRIST_TRAVEL, roll_range=None, hold_elbow=False):
         a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
         delta = pose["delta"]
         fore = self.ids["forearm"]
@@ -705,9 +715,18 @@ class ArmPlan:
         socket, tip, upper, fore_turn, offset = self.swing_assist(
             pose, fix.delta, None if previous is None else previous[3], dt, travel,
         )
+        # Elbow bend direction before and after the swing assist, seen across the body.
+        outward = self.view_right if self.side == "Right" else -self.view_right
+        def bend_of(vector, axis):
+            flat = vector - axis * (vector @ axis)
+            length = np.linalg.norm(flat)
+            return flat / length if length > 1e-9 else np.zeros(3)
+        solved = bend_of(e - a, unit(t - a))
+        reach_axis = unit(tip - socket)
+        elbow = (bend_of(upper.apply(e - a), reach_axis), outward, min(0.0, float(solved @ outward)))
         local, held, swing, move, state = fix.share(
-            rotation, parent, unit(tip - socket), unit(t - e),
-            None if previous is None else previous[:3], dt, fore_turn, distribute, roll_range,
+            rotation, parent, reach_axis, unit(t - e),
+            None if previous is None else previous[:3], dt, fore_turn, distribute, roll_range, elbow, hold_elbow,
         )
         if "clavicle" in self.order and self.share:
             n = self.ids["clavicle"]
@@ -915,7 +934,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                          rotations=(f.get("rotations") or {}).copy())
                     for f in (state.source or frames)]
         track(plan, m, rows, baseline, options.model_copy(update={"twist_bones": False}),
-              smoothing, gap, [], tilt, shift=shift)
+              smoothing, gap, [], tilt, shift=shift,
+              state=TrackState(state.has_wrist, cancel=state.cancel))
         state.roll_ranges = wrist_fix.roll_ranges(baseline)
     # A detached hand may start at the wrist itself. Its position can still
     # come from IK, but the wrist rotation must be emitted in just one track.
@@ -991,6 +1011,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         q, tr, tip, was = plan.solve(
             target, direction, options.strength, anchor=anchor, pole=pole,
             shoulder_wish=shoulder, history=history, time=t, pose=pose,
+            elbow_deg=options.elbow_deg,
         )
         if rotation is not None:
             parent = plan.parent_world(q)  # once per frame: used by the hold and by the player's correction
@@ -1011,6 +1032,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                     wrist_fix, pose, rotation, parent, previous_share, max(0, t - previous_time),
                     distribute=bool(segments), travel=travel,
                     roll_range=(state.roll_ranges or {}).get(t),
+                    hold_elbow=bool(options.elbow_deg),
                 )
                 previous_time = t
                 fix_held += held
