@@ -4,6 +4,8 @@ import {
   followSingleHand,
   parseWristOffsets,
   parseHandCorrections,
+  parseFingerCurls,
+  effectiveCurl,
   mergeHandCorrections,
   unsupportedCorrectionFields,
   ignoredCorrectionFields,
@@ -439,25 +441,25 @@ describe("parseHandCorrections", () => {
 describe("mergeHandCorrections", () => {
   const stored = { rot: [0.1, 0, 0, 0.995] as [number, number, number, number], shift: [0, 0.02, 0] as [number, number, number], curl: 20 };
   it("keeps the remembered values when the project has none (older project, or saved without corrections)", () => {
-    for (const saved of [undefined, {}, { wristOffset: null, wristShift: null, fingerCurl: 0 }]) {
-      expect(mergeHandCorrections(saved, stored)).toEqual({ wristOffset: stored.rot, wristShift: stored.shift, fingerCurl: 20 });
+    for (const saved of [undefined, {}, { wristOffset: null, wristShift: null, fingerCurl: 0, fingerCurls: {} }]) {
+      expect(mergeHandCorrections(saved, stored)).toEqual({ wristOffset: stored.rot, wristShift: stored.shift, fingerCurl: 20, fingerCurls: {} });
     }
   });
   it("prefers the project's own values per field", () => {
-    expect(mergeHandCorrections({ wristOffset: [0, 0.2, 0, 0.98], fingerCurl: -10 }, stored)).toEqual({ wristOffset: [0, 0.2, 0, 0.98], wristShift: stored.shift, fingerCurl: -10 });
+    expect(mergeHandCorrections({ wristOffset: [0, 0.2, 0, 0.98], fingerCurl: -10 }, stored)).toEqual({ wristOffset: [0, 0.2, 0, 0.98], wristShift: stored.shift, fingerCurl: -10, fingerCurls: {} });
   });
   it("is empty when neither has anything, and ignores damaged values", () => {
-    expect(mergeHandCorrections(undefined, undefined)).toEqual({ wristOffset: null, wristShift: null, fingerCurl: 0 });
-    expect(mergeHandCorrections({ wristOffset: [1, 2], wristShift: "x", fingerCurl: "a" }, null)).toEqual({ wristOffset: null, wristShift: null, fingerCurl: 0 });
+    expect(mergeHandCorrections(undefined, undefined)).toEqual({ wristOffset: null, wristShift: null, fingerCurl: 0, fingerCurls: {} });
+    expect(mergeHandCorrections({ wristOffset: [1, 2], wristShift: "x", fingerCurl: "a", fingerCurls: [1] }, null)).toEqual({ wristOffset: null, wristShift: null, fingerCurl: 0, fingerCurls: {} });
   });
 });
 
 describe("server support for hand corrections", () => {
   it("finds correction fields missing from the server's Clip schema", () => {
     const schema = (fields: string[]) => ({ components: { schemas: { Clip: { properties: Object.fromEntries(fields.map((f) => [f, {}])) } } } });
-    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset", "wrist_shift", "finger_curl"]))).toEqual([]);
-    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset"]))).toEqual(["wrist_shift", "finger_curl"]);
-    expect(unsupportedCorrectionFields(schema(["video"]))).toEqual(["wrist_offset", "wrist_shift", "finger_curl"]);
+    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset", "wrist_shift", "finger_curl", "finger_curls"]))).toEqual([]);
+    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset"]))).toEqual(["wrist_shift", "finger_curl", "finger_curls"]);
+    expect(unsupportedCorrectionFields(schema(["video"]))).toEqual(["wrist_offset", "wrist_shift", "finger_curl", "finger_curls"]);
     expect(unsupportedCorrectionFields(null)).toEqual([]);
     expect(unsupportedCorrectionFields({ components: {} })).toEqual([]);
   });
@@ -467,5 +469,29 @@ describe("server support for hand corrections", () => {
     expect(ignoredCorrectionFields(sent, { wrist_offset: [0.1, 0, 0, 0.99], wrist_shift: null, finger_curl: 10 })).toEqual([]);
     expect(ignoredCorrectionFields({}, { video: "v" })).toEqual([]);
     expect(ignoredCorrectionFields(sent, undefined)).toEqual(["wrist_offset", "finger_curl"]);
+  });
+});
+
+describe("per-finger curls", () => {
+  it("reads known fingers only, clamps to ±90 and drops zeros and junk", () => {
+    expect(parseFingerCurls({ index: 30, pinky: -200, thumb: 0, toe: 10, ring: "x", middle: NaN })).toEqual({ index: 30, pinky: -90 });
+    for (const v of [null, undefined, 5, "a", [1, 2]]) expect(parseFingerCurls(v)).toEqual({});
+  });
+  it("stores per-finger values next to the old single value, which stays the 'all fingers' value", () => {
+    expect(parseHandCorrections('{"a":{"curl":15,"curls":{"index":40}}}')).toEqual({ a: { rot: null, shift: null, curl: 15, curls: { index: 40 } } });
+    // an old entry (only curl) keeps working and gets no per-finger values
+    expect(parseHandCorrections('{"a":{"curl":15}}')).toEqual({ a: { rot: null, shift: null, curl: 15 } });
+    expect(parseHandCorrections('{"a":{"curls":{"ring":-20}}}')).toEqual({ a: { rot: null, shift: null, curl: 0, curls: { ring: -20 } } });
+    expect(parseHandCorrections('{"a":{"curls":{"ring":0,"x":3}}}')).toEqual({});
+  });
+  it("adds the all-fingers value to each finger's own", () => {
+    expect(effectiveCurl({ index: 20 }, 10, "index")).toBe(30);
+    expect(effectiveCurl({ index: 20 }, 10, "ring")).toBe(10);
+    expect(effectiveCurl(undefined, 0, "thumb")).toBe(0);
+  });
+  it("merges per-finger values from the project or else from the remembered ones", () => {
+    const stored = { rot: null, shift: null, curl: 5, curls: { index: 10 } };
+    expect(mergeHandCorrections({ fingerCurls: { ring: 30 } }, stored)).toMatchObject({ fingerCurl: 5, fingerCurls: { ring: 30 } });
+    expect(mergeHandCorrections({}, stored).fingerCurls).toEqual({ index: 10 });
   });
 });

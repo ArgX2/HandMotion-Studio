@@ -1,10 +1,11 @@
-"""Manual finger curl correction: bend or open every finger joint together.
+"""Manual finger curl correction: bend or open each finger on its own.
 
-Fingers move as a group (a fist closes all the joints at once), so the correction is one
-number: degrees of extra curl. Each joint takes a share of it (the fingertip joint a bit
-less) and turns about its own hinge, fixed in the parent bone: the axis square to both
-the finger and the palm's palmar direction, so a positive number closes the hand toward the
-palm and a negative one opens it.
+Every finger (thumb, index, middle, ring, pinky) has its own number: degrees of extra curl.
+The joints of one finger move together (a finger closes all its joints at once): each joint
+takes a share of the finger's number (the fingertip joint a bit less) and turns about its own
+hinge, fixed in the parent bone: the axis square to both the finger and the palm's palmar
+direction, so a positive number closes the finger toward the palm and a negative one opens it.
+A finger whose number is 0 is left exactly as tracked.
 
 Joints keep to what a finger can do. Where the tracked bend is already past a limit it is
 never pulled back; the correction only stops at the limit.
@@ -23,6 +24,7 @@ LIMITS = {
     "finger": {1: (-30.0, 90.0), 2: (-5.0, 110.0), 3: (-10.0, 80.0)},
     "thumb": {1: (-30.0, 60.0), 2: (-10.0, 70.0), 3: (-15.0, 80.0)},
 }
+NAMES = {"thumb": "엄지", "index": "검지", "middle": "중지", "ring": "약지", "pinky": "소지"}
 THUMB_SHARE = 0.6  # the thumb closes less than the fingers for the same slider
 
 
@@ -33,8 +35,8 @@ def unit(v):
 
 class FingerFix:
     def __init__(self, r, m, side, degrees):
-        """r: Rig, m: role -> node, side: "Right" | "Left", degrees: curl to add."""
-        self.degrees = float(degrees)
+        """r: Rig, m: role -> node, side: "Right" | "Left", degrees: finger -> curl to add."""
+        self.degrees = {f: float(degrees.get(f, 0.0)) for f in FINGERS}
         self.joints = {}
         if "wrist" not in m:
             return
@@ -53,6 +55,8 @@ class FingerFix:
         if palmar is None:
             return
         for finger in FINGERS:
+            if not self.degrees[finger]:
+                continue
             for k in (1, 2, 3):
                 role = f"{finger}{k}"
                 if role not in m:
@@ -84,16 +88,16 @@ class FingerFix:
                 parent_world = rigmod.orientation(r.world[node]) @ rest.as_matrix().T
                 share = SHARE[k] * (THUMB_SHARE if finger == "thumb" else 1.0)
                 limits = LIMITS["thumb" if finger == "thumb" else "finger"][k]
-                self.joints[role] = (rest, parent_world.T @ axis, share, limits)
+                self.joints[role] = (rest, parent_world.T @ axis, share, limits, finger)
 
     def apply(self, role, rot):
         """Local rotation of one joint with the curl added. Returns (rotation, held)."""
         joint = self.joints.get(role)
-        if joint is None or self.degrees == 0:
+        if joint is None:
             return rot, False
-        rest, axis, share, (lo, hi) = joint
+        rest, axis, share, (lo, hi), finger = joint
         now = float(np.degrees((rot * rest.inv()).as_rotvec() @ axis))
-        want = now + self.degrees * share
+        want = now + self.degrees[finger] * share
         lo, hi = min(lo, now), max(hi, now)
         held = want > hi + 1e-9 or want < lo - 1e-9
         extra = min(max(want, lo), hi) - now
@@ -102,15 +106,27 @@ class FingerFix:
         return R.from_rotvec(axis * np.radians(extra)) * rot, held
 
 
+def per_finger(curl=0.0, curls=None):
+    """Finger -> degrees: the all-finger `curl` plus each finger's own number."""
+    return {f: float(curl) + float((curls or {}).get(f, 0.0)) for f in FINGERS}
+
+
+def finger_of(role):
+    return role.rstrip("123")
+
+
 def build(r, m, side, degrees):
-    """FingerFix, or None when there is nothing to add."""
-    if not degrees:
+    """FingerFix, or None when there is nothing to add. degrees: finger -> curl."""
+    if not any(degrees.get(f) for f in FINGERS):
         return None
     fix = FingerFix(r, m, side, degrees)
     return fix if fix.joints else None
 
 
 def describe(held):
+    """held: finger -> number of joint rotations whose correction hit a limit."""
+    held = {f: n for f, n in held.items() if n}
     if not held:
         return None
-    return f"손가락 관절 가동 범위 때문에 {held}개 관절 회전의 구부림 보정이 제한되었습니다"
+    names = ", ".join(f"{NAMES[f]} {n}개" for f, n in held.items())
+    return f"손가락 관절 가동 범위 때문에 구부림 보정이 제한되었습니다: {names} 관절 회전"

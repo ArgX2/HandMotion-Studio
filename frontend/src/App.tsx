@@ -46,6 +46,9 @@ import {
   parseWristOffsets,
   parseHandCorrections,
   mergeHandCorrections,
+  FINGER_NAMES,
+  effectiveCurl,
+  type FingerCurls,
   unsupportedCorrectionFields,
   ignoredCorrectionFields,
   type HandCorrections,
@@ -85,8 +88,10 @@ interface Settings {
   wristOffset: Quat4 | null;
   /** 손목 위치 보정(미터, 월드 축): 팔 IK 의 손목 목표에 더한다. 팔 추적이 켜져 있어야 반영된다. */
   wristShift: Vec3 | null;
-  /** 손가락 구부림 보정(도): 모든 손가락 관절에 함께 더한다. 양수는 쥐는 쪽, 음수는 펴는 쪽. */
+  /** 손가락 구부림 "전체" 보정(도): 다섯 손가락 모두에 더한다. 양수는 쥐는 쪽, 음수는 펴는 쪽. */
   fingerCurl: number;
+  /** 손가락별 구부림 보정(도). 한 손가락의 관절은 그 값 하나로 함께 구부러진다. 0 인 손가락은 없다. */
+  fingerCurls: FingerCurls;
 }
 const DEFAULTS: Settings = {
   start: 0,
@@ -115,6 +120,7 @@ const DEFAULTS: Settings = {
   wristOffset: null,
   wristShift: null,
   fingerCurl: 0,
+  fingerCurls: {},
 };
 type Mode = "numeric" | "standard" | "mannequin" | "custom";
 type TrackAttempt = { video: VideoMeta; start: number; end: number; backend: api.Backend; adoptSide: boolean; job?: JobInfo };
@@ -138,7 +144,7 @@ function loadHandCorrections(): Record<string, HandCorrections> {
 function storeHandCorrections(videoId: string, c: HandCorrections) {
   try {
     const all = loadHandCorrections();
-    if (c.rot || c.shift || c.curl) all[videoId] = c;
+    if (c.rot || c.shift || c.curl || Object.keys(c.curls ?? {}).length) all[videoId] = c;
     else delete all[videoId];
     localStorage.setItem(HAND_CORRECTION_KEY, JSON.stringify(all));
   } catch { /* 저장이 막혀도 이번 작업에서는 그대로 쓸 수 있다. */ }
@@ -274,6 +280,10 @@ export function App() {
   const [axesOffset, setAxesOffset] = useState<Quat4 | null>(null);
   /** 실행 중인 서버가 모르는 손 보정 항목(예전 코드로 떠 있는 서버 프로세스). 있으면 보정은 화면에서 잠깐 보이다가 되돌아간다. */
   const [staleServer, setStaleServer] = useState<string[]>([]);
+  /** 위치 보정이 팔이 닿는 한계에서 멈췄을 때: 요청한 값과 실제로 닿는 값(미터). */
+  const [reachNote, setReachNote] = useState<{ asked: Vec3; applied: Vec3 } | null>(null);
+  /** 지금 화면의 계산 결과에 들어 있는 위치 보정(아직 못 따라온 만큼을 임시로 보여 주는 데 쓴다). */
+  const [axesShift, setAxesShift] = useState<Vec3 | null>(null);
   /** 서버에 연결하지 못해 결과 계산이 실패했을 때 몇 번째 재시도인지. 서버를 다시 시작하는 동안 3D 결과(와 보정)가 사라진 채 남지 않게 한다. */
   const [axesRetry, setAxesRetry] = useState(0);
   const [fov, setFov] = useState(FOV_DEFAULT);
@@ -367,6 +377,7 @@ export function App() {
         wristOffset: loadHandCorrections()[v.id]?.rot ?? null,
         wristShift: loadHandCorrections()[v.id]?.shift ?? null,
         fingerCurl: loadHandCorrections()[v.id]?.curl ?? 0,
+        fingerCurls: loadHandCorrections()[v.id]?.curls ?? {},
         end: Math.min(v.times.length - 1, Math.round(v.fps * 2) - 1),
       },
     );
@@ -604,20 +615,55 @@ export function App() {
   useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
   const offsetRef = useRef<Quat4 | null>(null);
   offsetRef.current = s.wristOffset ?? null;
+  /** 사용자가 지금 원하는 위치 보정: 닿는 값을 확인하는 동안은 요청한 값, 그 밖에는 저장된 값. */
+  const [shiftPreview, setShiftPreview] = useState<Vec3 | null | undefined>(undefined);
+  const wantShift = shiftPreview !== undefined ? shiftPreview : (s.wristShift ?? null);
   const shiftRef = useRef<Vec3 | null>(null);
-  shiftRef.current = s.wristShift ?? null;
+  shiftRef.current = wantShift;
+  // 위치 보정을 확정한다: 값을 바로 반영해 화면에 임시로 보여 주고, 서버에서 팔이 실제로 닿는 값을 받아 그보다 크면 그 값으로 줄인다.
+  // 닿는 한계를 넘는 값이 저장되면 되돌려도 한참 움직임이 없는 구간("죽은 구간")이 생기기 때문이다.
+  const reachSeq = useRef(0);
+  const reachBody = useRef<() => api.Clip | null>(() => null);
+  const armOnRef = useRef(false);
+  armOnRef.current = armOn;
+  const commitShift = useCallback((next: Vec3 | null, recheck = false) => {
+    const mine = recheck ? reachSeq.current : ++reachSeq.current;
+    const body = reachBody.current();
+    const check = !!next && !!body && armOnRef.current;
+    if (!recheck) {
+      setReachNote(null);
+      if (check) setShiftPreview(next); // 화면에는 바로 보여 주고, 저장은 닿는 값을 확인한 뒤에 한다(계산을 두 번 하지 않으려고)
+      else {
+        setShiftPreview(undefined);
+        update({ wristShift: next });
+      }
+    }
+    if (!check) return;
+    api.computeReach({ ...body, wrist_shift: next }).then((res) => {
+      if (mine !== reachSeq.current) return;
+      if (recheck && !res.limited) return;
+      const applied = (res.limited ? res.wrist_shift.map((v) => Math.round(v * 1000) / 1000) : next) as Vec3;
+      update({ wristShift: applied.every((v) => v === 0) ? null : applied });
+      setShiftPreview(undefined);
+      if (res.limited) setReachNote({ asked: res.requested, applied });
+    }).catch(() => {
+      if (mine !== reachSeq.current || recheck) return;
+      update({ wristShift: next });
+      setShiftPreview(undefined);
+    });
+  }, [update]);
   useEffect(() => {
     if (!viewer.current) return;
     viewer.current.onWristTurn = (turn) => update({ wristOffset: composeTurn(turn, offsetRef.current) });
-    viewer.current.onWristShift = (d) => update({ wristShift: addShift(shiftRef.current, d) });
+    viewer.current.onWristShift = (d) => commitShift(addShift(shiftRef.current, d));
     viewer.current.onWristDragStart = () => { // 재생 중에 돌리면 프레임이 바뀌며 돌린 모양이 사라지므로 멈춘다
       videoEl.current?.pause();
       setPlaying(false);
     };
-  }, [viewerReady, update]);
+  }, [viewerReady, update, commitShift]);
   useEffect(() => {
-    if (video) storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0 });
-  }, [video, s.wristOffset, s.wristShift, s.fingerCurl]);
+    if (video) storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0, curls: s.fingerCurls ?? {} });
+  }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls]);
   useEffect(
     () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity }),
     [layers.mesh, layers.joints, layers.grid, layers.meshOpacity, rig],
@@ -665,10 +711,13 @@ export function App() {
         ...(tuned && s.wristOffset ? { wrist_offset: s.wristOffset } : {}),
         ...(tuned && s.wristShift ? { wrist_shift: s.wristShift } : {}),
         ...(tuned && s.fingerCurl ? { finger_curl: s.fingerCurl } : {}),
+        ...(tuned && Object.keys(s.fingerCurls ?? {}).length ? { finger_curls: s.fingerCurls } : {}),
       };
     },
-    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
+    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
+  reachBody.current = () => clipBody(s.smoothing, s.gap);
+  const hasCurls = Object.keys(s.fingerCurls ?? {}).length > 0;
   const ready = !!selRaw && mappingOk && !!rig;
   useEffect(() => {
     if (!ready) {
@@ -690,6 +739,7 @@ export function App() {
         if (ignored.length) setStaleServer((prev) => [...new Set([...prev, ...ignored])]);
         setAxes(a);
         setAxesOffset((body.wrist_offset as Quat4 | undefined) ?? null);
+        setAxesShift((body.wrist_shift as Vec3 | undefined) ?? null);
         setAxesError(null);
         setAxesPending(false);
         const raw = await api.computeAxes(clipBody(0, null, false, false)!).catch(() => null);
@@ -764,6 +814,20 @@ export function App() {
   // 손목 회전 기즈모: 추적 결과가 있고 손목이 출력에 포함될 때만, 기존 애니메이션 합성 중에는 쓰지 않는다.
   const gizmoWrist = gizmoOn && !!shown && !comp && selected.includes("wrist") && !s.both && !staleServer.length ? (effMapping.wrist ?? null) : null;
   // 팔 추적이 꺼지면 이동 기즈모는 쓸 수 없으므로(버튼도 비활성) 회전으로 돌아간다. 이동 모드가 남아 있으면 옮겨도 아무 일도 일어나지 않는다.
+  const translateWhy = s.composite
+    ? "기존 애니메이션과 합성 중에는 팔 추적을 쓰지 않습니다."
+    : !armCapable
+      ? "이 모델에 상완·전완 팔 본이 연결되어 있지 않아 쓸 수 없습니다(‘대상 선택’에서 UE 마네킹 같은 팔이 있는 모델을 고르세요)."
+      : "팔 추적이 꺼져 있어 쓸 수 없습니다. 편집 패널 ‘팔·어깨 구조’에서 ‘손목 움직임 따라가기’를 켜세요.";
+  // 이미 저장되어 있던(예: 예전에 끌어 둔) 위치 보정이 팔 도달 범위를 넘으면, 값별로 한 번만 닿는 범위로 맞춘다.
+  const reachChecked = useRef("");
+  const outOfReach = armOn && !!s.wristShift && !axesPending && !!shown?.warnings?.some((w) => w.includes("도달 범위"));
+  useEffect(() => {
+    const key = outOfReach ? JSON.stringify(s.wristShift) : "";
+    if (!key || reachChecked.current === key) return;
+    reachChecked.current = key;
+    commitShift(s.wristShift ?? null, true); // 이미 있는 값을 확인만 한다(알림을 지우거나 값을 다시 쓰지 않는다)
+  }, [outOfReach, s.wristShift, commitShift]);
   const gizmoModeNow = gizmoMode === "translate" && !armOn ? "rotate" : gizmoMode;
   useEffect(() => {
     void rigReady.current.then(() => viewer.current?.setWristGizmo(gizmoWrist, gizmoModeNow));
@@ -771,15 +835,23 @@ export function App() {
   // 서버 계산이 끝나기 전에도 방금 돌린 손목 보정이 화면에서 되돌아가지 않게, 결과에 아직 없는 만큼을 얹어 둔다.
   const pendingRot = shown && shown === axes ? pendingTurn(s.wristOffset ?? null, axesOffset) : null;
   const pendingKey = pendingRot ? pendingRot.map((v) => v.toFixed(6)).join() : "";
+  const pendingMove: Vec3 | null =
+    armOn && shown && shown === axes && wantShift
+      ? (wantShift.map((v, i) => v - (axesShift?.[i] ?? 0)) as Vec3)
+      : armOn && shown && shown === axes && axesShift
+        ? (axesShift.map((v) => -v) as Vec3)
+        : null;
+  const pendingMoveKey = pendingMove ? pendingMove.map((v) => v.toFixed(4)).join() : "";
   useEffect(() => {
     void rigReady.current.then(() => {
       viewer.current?.setPendingWristTurn(effMapping.wrist ?? null, pendingRot);
+      viewer.current?.setPendingWristShift(effMapping.wrist ?? null, pendingMove);
       if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
       else if (poseInfo.has) viewer.current?.setPoses(poseList);
       else viewer.current?.resetPose();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, effMapping.wrist]);
+  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, pendingMoveKey, effMapping.wrist]);
 
   // ---------- 재생 ----------
   useEffect(() => {
@@ -923,7 +995,7 @@ export function App() {
   if (s.composite && mode !== "numeric" && anim && !compositeFits(s.composite.insert, duration, anim.duration))
     glbBlockers.push(`합성 구간(삽입 ${s.composite.insert}초 + 길이 ${duration.toFixed(3)}초)이 기존 애니메이션 길이 ${anim.duration.toFixed(3)}초를 넘습니다.`);
   // 옛 서버는 보정 항목을 모르고 버리므로, 그대로 저장하면 보정이 빠진 파일이 조용히 만들어진다.
-  if (staleServer.length && (s.wristOffset || s.wristShift || s.fingerCurl))
+  if (staleServer.length && (s.wristOffset || s.wristShift || s.fingerCurl || hasCurls))
     glbBlockers.push("실행 중인 서버가 손 보정을 지원하지 않는 예전 코드라 보정이 빠진 파일이 저장됩니다. 서버를 완전히 종료하고 start.cmd로 다시 시작하세요.");
   if (axesError) glbBlockers.push("결과 계산 오류: " + axesError);
   else if (tracking) glbBlockers.unshift("영상 분석 중입니다.");
@@ -1083,7 +1155,7 @@ export function App() {
         <button onClick={undo} disabled={!canUndo}>실행 취소</button>
         <button onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
-          onClick={() => video && reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) })}
+          onClick={() => video && reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) })}
           disabled={!video}
         >
           설정 초기화
@@ -1347,13 +1419,13 @@ export function App() {
           <span className="sep" />
           <span className="muted" data-testid="wrist-shift" title="월드 축 기준 손목 위치 이동(cm). 팔 IK 의 손목 목표에 더해지며 팔이 닿는 범위까지만 따라갑니다. 숫자를 입력하고 Enter를 누르면 적용됩니다.">손목 위치</span>
           {(["X", "Y", "Z"] as const).map((axis, i) => {
-            const cm = (s.wristShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
+            const cm = (wantShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
             const commit = (el: HTMLInputElement) => {
               const v = el.valueAsNumber;
               if (!Number.isFinite(v)) { el.value = cm[i].toFixed(1); return; }
               const next: Vec3 = [cm[0] / 100, cm[1] / 100, cm[2] / 100];
               next[i] = Math.max(-100, Math.min(100, v)) / 100;
-              update({ wristShift: next.every((x) => x === 0) ? null : next });
+              commitShift(next.every((x) => x === 0) ? null : next);
             };
             return (
               <label key={axis} className="axis-input">{axis}
@@ -1363,16 +1435,44 @@ export function App() {
             );
           })}
           <span className="sep" />
-          <label title="모든 손가락 관절을 한꺼번에 더 구부리거나(+) 폅니다(−). 관절마다 사람 손가락이 구부러질 수 있는 범위까지만 적용됩니다.">손가락 구부림 {s.fingerCurl > 0 ? "+" : ""}{s.fingerCurl}°
-            <input type="range" min={-90} max={90} step={1} value={s.fingerCurl ?? 0} disabled={!shown || !!comp || s.both || !!staleServer.length} aria-label="손가락 구부림 보정(도)" onChange={(e) => update({ fingerCurl: +e.target.value }, "curl")} />
-          </label>
           <span className="sep" />
-          {(!!s.wristOffset || !!s.wristShift || !!s.fingerCurl) && <button type="button" onClick={() => update({ wristOffset: null, wristShift: null, fingerCurl: 0 })}>보정 모두 초기화</button>}
-          {axesPending && (!!s.wristOffset || !!s.wristShift || !!s.fingerCurl) && <span className="muted" role="status">보정 반영 중…</span>}
+          {(!!s.wristOffset || !!s.wristShift || !!s.fingerCurl || hasCurls) && <button type="button" onClick={() => { commitShift(null); update({ wristOffset: null, fingerCurl: 0, fingerCurls: {} }); }}>보정 모두 초기화</button>}
+          {(axesPending || shiftPreview !== undefined) && (!!s.wristOffset || !!wantShift || !!s.fingerCurl || hasCurls) && <span className="muted" role="status" data-testid="correction-pending">보정 반영 중…</span>}
+          {!armOn && <span className="muted" data-testid="translate-why">이동(위치 보정): {translateWhy}</span>}
+          {reachNote && (
+            <span className="warn" role="status" data-testid="reach-note" title={`요청한 값(cm): ${reachNote.asked.map((v) => (v * 100).toFixed(1)).join(", ")} → 적용된 값(cm): ${reachNote.applied.map((v) => (v * 100).toFixed(1)).join(", ")}`}>
+              ⚠ 팔이 닿는 한계라 위치 보정이 {reachNote.applied.map((v, i) => (Math.abs(v - reachNote.asked[i]) > 0.0005 ? `${"XYZ"[i]} ${(v * 100).toFixed(1)}cm(요청 ${(reachNote.asked[i] * 100).toFixed(1)}cm)` : null)).filter(Boolean).join(", ")}에서 멈췄습니다
+            </span>
+          )}
           {!!s.wristShift && !armOn && <span className="warn">⚠ 위치 보정은 팔 추적을 켜야 반영됩니다</span>}
           {!!shown?.warnings?.some((w) => w.includes("가동 범위")) && <span className="warn" title="사람이 꺾을 수 있는 범위를 넘는 부분은 제한하고 적용했습니다">⚠ 일부는 가동 범위로 제한</span>}
           {!!s.wristShift && armOn && !!shown?.warnings?.some((w) => w.includes("도달 범위")) && <span className="warn" role="status" title="팔이 닿는 범위를 넘는 위치는 닿는 곳까지만 이동합니다">⚠ 손목 위치가 팔 도달 범위로 제한됨</span>}
           <span className="muted" title="이 영상에 저장되어 다시 열어도 그대로 반영됩니다">영상별로 기억</span>
+        </div>
+        <div className="toolbar finger-correction" data-testid="finger-correction">
+          <b>손가락 보정</b>
+          {FINGER_NAMES.map((f) => {
+            const own = s.fingerCurls?.[f] ?? 0;
+            const total = effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f);
+            const sign = (v: number) => (v > 0 ? "+" : "") + v;
+            return (
+              <label key={f} className={own || s.fingerCurl ? "finger on" : "finger"} data-finger={f}
+                title={`${FINGER_KO[f]}의 모든 관절을 함께 구부립니다(+) 또는 폅니다(−). 관절마다 사람 손가락이 구부러질 수 있는 범위까지만 적용됩니다.${s.fingerCurl ? ` "전체" ${sign(s.fingerCurl)}°가 더해져 실제로는 ${sign(total)}°입니다.` : ""}`}>
+                <span className="finger-name">{FINGER_KO[f]} <b>{sign(own)}°</b>{!!s.fingerCurl && own !== total && <span className="muted"> (적용 {sign(total)}°)</span>}</span>
+                <input type="range" min={-90} max={90} step={1} value={own} disabled={!shown || !!comp || s.both || !!staleServer.length} aria-label={`${FINGER_KO[f]} 구부림 보정(도)`}
+                  onChange={(e) => { const v = +e.target.value; const next = { ...s.fingerCurls }; if (v) next[f] = v; else delete next[f]; update({ fingerCurls: next }, "curl-" + f); }} />
+                {own !== 0 && <button type="button" className="mini" aria-label={`${FINGER_KO[f]} 보정 초기화`} title={`${FINGER_KO[f]} 보정을 0으로`} onClick={() => { const next = { ...s.fingerCurls }; delete next[f]; update({ fingerCurls: next }); }}>×</button>}
+              </label>
+            );
+          })}
+          <span className="sep" />
+          <label className={s.fingerCurl ? "finger on all" : "finger all"} title="다섯 손가락 모두에 같은 값을 더합니다. 손가락별 값은 그대로 두고 그 위에 더해지므로, 0으로 돌리면 손가락별 값만 남습니다.">
+            <span className="finger-name">전체 <b>{s.fingerCurl > 0 ? "+" : ""}{s.fingerCurl}°</b></span>
+            <input type="range" min={-90} max={90} step={1} value={s.fingerCurl ?? 0} disabled={!shown || !!comp || s.both || !!staleServer.length} aria-label="손가락 전체 구부림 보정(도)" onChange={(e) => update({ fingerCurl: +e.target.value }, "curl")} />
+            {!!s.fingerCurl && <button type="button" className="mini" aria-label="전체 보정 초기화" onClick={() => update({ fingerCurl: 0 })}>×</button>}
+          </label>
+          {(hasCurls || !!s.fingerCurl) && <button type="button" onClick={() => update({ fingerCurl: 0, fingerCurls: {} })}>손가락 모두 초기화</button>}
+          {(hasCurls || !!s.fingerCurl) && <span className="muted" data-testid="finger-summary">{[...FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).map((f) => FINGER_KO[f])].join("·")} 보정 중</span>}
         </div>
         <div className={only3d ? "stage only-3d" : "stage"}>
           <div className="pane video-pane">

@@ -30,6 +30,7 @@ import fbxio
 import follow
 import motion
 import outputs
+import reach
 import rig
 import wristfix
 import tracking
@@ -557,9 +558,17 @@ class Clip(Span):
     wrist_shift: list[Annotated[float, Field(allow_inf_nan=False, ge=-1, le=1)]] | None = Field(
         default=None, min_length=3, max_length=3
     )
-    # Finger correction: degrees of extra curl for every finger joint together
-    # (positive closes the hand, negative opens it), see fingerfix.py.
+    # Finger correction (positive closes the finger, negative opens it), see fingerfix.py:
+    # `finger_curls` is degrees of extra curl per finger (thumb, index, middle, ring, pinky; the
+    # joints of one finger move together), `finger_curl` is added to every finger on top.
     finger_curl: float = Field(default=0.0, ge=-90, le=90, allow_inf_nan=False)
+    finger_curls: (
+        dict[
+            Literal["thumb", "index", "middle", "ring", "pinky"],
+            Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)],
+        ]
+        | None
+    ) = None
 
 
 def side_mapping(clip, r, side):
@@ -747,9 +756,11 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     fix = None
     mine = side == clip.side and not clip.composite  # corrections are for the clip's own hand
     if mine:
-        curl = fingerfix.build(r, m, side, clip.finger_curl)
+        curl = fingerfix.build(
+            r, m, side, fingerfix.per_finger(clip.finger_curl, clip.finger_curls)
+        )
         if curl is not None:
-            held = 0
+            held = {}
             for f in result["frames"]:
                 if not f.get("rotations"):
                     continue
@@ -759,8 +770,9 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                     rot, was = curl.apply(role, R.from_quat(f["rotations"][role]))
                     f["rotations"][role] = rot.as_quat().tolist()
                     f["axes"][role] = rot.as_matrix().T.tolist()
-                    held += was
-            if held:
+                    finger = fingerfix.finger_of(role)
+                    held[finger] = held.get(finger, 0) + was
+            if any(held.values()):
                 warnings.append(fingerfix.describe(held))
     shift = None
     if clip.wrist_shift is not None and mine and any(clip.wrist_shift):
@@ -889,6 +901,38 @@ def both_hands(clip, r, doc, blob):
     if not parts:
         raise ValueError("No detected hand")
     return parts, notes
+
+
+@app.post("/api/reach")
+def reach_of_shift(clip: Clip):
+    """The wrist position correction the arm can actually follow (see reach.py).
+
+    Returns the requested shift cut to the arm's reach per axis. Without arm tracking, with two
+    hands or a composite nothing limits it: the request comes back unchanged.
+    """
+    request = list(clip.wrist_shift or [0.0, 0.0, 0.0])
+    plain = {"wrist_shift": request, "requested": request, "limited": False, "arm": False}
+    if not any(request) or not clip.arm.enabled or clip.both or clip.composite:
+        return plain
+    r = load_rig(clip.rig)[0]
+    m, rows, warnings = poses(clip, r, clip.side)
+    result = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)
+    try:
+        plan = arm_plan(clip, r, m, clip.side)
+    except AppError as e:
+        if e.issue.code != "ARM_ROLES_MISSING":
+            raise
+        return plain
+    applied, limited = reach.clamp(
+        plan, m, rows, result["frames"], clip.arm, clip.smoothing, clip.gap,
+        camera.camera_tilt(clip.roll, clip.pitch), request,
+    )
+    return {
+        "wrist_shift": applied.tolist(),
+        "requested": request,
+        "limited": limited,
+        "arm": True,
+    }
 
 
 @app.post("/api/axes")

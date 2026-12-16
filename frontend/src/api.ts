@@ -140,6 +140,8 @@ export interface Clip {
   wrist_shift?: [number, number, number];
   /** 손가락 구부림 보정(도): 모든 손가락 관절에 함께 더한다(양수=쥐기, 음수=펴기) */
   finger_curl?: number;
+  /** 손가락별 구부림 보정(도): 그 손가락의 모든 관절이 함께 구부러진다. finger_curl 은 그 위에 모든 손가락에 더해진다 */
+  finger_curls?: Partial<Record<"thumb" | "index" | "middle" | "ring" | "pinky", number>>;
   arm?: ArmOptions;
   strict?: boolean;
   fbx_preset?: FbxPreset;
@@ -325,6 +327,14 @@ export const mapRig = async (
 export const getStance = async (rig: string, active: Side[], mapping?: Record<string, number>, mapping_left?: Record<string, number>): Promise<{ arms: ArmResult[] }> =>
   (await request("/stance", json({ rig, active, mapping, mapping_left }))).json();
 
+/** 팔이 실제로 닿는 손목 위치 보정(요청을 축마다 닿는 곳까지 줄인 값). */
+export interface ReachResult {
+  wrist_shift: [number, number, number];
+  requested: [number, number, number];
+  limited: boolean;
+  arm: boolean;
+}
+export const computeReach = async (clip: Clip): Promise<ReachResult> => (await request("/reach", json(clip))).json();
 export const computeAxes = async (clip: Clip): Promise<AxesResult> =>
   (await request("/axes", json(clip))).json();
 export interface BuiltFile {
