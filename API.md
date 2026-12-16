@@ -79,7 +79,7 @@ Errors are `{"detail": {code, message, where, fix, fallback?, data?, issues?}}` 
 | REQUEST_INVALID | 422 | request body values invalid |
 | INTERNAL | 500 | anything unexpected |
 
-Verification tools (need Blender): `blender_probe.py` dumps a re-imported GLB/FBX and `roundtrip_report.py` compares it with the written animation. Import with guess_original_bind_pose off: Blender's default import moves bones of rigs whose inverse bind matrices of unweighted joints are placeholders.
+Verification tools (need Blender): `tools/blender_probe.py` dumps a re-imported GLB/FBX and `python -m tools.roundtrip_report` compares it with the written animation. Import with guess_original_bind_pose off: Blender's default import moves bones of rigs whose inverse bind matrices of unweighted joints are placeholders.
 
 ## Tracking backends and correction (tracking-quality)
 - backend (Span and Clip, default auto): auto = MediaPipe VIDEO mode, then re-detection on a crop around the last hand and around an RTMDet-hand box (optional rtmdet_hand.onnx) for frames with no hand; mediapipe = VIDEO mode only; legacy = the earlier per-frame IMAGE detection. Each backend has its own observation cache, so switching backends analyses again. raw hands carry source (mediapipe-video, mediapipe-image, mediapipe-crop-previous, mediapipe-crop-rtmdet) and score; GET /raw returns tracking = {backend, sources, frames_with_hands, fallback_frames}. Pass the same backend to /raw, /poses, /axes, /glb and /fbx.

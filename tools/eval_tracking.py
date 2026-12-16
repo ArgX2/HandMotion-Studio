@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tracking_metrics as T
 
-import tracking
+from src.capture import tracking
 
 
 def observe(path, backend, image_primary=False, limit=None):

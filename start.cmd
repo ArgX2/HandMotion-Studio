@@ -1,6 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+rem PowerShell 7 passes its module path on, which hides Get-FileHash from powershell.exe.
+set "PSModulePath="
 if not exist .venv\Scripts\python.exe (
   py -3.13 -m venv .venv || goto fail
 )
@@ -20,14 +22,14 @@ if /i "%~1"=="test" (
   exit /b
 )
 if exist frontend\package.json (
-  .venv\Scripts\python.exe build_editor.py || goto fail
+  .venv\Scripts\python.exe tools\build_editor.py || goto fail
 )
 set "HANDMOTION_OPEN="
 if /i not "%~1"=="server" (
   set "HANDMOTION_OPEN=1"
   set "UVICORN_PORT=8000"
 )
-.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1
+.venv\Scripts\python.exe -m uvicorn src.api.server:app --host 127.0.0.1
 set "CODE=%errorlevel%"
 echo %date% %time% server exit code %CODE% >> .data\exit.log
 if not "%CODE%"=="0" (echo Server stopped with an error. See the messages above. & pause)

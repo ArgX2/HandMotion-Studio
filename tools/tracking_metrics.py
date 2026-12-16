@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import follow
+from src.capture import follow
 
 BONES = [(a, a + 1) for f in range(5) for a in range(1 + 4 * f, 4 + 4 * f)] + [
     (0, 1 + 4 * f) for f in range(5)

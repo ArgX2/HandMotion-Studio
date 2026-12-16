@@ -101,6 +101,18 @@ $env:HANDMOTION_BLENDER = 'D:\Blender\blender.exe'
 
 ## 개발
 
+```text
+src/          서버 코드
+  api/        HTTP API (server.py)
+  capture/    영상에서 손 추적
+  core/       리그, 보간·필터, 합성, 출력, 검증, 오류
+  arm/        팔 IK, 손목·손가락 보정, 도달 범위, 카메라 좌표
+  export/     FBX · .blend 변환 (Blender 스크립트 포함)
+tests/        백엔드 테스트
+tools/        빌드·배치 변환·검증 도구 (python -m tools.convert --help)
+frontend/     화면 (React · three.js)
+```
+
 ```powershell
 .\start.cmd server                 # 브라우저를 열지 않고 서버만
 .\start.cmd test                   # 백엔드 테스트

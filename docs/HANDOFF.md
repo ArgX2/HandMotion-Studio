@@ -33,7 +33,7 @@ git checkout ArgX2/integration
 ## 3. 지금까지 한 일
 
 ### 구조
-- 백엔드: FastAPI(`server.py`). 추적 `tracking.py`·`follow.py`(손 연결), 보정·보간 `motion.py`, 리그 이름 규칙·매핑 `rig.py`, 팔 솔버 `armrig.py`, 카메라→리그 좌표 변환 `camera.py`(절대 손목 회전), 오류와 사전 검증 `errors.py`·`validate.py`, 출력 `outputs.py`, FBX `fbxio.py`와 `blender_*.py`.
+- 백엔드: FastAPI(`src/api/server.py`). 추적 `src/capture/`의 `tracking.py`·`follow.py`(손 연결), 보정·보간 `motion.py`, 리그 이름 규칙·매핑 `rig.py`, 팔 솔버 `armrig.py`, 카메라→리그 좌표 변환 `camera.py`(절대 손목 회전), 오류와 사전 검증 `errors.py`·`validate.py`, 출력 `outputs.py`, FBX `fbxio.py`와 `blender_*.py`.
 - 편집기: `frontend/`(React, TypeScript, Three.js, Vite). 통신은 `frontend/src/api.ts`에 집중, 계약은 `frontend/CONTRACT.md`. 한국어 UI.
 - 기획서 P0-A(추적), P0-B(타깃·매핑·기준 자세), P0-C(보정, 출력, 프로젝트 저장)와 T01~T11 합성 검증은 완료.
 
@@ -46,7 +46,7 @@ git checkout ArgX2/integration
 - 손 모드(오른손/왼손/양손): 선택하지 않은 손과 팔은 트랙 없이 기본 자세. 양손은 `follow.pick_both`(손목 위치+속도)로 교차와 라벨 뒤집힘을 처리(합성 시험만).
 - 3D: 기본 손 리그에 양손과 양팔 체인, 리그 메시 화면은 전체를 카메라에 맞춤, "양손·양팔 전체 / 추적 손 확대" 전환. 메시나 스킨이 없으면 이유를 화면에 표시.
 - 출력: GLB(손가락 회전 트랙과 팔 트랙), FBX(기본 축, UE5 축), 축 JSON, 프로젝트 저장·복원. 출력 후 자체 판독 검증. 오류는 구조화 코드와 한국어 안내(표는 API.md).
-- 오프라인: 분석은 로컬 모델만 사용. `offline_windows.py`(AppContainer로 외부 연결 차단, 취소·재개), `http_check.py` 통과. 모델 내려받기 실패 시에도 MediaPipe만으로 동작.
+- 오프라인: 분석은 로컬 모델만 사용. `tools/offline_windows.py`(AppContainer로 외부 연결 차단, 취소·재개), `tools/http_check.py` 통과. 모델 내려받기 실패 시에도 MediaPipe만으로 동작.
 
 ### 검증 요약(2026-12-15, `faf66f6` 기준)
 - ruff, pytest 81, vitest 49, tsc, build 통과.
