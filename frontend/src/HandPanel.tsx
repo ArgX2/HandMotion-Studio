@@ -32,6 +32,16 @@ export interface HandPanelProps {
   reachNote: { asked: Vec3; applied: Vec3 } | null;
   /** 서버가 알려 준 "요청한 회전이 실제로 어떻게 나뉘어 적용되었나". 회전 보정이 없거나 팔 추적이 꺼져 있으면 null. */
   correction: ArmCorrection | null;
+  /** 회전 입력의 현재 요청 크기(도): 화면의 분담 결과가 이전 요청의 것인지 가려내는 데 쓴다. */
+  rotRequestedDeg: number;
+  /** 지금 화면의 표본 번호. */
+  frameIndex: number;
+  /** 서버가 없거나 못 준 기능이 있어 미리보기가 근사인 이유들, 다시 확인. */
+  approx: string[];
+  previewFailure: string | null;
+  retryApprox: () => void;
+  /** 위치를 cm 단위로 조금씩 옮기는 버튼(평면 핸들이 얇아 잡기 어려울 때의 대안). */
+  nudge: (axis: 0 | 1 | 2, cm: number) => void;
   /** 카메라 구도·좌우 반전 설정으로 이동. */
   jumpToCameraSettings: () => void;
   /** 도달 확인 요청이 실패했을 때(조용히 승인하지 않고 보여 준다). */
@@ -144,14 +154,16 @@ const JOINT_KO: [keyof ArmCorrection["joints"], string][] = [["wrist", "손목"]
 const deg = (v: number) => `${v >= 10 ? Math.round(v) : v.toFixed(1)}°`;
 
 /** 요청한 손목 회전이 얼마나 적용되었고 손목·전완·상완·쇄골·스위블이 어떻게 나눠 맡았는지(서버 요약, 평균 각도). */
-function RotationShare({ c, jump }: { c: ArmCorrection; jump: () => void }) {
+function RotationShare({ c, jump, stale, frame }: { c: ArmCorrection; jump: () => void; stale: boolean; frame: number }) {
   const top = Math.max(30, ...JOINT_KO.map(([k]) => c.joints[k].mean));
   return (
-    <div className="hp-share" data-testid="rotation-share" role="group" aria-label="손목 회전이 나뉘어 적용된 결과">
-      <div className="hp-share-head">
+    <details className={`hp-share${stale ? " stale" : ""}`} data-testid="rotation-share" aria-label="손목 회전이 나뉘어 적용된 결과">
+      <summary className="hp-share-head">
         요청 <b>{deg(c.requested)}</b> → 적용 <b>{deg(c.applied.mean)}</b>
         <span className="muted" title="전체 표본의 평균과 범위입니다. 적용 = 손의 월드 방향이 원래보다 얼마나 돌아갔는가"> (평균, {deg(c.applied.min)}~{deg(c.applied.max)})</span>
-      </div>
+        {c.direction_error && <span className="muted" title="목표 방향과 실제 손 방향의 차이(평균)"> · 방향 오차 {deg(c.direction_error.mean)}</span>}
+        {stale && <span className="badge-limit" data-testid="stale-share" title="이 숫자는 직전에 확정된 요청의 결과입니다. 새 요청을 계산 중입니다.">이전 결과</span>}
+      </summary>
       <div className="hp-bars" title="관절마다 보정이 없을 때와 비교한 로컬 회전량(평균). 서로 다른 축의 회전이라 더해도 요청 각도가 되지는 않습니다.">
         {JOINT_KO.map(([k, name]) => (
           <div key={k} className="hp-bar" data-joint={k}>
@@ -166,9 +178,10 @@ function RotationShare({ c, jump }: { c: ArmCorrection; jump: () => void }) {
         <div className="warn" role="status" data-testid="rotation-limited">
           ⚠ 손목이 사람 가동 범위에서 멈춘 표본이 {c.limited}개 있어 요청만큼 돌지 못했습니다. 손등이 거꾸로 보이거나 방향이 어긋나면 수동 회전보다 <b>카메라 구도·좌우 반전</b> 설정이 맞는지 먼저 확인하세요.{" "}
           <button type="button" className="mini" onClick={jump}>카메라 구도 설정으로 이동</button>
+          <span className="muted"> 지금 보는 표본은 {frame}번입니다. 각도를 줄이거나 ‘손목 위치’를 고정하면 덜 어긋납니다.</span>
         </div>
       )}
-    </div>
+    </details>
   );
 }
 
@@ -205,6 +218,12 @@ export function HandPanel(p: HandPanelProps) {
           <span className="muted">보정 없음 · 대상: {p.both ? "양손(보정 없음)" : p.side === "Right" ? "오른손" : "왼손"}, 선택 구간 전체</span>
         )}
       </div>
+      {(p.approx.length > 0 || p.previewFailure) && (
+        <div className="warn" role="status" data-testid="approx-preview">
+          ⚠ 미리보기가 근사입니다: {p.previewFailure ?? `서버에 ${p.approx.join(", ")} 기능이 없습니다(예전 서버)`}. 확정 결과는 서버 응답이 오면 바뀔 수 있습니다.{" "}
+          <button type="button" className="mini" onClick={p.retryApprox}>다시 확인</button>
+        </div>
+      )}
       {p.staleServer.length > 0 && (
         <div className="warn" role="alert" data-testid="stale-server" title={`서버가 모르는 항목: ${p.staleServer.join(", ")}`}>
           ⚠ 서버 버전 불일치 · 손 보정 잠김. 서버를 완전히 종료하고 start.cmd 를 다시 실행하세요.{" "}
@@ -246,6 +265,7 @@ export function HandPanel(p: HandPanelProps) {
           <button type="button" className="mini fixed-h" disabled={!p.wristOffset || !!p.rotWhy} onClick={p.resetRotation} title="손목 회전 보정을 모두 0으로">초기화</button>
         </div>
         <span className="muted why" id="why-rot" hidden={!p.rotWhy}>{p.rotWhy ?? ""}</span>
+        {p.correction && <RotationShare c={p.correction} jump={p.jumpToCameraSettings} frame={p.frameIndex} stale={p.pendingSince != null && Math.abs(p.rotRequestedDeg - p.correction.requested) > 0.5} />}
       </fieldset>
 
       <fieldset className="hp-group" aria-describedby="why-pos">
@@ -261,6 +281,14 @@ export function HandPanel(p: HandPanelProps) {
             </label>
           ))}
           <button type="button" className="mini fixed-h" disabled={!p.wantShift || !!p.posWhy} onClick={p.resetPosition} title="손목 위치 보정을 모두 0으로">초기화</button>
+        </div>
+        <div className="nudge" role="group" aria-label="손목 위치 미세 이동(1cm, Shift 5cm)">
+          {(["X", "Y", "Z"] as const).map((ax, i) => (
+            <span key={ax} className="nudge-pair">
+              <button type="button" className="mini" disabled={!!p.posWhy} aria-label={`${ax} 축 −1cm`} onClick={(e) => p.nudge(i as 0 | 1 | 2, e.shiftKey ? -5 : -1)}>{ax}−</button>
+              <button type="button" className="mini" disabled={!!p.posWhy} aria-label={`${ax} 축 +1cm`} onClick={(e) => p.nudge(i as 0 | 1 | 2, e.shiftKey ? 5 : 1)}>{ax}+</button>
+            </span>
+          ))}
         </div>
         <span className="muted why" id="why-pos" hidden={!p.posWhy}>{p.posWhy ?? ""}</span>
         {p.reachError && (
@@ -303,13 +331,11 @@ export function HandPanel(p: HandPanelProps) {
           })}
         </div>
         <div className="hp-foot">
-          <button type="button" className="mini" disabled={!anyFinger || !!p.fingerWhy} onClick={p.resetFingers}>손가락 모두 초기화</button>
           <span className="muted" data-testid="finger-summary">{anyFinger ? `${FINGER_NAMES.filter((f) => effectiveCurl(p.fingerCurls, p.fingerCurl, f) !== 0).map((f) => FINGER_KO[f]).join("·")} 보정 중` : ""}</span>
           {limitedFingers.length > 0 && <span className="muted" data-testid="finger-limit-note">· 관절 한계: {limitedFingers.map((f) => FINGER_KO[f]).join("·")}</span>}
         </div>
       </fieldset>
 
-      {p.correction && <RotationShare c={p.correction} jump={p.jumpToCameraSettings} />}
       <div className="hp-foot">
         {p.storeOk
           ? <span className="muted" title="이 브라우저에 영상별로 저장되어 다시 열어도 그대로 반영됩니다">이 브라우저에 영상별로 저장</span>
@@ -327,6 +353,7 @@ export function HandPanel(p: HandPanelProps) {
       <div className="hp-row hp-actions">
         <button type="button" disabled={!p.canUndo} onClick={p.undo} title="Ctrl+Z">{p.lastEdit ? `${p.lastEdit} 취소` : "실행 취소"}</button>
         <button type="button" disabled={!p.canRedo} onClick={p.redo} title="Shift+Ctrl+Z">다시 실행</button>
+        <button type="button" disabled={!anyFinger || !!p.fingerWhy} onClick={p.resetFingers} title="손가락 개별·전체 값을 모두 0으로">손가락 초기화</button>
         <button type="button" disabled={!anyCorrection || !!p.readOnlyLock} title="이 영상에 저장된 손목 회전·위치·손가락 보정을 모두 지웁니다(실행 취소로 되돌릴 수 있습니다). 팔·필터 같은 편집 설정은 그대로입니다." onClick={p.resetAll}>이 영상의 보정 모두 삭제</button>
       </div>
       </div>

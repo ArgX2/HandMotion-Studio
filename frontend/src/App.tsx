@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import type { ArmResult, AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
-import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn, pendingTurn, type Quat4, type Vec3 } from "./hand3d";
+import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn, pendingTurn, turnDegrees, type Quat4, type Vec3 } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import { HandPanel } from "./HandPanel";
@@ -47,6 +47,7 @@ import {
   droppedByHand,
   poseNotice,
   migrateLegacyCorrections,
+  clampShift,
   parseFingerLimits,
   fingerPreviewTurns,
   fingerTotals,
@@ -61,6 +62,7 @@ import {
   type FingerCurls,
   type Finger,
   unsupportedCorrectionFields,
+  missingOptionalFeatures,
   ignoredCorrectionFields,
   type HandCorrections,
   DEFAULT_GAP_LIMIT_MS,
@@ -250,6 +252,12 @@ export function App() {
   const [previewUnavailable, setPreviewUnavailable] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // 프로젝트 복원 같은 안내 배너는 몇 초 뒤 닫아 화면 높이를 돌려준다.
+  useEffect(() => {
+    if (!notice) return;
+    const id = setTimeout(() => setNotice(null), 6000);
+    return () => clearTimeout(id);
+  }, [notice]);
   const [operationError, setOperationError] = useState<string | null>(null);
   const operationBusy = useRef(false);
 
@@ -313,6 +321,11 @@ export function App() {
   const [staleSchema, setStaleSchema] = useState<string[]>([]);
   const [staleReply, setStaleReply] = useState<string[]>([]);
   const staleServer = useMemo(() => [...new Set([...staleSchema, ...staleReply])], [staleSchema, staleReply]);
+  // 없어도 편집은 되지만 미리보기가 근사가 되는 기능: 스키마(경로)로 한 번, 응답(finger_hinges)·미리보기 요청 실패로 다시 확인한다. 조용히 넘기지 않는다.
+  const [softSchema, setSoftSchema] = useState<string[]>([]);
+  const [softReply, setSoftReply] = useState<string[]>([]);
+  const [previewFailure, setPreviewFailure] = useState<string | null>(null);
+  const approxReasons = [...new Set([...softSchema, ...softReply, ...(previewFailure ? ["arm_preview"] : [])])];
   const staleReplyRef = useRef<string[]>([]);
   staleReplyRef.current = staleReply;
   const schemaSeq = useRef(0);
@@ -326,6 +339,8 @@ export function App() {
   const [reachError, setReachError] = useState<{ next: Vec3; message: string } | null>(null);
   /** 이동 핸들을 끄는 동안 팔이 닿는 한계에 닿아 미리보기가 멈춰 있는가. */
   const [dragLimit, setDragLimit] = useState(false);
+  const [viewNote, setViewNote] = useState<string | null>(null);
+  const viewNoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 영상 창(3D 위의 작은 창)이 놓일 모서리: 조작 핸들이 있는 손목과 겹치면 겹치지 않는 모서리로 옮긴다. */
   const [viewTick, setViewTick] = useState(0);
   const [insetCorner, setInsetCorner] = useState<"bl" | "br" | "tl" | "tr">("bl");
@@ -574,6 +589,7 @@ export function App() {
       const mine = ++schemaSeq.current;
       void api.getOpenApi().then((doc) => {
         if (!doc || mine !== schemaSeq.current) return; // 늦게 온 이전 확인은 버린다
+        setSoftSchema(missingOptionalFeatures(doc));
         const missing = unsupportedCorrectionFields(doc);
         setStaleSchema(missing);
         if (!missing.length && staleReplyRef.current.length) {
@@ -775,6 +791,7 @@ export function App() {
   }, [update]);
   // 서버가 이 표본 하나를 같은 풀이로 계산한 팔·손목 자세(약 0.1초): 끄는 동안과 놓은 뒤 전체 계산이 올 때까지 쓴다.
   const dragActive = useRef(false);
+  const capTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewGate = useRef(makeGate());
   const previewCtrl = useRef<AbortController | null>(null);
   const [exact, setExact] = useState<{ pose: NonNullable<Parameters<Hand3D["setExactPose"]>[0]>; frame: number } | null>(null);
@@ -792,7 +809,11 @@ export function App() {
     if (over.offset !== undefined) { if (over.offset) clip.wrist_offset = over.offset; else delete clip.wrist_offset; }
     if (over.shift !== undefined) { if (over.shift) clip.wrist_shift = over.shift; else delete clip.wrist_shift; }
     api.computeArmPreview(clip, ctrl.signal).then((res) => {
-      if (!previewGate.current.valid(token) || ctxOf(reachBody.current()) !== ctxOf(body) || !res.arm) return;
+      // 늦게 온 응답은 버린다: 더 새 요청이 나갔거나, 영상·구간·모델 설정이 바뀌었거나, 표본이 바뀌었거나, 원본 보기이거나, 서버 결과가 이미 같은 값을 담았을 때.
+      if (!previewGate.current.valid(token) || ctxOf(reachBody.current()) !== ctxOf(body) || compareRef.current === "raw") return;
+      if ((res.frame ?? idx) !== frameIdxRef.current || (corrAppliedRef.current && !dragActive.current)) return;
+      setPreviewFailure(null);
+      if (!res.arm) return;
       const a = res.arm;
       const pose = {
         nodes: a.nodes.map((n, i) => ({ node: n.node, q: a.frames[0].q[i] })),
@@ -801,14 +822,35 @@ export function App() {
       };
       setExact({ pose, frame: res.frame ?? idx });
       viewer.current?.setExactPose(pose);
-    }).catch(() => undefined);
+    }).catch((e: unknown) => {
+      if (ctrl.signal.aborted || !previewGate.current.valid(token)) return;
+      setPreviewFailure(e instanceof api.ApiError && e.status === 404 ? "서버에 /api/arm_preview 가 없습니다(예전 서버)" : errText(e));
+    });
   }, []);
+  const compareRef = useRef<"corrected" | "raw">("corrected");
+  compareRef.current = compare;
+  const corrAppliedRef = useRef(true);
   useEffect(() => {
     if (!viewer.current) return;
-    viewer.current.onWristDragEnd = () => { dragActive.current = false; };
+    viewer.current.onHeadBlocked = (reason) => {
+      setViewNote(`${reason} 자유 카메라로 바꿨습니다.`);
+      if (viewNoteTimer.current) clearTimeout(viewNoteTimer.current);
+      viewNoteTimer.current = setTimeout(() => setViewNote(null), 7000);
+    };
+    viewer.current.onWristDragEnd = () => { dragActive.current = false; viewer.current?.setMoveCap(null); };
     viewer.current.onDragPreview = (info) => {
       if (info.kind === "rotate") requestPreview({ offset: composeTurn(info.q, offsetRef.current) });
-      else requestPreview({ shift: addShift(shiftRef.current, info.delta) });
+      else {
+        const total = addShift(shiftRef.current, info.delta);
+        requestPreview({ shift: total });
+        // 잠깐 멈추면 서버에 이 방향의 실제 도달 이동을 물어, 그 안으로 미리보기를 더 정확히 제한한다.
+        if (capTimer.current) clearTimeout(capTimer.current);
+        capTimer.current = setTimeout(() => {
+          const body = reachBody.current();
+          if (!body || !total || !dragActive.current) return;
+          api.computeReach({ ...body, wrist_shift: total }).then((res) => { if (dragActive.current) viewer.current?.setMoveCap(res.limited ? res.wrist_shift : null); }).catch(() => undefined);
+        }, 150);
+      }
     };
     viewer.current.onWristTurn = (turn) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: composeTurn(turn, offsetRef.current) }); };
     viewer.current.onMoveLimit = (hit) => setDragLimit(hit);
@@ -904,6 +946,9 @@ export function App() {
         const asked = ignoredCorrectionFields(body as unknown as Record<string, unknown>, a.settings);
         const sent = CORRECTION_FIELDS.some((f) => (body as unknown as Record<string, unknown>)[f] != null);
         if (sent) setStaleReply(asked); // 가장 최신 응답이 판정한다(빈 목록이면 해제)
+        // 손가락 보정을 보냈는데 응답에 hinge·적용각이 없으면 이 서버는 손가락 미리보기를 정확히 할 수 없다.
+        const fingersSent = !!body.finger_curl || Object.keys(body.finger_curls ?? {}).length > 0;
+        setSoftReply(fingersSent && !a.finger_hinges ? ["finger_applied"] : []);
         setAxes(a);
         setAxesOffset((body.wrist_offset as Quat4 | undefined) ?? null);
         setAxesShift((body.wrist_shift as Vec3 | undefined) ?? null);
@@ -1115,6 +1160,22 @@ export function App() {
   const sameVec = (a: readonly number[] | null | undefined, b: readonly number[] | null | undefined) =>
     (a ?? []).length === (b ?? []).length && (a ?? []).every((v, i) => Math.abs(v - (b as readonly number[])[i]) < 1e-9);
   const corrApplied = sameVec(s.wristOffset, axesOffset) && sameVec(wantShift, axesShift);
+  corrAppliedRef.current = corrApplied;
+  // 서버 결과가 지금 값을 담게 되면 아직 오지 않은 미리보기 응답은 모두 무효로 한다(토큰 폐기).
+  useEffect(() => { if (corrApplied) previewGate.current.invalidate(); }, [corrApplied]);
+  // 핸들을 켜면 서버가 이 클립의 팔 계산을 미리 준비하게 조용히 한 번 불러 둔다(첫 호출은 약 1초 걸린다).
+  const previewWarm = useRef("");
+  useEffect(() => {
+    if (!gizmoOn || !armOn || !axes) return;
+    const body = reachBody.current();
+    const key = ctxOf(body);
+    if (!body || previewWarm.current === key) return;
+    previewWarm.current = key;
+    api.computeArmPreview({ ...body, frame: 0 }).catch((e: unknown) => {
+      previewWarm.current = "";
+      setPreviewFailure(e instanceof api.ApiError && e.status === 404 ? "서버에 /api/arm_preview 가 없습니다(예전 서버)" : errText(e));
+    });
+  }, [gizmoOn, armOn, axes, rig, video, s.side, s.start, s.end]);
   const curFrameIdx = axes ? Math.max(0, Math.min(axesIndex, axes.count - 1)) : 0;
   frameIdxRef.current = curFrameIdx;
   wristNodeRef.current = effMapping.wrist;
@@ -1674,6 +1735,9 @@ export function App() {
             <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정본</button>
             <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!ready}>원본(무보정)</button>
           </div>
+          <button type="button" aria-pressed={layers.joints} className={layers.joints ? "on" : ""} title="관절선(본)을 보이거나 숨깁니다(보기 옵션과 같은 설정)" data-testid="toggle-joints" onClick={() => setLayers({ ...layers, joints: !layers.joints })}>관절선<span className="onoff">{layers.joints ? " 켬" : " 끔"}</span></button>
+          <button type="button" aria-pressed={layers.mesh} className={layers.mesh ? "on" : ""} title="캐릭터 메시를 보이거나 숨깁니다(보기 옵션과 같은 설정)" data-testid="toggle-mesh" onClick={() => setLayers({ ...layers, mesh: !layers.mesh })}>메시<span className="onoff">{layers.mesh ? " 켬" : " 끔"}</span></button>
+          {viewNote && <span className="warn" role="status" data-testid="view-note">{viewNote}</span>}
           <details className="viewopts">
             <summary>보기 옵션</summary>
             <div className="viewopts-body">
@@ -1780,6 +1844,9 @@ export function App() {
             gizmoOn={gizmoOn} gizmoMode={gizmoModeNow} setGizmoOn={setGizmoOn} setGizmoMode={setGizmoMode}
             rotWhy={rotWhy} posWhy={posWhy} fingerWhy={fingerWhy} canEnableArm={!armOn && armCapable && !s.composite && !staleServer.length} enableArm={() => update({ arm: { ...s.arm, enabled: true } })}
             staleServer={staleServer} recheckServer={() => { cancelShiftWork(); schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
+            rotRequestedDeg={turnDegrees(s.wristOffset ?? null)} frameIndex={curFrameIdx} approx={approxReasons} previewFailure={previewFailure}
+            retryApprox={() => { setPreviewFailure(null); setSoftReply([]); previewWarm.current = ""; schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) setSoftSchema(missingOptionalFeatures(doc)); }); setAxesRetry((n) => n + 1); }}
+            nudge={(axis, cm) => { const cur = shiftRef.current ?? [0, 0, 0]; const next: Vec3 = [...cur]; next[axis] = Math.round((next[axis] + cm / 100) * 1000) / 1000; setTouched(true); setLastEdit("손목 이동"); commitShift(clampShift(next).every((x) => x === 0) ? null : clampShift(next)); }}
             correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
             jumpToCameraSettings={() => { setShowInput(true); setTimeout(() => { const el = document.getElementById("camera-view"); el?.scrollIntoView({ block: "center" }); el?.focus(); }, 60); }}
             readOnlyRaw={compare === "raw"} readOnlyLock={corrWhy} reachError={reachError} retryReach={() => { if (reachError) commitShift(reachError.next); }} dragLimit={dragLimit} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}

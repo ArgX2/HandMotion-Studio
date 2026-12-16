@@ -7,6 +7,7 @@ import {
   parseFingerCurls,
   migrateLegacyCorrections,
   clampShift,
+  missingOptionalFeatures,
   parseFingerLimits,
   fingerPreviewTurns,
   fingerTotals,
@@ -686,5 +687,15 @@ describe("joint sphere size", () => {
     expect(parseSphereSizes(null)).toEqual({ finger: null, other: null });
     expect(parseSphereSizes('[1,2]')).toEqual({ finger: null, other: null });
     expect(parseSphereSizes({ finger: "x" })).toEqual({ finger: null, other: null });
+  });
+});
+
+describe("optional server features", () => {
+  it("lists routes the server lacks so the editor can say its preview is approximate", () => {
+    expect(missingOptionalFeatures({ paths: { "/api/axes": {}, "/api/reach": {}, "/api/arm_preview": {} } })).toEqual([]);
+    expect(missingOptionalFeatures({ paths: { "/api/axes": {}, "/api/reach": {} } })).toEqual(["arm_preview"]);
+    expect(missingOptionalFeatures({ paths: { "/api/axes": {} } })).toEqual(["arm_preview", "reach"]);
+    expect(missingOptionalFeatures(null)).toEqual([]);
+    expect(missingOptionalFeatures({})).toEqual([]);
   });
 });

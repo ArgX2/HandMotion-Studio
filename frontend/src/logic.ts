@@ -648,6 +648,13 @@ export function mergeHandCorrections(
 export const CORRECTION_FIELDS = ["wrist_offset", "wrist_shift", "finger_curl", "finger_curls"] as const;
 
 /** `/openapi.json` 의 Clip 스키마에서 서버가 모르는 보정 항목. 스키마를 읽지 못하면 판단하지 않는다(빈 목록). */
+/** 없어도 편집은 되지만 미리보기가 근사가 되는 선택 기능(서버 경로)이 이 서버에 없는지. 스키마를 읽지 못하면 판단하지 않는다. */
+export function missingOptionalFeatures(openapi: unknown): string[] {
+  const paths = (openapi as { paths?: Record<string, unknown> } | null)?.paths;
+  if (!paths || typeof paths !== "object") return [];
+  return (["/api/arm_preview", "/api/reach"] as const).filter((p) => !(p in paths)).map((p) => p.slice(5));
+}
+
 export function unsupportedCorrectionFields(openapi: unknown): string[] {
   const props = (openapi as { components?: { schemas?: { Clip?: { properties?: Record<string, unknown> } } } } | null)?.components?.schemas?.Clip?.properties;
   if (!props || typeof props !== "object") return [];
