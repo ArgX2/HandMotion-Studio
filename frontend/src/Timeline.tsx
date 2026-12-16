@@ -9,12 +9,14 @@ interface Props {
   status: Uint8Array | null;
   statusStart: number;
   view: { start: number; end: number } | null;
+  /** 키보드 조작도 view 밖으로 나가지 않는다 */
+  bounded?: boolean;
   onSeek: (frame: number) => void;
   onRange: (start: number, end: number) => void;
 }
 const COLORS = ["#2fb59b", "#e0b43c", "#e8873a", "#9b8fd6", "#d9534f", "#7a838c"];
 
-export function Timeline({ count, start, end, frame, status, statusStart, view, onSeek, onRange }: Props) {
+export function Timeline({ count, start, end, frame, status, statusStart, view, bounded, onSeek, onRange }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const drag = useRef<"start" | "end" | "head" | null>(null);
@@ -67,8 +69,8 @@ export function Timeline({ count, start, end, frame, status, statusStart, view, 
   const pct = (f: number) => `${Math.max(0, Math.min(1, (f - from) / span)) * 100}%`;
   const arrow = (e: React.KeyboardEvent, target: "start" | "end" | "head") => {
     const value = target === "start" ? start : target === "end" ? end : frame;
-    const min = target === "end" ? start : 0;
-    const max = target === "start" ? end : count - 1;
+    const min = target === "end" ? start : bounded ? from : 0;
+    const max = target === "start" ? end : bounded ? to : count - 1;
     const amount = e.shiftKey ? 10 : 1;
     const next = e.key === "Home" ? min : e.key === "End" ? max
       : e.key === "ArrowLeft" ? value - amount : e.key === "ArrowRight" ? value + amount : null;

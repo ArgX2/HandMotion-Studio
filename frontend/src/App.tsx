@@ -5,6 +5,7 @@ import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import { HandPanel } from "./HandPanel";
+import AiPanel from "./AiPanel";
 import { SphereControl, UnitControl } from "./SphereControl";
 import { SPHERE_KEY, clampSphereMm, parseSphereSizes, parseUnit, type UnitGuess } from "./sizes";
 import type { Swaps } from "./logic";
@@ -58,6 +59,8 @@ import {
   CORRECTION_FIELDS,
   mergeHandCorrections,
   type ElbowRange,
+  type FingerRange, type FreeRange,
+  FINGER_RANGE_LIMIT,
   FINGER_NAMES,
   effectiveCurl,
   type FingerCurls,
@@ -107,6 +110,10 @@ interface Settings {
   fingerCurl: number;
   /** 손가락별 구부림 보정(도). 한 손가락의 관절은 그 값 하나로 함께 구부러진다. 0 인 손가락은 없다. */
   fingerCurls: FingerCurls;
+  fingerRanges: FingerRange[];
+  linkedFingers: Finger[];
+  fingerLock: boolean;
+  fingerFree: FreeRange[];
 }
 const DEFAULTS: Settings = {
   start: 0,
@@ -136,6 +143,10 @@ const DEFAULTS: Settings = {
   wristShift: null,
   fingerCurl: 0,
   fingerCurls: {},
+  fingerRanges: [],
+  linkedFingers: [],
+  fingerLock: false,
+  fingerFree: [],
 };
 type ExportTarget = "blend" | "ue5" | "fbx" | "glb" | "axes";
 const EXPORT_TARGETS: [ExportTarget, string][] = [["blend", "Blender 편집용 (.blend)"], ["ue5", "UE5 FBX"], ["fbx", "FBX (Y 위)"], ["glb", "GLB"], ["axes", "축·회전 JSON"]];
@@ -165,7 +176,7 @@ function loadHandCorrections(): Record<string, HandCorrections> {
 /** 영상별 보정을 저장한다. 값이 모두 비면 그 영상 항목을 지운다. 브라우저가 쓰기를 거부하면 false(이번 세션에서만 유지). */
 function storeHandCorrections(videoId: string, c: HandCorrections): boolean {
   const all = { ...loadHandCorrections() };
-  if (c.rot || c.shift || c.curl || Object.keys(c.curls ?? {}).length) all[videoId] = c;
+  if (c.rot || c.shift || c.curl || Object.keys(c.curls ?? {}).length || c.ranges?.length || c.linked?.length || c.lock || c.free?.length) all[videoId] = c;
   else delete all[videoId];
   try {
     localStorage.setItem(HAND_CORRECTION_KEY, JSON.stringify(all));
@@ -305,6 +316,9 @@ export function App() {
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
+  const [aiProvider, setAiProvider] = useState<api.AiProvider>(() => {
+    try { const saved = localStorage.getItem("handmotion-ai-provider"); return api.AI_PROVIDERS.find(([v]) => v === saved)?.[0] ?? "codex"; } catch { return "codex"; }
+  });
   const [speed, setSpeed] = useState(1);
   const [layers, setLayers] = useState(() => {
     // 관절 구 크기는 영상·프로젝트와 무관한 표시 설정이라 브라우저에도 기억한다(깨진 값은 자동 크기).
@@ -462,6 +476,10 @@ export function App() {
         wristShift: loadHandCorrections()[v.id]?.shift ?? null,
         fingerCurl: loadHandCorrections()[v.id]?.curl ?? 0,
         fingerCurls: loadHandCorrections()[v.id]?.curls ?? {},
+        fingerRanges: loadHandCorrections()[v.id]?.ranges ?? [],
+        linkedFingers: loadHandCorrections()[v.id]?.linked ?? [],
+        fingerLock: loadHandCorrections()[v.id]?.lock ?? false,
+        fingerFree: loadHandCorrections()[v.id]?.free ?? [],
         end: Math.min(v.times.length - 1, Math.round(v.fps * 2) - 1),
       },
     );
@@ -924,8 +942,8 @@ export function App() {
     };
   }, [viewerReady, update, commitShift, requestPreview]);
   useEffect(() => {
-    if (video) setStoreOk(storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0, curls: s.fingerCurls ?? {} }));
-  }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls]);
+    if (video) setStoreOk(storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0, curls: s.fingerCurls ?? {}, ranges: s.fingerRanges ?? [], linked: s.linkedFingers ?? [], lock: s.fingerLock ?? false, free: s.fingerFree ?? [] }));
+  }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.fingerRanges, s.linkedFingers, s.fingerLock, s.fingerFree]);
   useEffect(
     () => {
       viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity, sphereFingerMm: layers.sphereFingerMm, sphereOtherMm: layers.sphereOtherMm, unitMpu: layers.unitMpu });
@@ -980,9 +998,12 @@ export function App() {
         ...(tuned && s.wristShift ? { wrist_shift: s.wristShift } : {}),
         ...(tuned && s.fingerCurl ? { finger_curl: s.fingerCurl } : {}),
         ...(tuned && Object.keys(s.fingerCurls ?? {}).length ? { finger_curls: s.fingerCurls } : {}),
+        ...(tuned && s.fingerRanges?.length ? { finger_ranges: s.fingerRanges } : {}),
+        ...(tuned && s.linkedFingers?.length ? { linked_fingers: s.linkedFingers } : {}),
+        ...(s.fingerLock && !s.composite ? { finger_lock: true, ...(s.fingerFree?.length ? { finger_free: s.fingerFree } : {}) } : {}),
       };
     },
-    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.arm.elbow, s.arm.elbowRanges, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
+    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.fingerRanges, s.linkedFingers, s.fingerLock, s.fingerFree, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.arm.elbow, s.arm.elbowRanges, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
   reachBody.current = () => clipBody(s.smoothing, s.gap);
   // 서버가 돌아온 뒤: 끊겨 있는 동안 실패한 것들을 같은 설정으로 다시 요청한다.
@@ -1143,7 +1164,7 @@ export function App() {
   const tabAutoDone = useRef(false);
   // 분석 결과가 처음 나오면 보정 탭을 앞에 보여 준다(그 뒤에는 사용자가 고른 탭을 유지한다).
   useEffect(() => { if (shown && !tabAutoDone.current) { tabAutoDone.current = true; setRightTab("correction"); } }, [shown]);
-  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + (s.arm.elbow ? 1 : 0) + (s.arm.elbowRanges?.length ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
+  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + (s.arm.elbow ? 1 : 0) + (s.arm.elbowRanges?.length ? 1 : 0) + (s.fingerRanges?.length ? 1 : 0) + (s.linkedFingers?.length ? 1 : 0) + (s.fingerLock ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
   // 요청 상태: 값을 바꾼 뒤 결과가 올 때까지의 시각(패널에 "계산 중 · N초 경과"를 보인다).
   const busyCorrection = (axesPending || shiftPreview !== undefined) && (touched || correctionCount > 0);
   const [pendingSince, setPendingSince] = useState<number | null>(null);
@@ -1389,6 +1410,7 @@ export function App() {
   // 키보드
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector("dialog[open]")) return;
       const t = e.target as HTMLElement;
       // Ctrl+Z / Shift+Ctrl+Z(Ctrl+Y): 글자를 입력하는 곳 밖에서만 편집 되돌리기
       if ((e.ctrlKey || e.metaKey) && !e.altKey && t instanceof HTMLElement && !t.isContentEditable && !t.closest("textarea, select, input:not([type=range]):not([type=checkbox]):not([type=button])")) {
@@ -1492,6 +1514,7 @@ export function App() {
   const ueExportHint = !caps ? "Blender 확인 중" : fbxBlocked ? "FBX는 Blender가 필요합니다." : glbBlockers[0] ?? `${duration.toFixed(2)}초`;
   const showOutput = () => {
     setShowInspector(true);
+    setRightTab("settings");
     requestAnimationFrame(() => outputRef.current?.scrollIntoView({ block: "start" }));
   };
   const saveExportPreset = () => {
@@ -1612,7 +1635,7 @@ export function App() {
     <div className={`app${showInput ? "" : " input-closed"}${showInspector ? "" : " inspector-closed"}`}>
       <header ref={headerEl}>
         <b className="logo">HandMotion Studio</b>
-        <span className="muted">로컬 처리 · 외부 업로드 없음</span>
+        <span className="muted">로컬 처리 · AI 분석을 보낼 때만 외부 전송</span>
         <span className="spacer" />
         {video && <span className="muted" data-testid="work-summary">{s.both ? "양손" : s.side === "Right" ? "오른손" : "왼손"} · {mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"} · {s.start}–{s.end}</span>}
         <span className="build mono" data-testid="build" hidden={build?.sha === "unknown"} title={build ? `실행 폴더 ${build.folder} · 추적 ${s.backend}` : ""}>
@@ -1623,7 +1646,7 @@ export function App() {
         <button className="hdr-undo" onClick={undo} disabled={!canUndo}>실행 취소</button>
         <button className="hdr-undo" onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
-          onClick={() => video && (cancelShiftWork(), reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) }))}
+          onClick={() => video && (cancelShiftWork(), reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, fingerRanges: s.fingerRanges, linkedFingers: s.linkedFingers, fingerLock: s.fingerLock, fingerFree: s.fingerFree, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) }))}
           disabled={!video}
           title="편집 설정(범위·필터·출력 등)을 처음 값으로 되돌립니다. 팔 추적 설정과 이 영상의 손 보정은 그대로 둡니다."
         >
@@ -1672,6 +1695,7 @@ export function App() {
             </div>
           )}
           {video && (
+            <details className="more"><summary>{video.duration.toFixed(1)}초 · 영상 정보</summary>
             <dl className="meta">
               <dt>크기</dt><dd>{video.width}×{video.height}</dd>
               <dt>길이</dt><dd>{video.duration.toFixed(3)}초 · {video.times.length}프레임</dd>
@@ -1679,6 +1703,7 @@ export function App() {
               <dt>코덱</dt><dd>{video.codec}</dd>
               <dt>서버 디코딩</dt><dd>✓ 가능</dd>
             </dl>
+            </details>
           )}
           {video?.vfr && <p className="warn">⚠ 가변 프레임률 영상입니다. 프레임 번호가 아닌 디코더의 표시 시각을 사용합니다.</p>}
         </section>
@@ -1709,6 +1734,7 @@ export function App() {
                   ))}
                 </div>
               )}
+              <details className="more"><summary>추적 상세 설정</summary>
               <label>추적 방식
                 <select value={s.backend} onChange={(e) => update({ backend: e.target.value as api.Backend })}>
                   <option value="auto">자동 (영상 추적 + 실패 프레임 재검출)</option>
@@ -1717,6 +1743,7 @@ export function App() {
                 </select>
               </label>
               <label><input type="checkbox" checked={s.anyHand || s.both} disabled={s.both} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
+              </details>
               <label>카메라 구도{" "}
                 <select id="camera-view" value={s.view ?? "first_person"} onChange={(e) => update({ view: e.target.value as Settings["view"] })} aria-label="카메라 구도">
                   <option value="first_person">1인칭 (카메라가 캐릭터 시선)</option>
@@ -1730,45 +1757,15 @@ export function App() {
                   <option value="on">켬 (셀피 거울 영상)</option>
                 </select>
               </label>
+              <details className="more"><summary>구도·좌우를 고르는 법</summary>
               <p className="muted">구도는 영상만으로 알 수 없어 직접 고릅니다. 카메라가 손바닥을 마주 보는 촬영이면 3인칭을 고르세요. 손목 방향이 이 선택에 따라 달라집니다.</p>
               <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
+              </details>
               <div className="calc">
                 선택 <b>{s.end - s.start + 1}</b> / 전체 {video.times.length}프레임<br />
                 {duration.toFixed(3)} / {video.duration.toFixed(3)}초<br />
                 원본 {fpsText(video)} → 출력 {s.fps}fps · 표본 <b>{outSamples}개</b>
               </div>
-              <div className="row wrap">
-                {!tracking ? (
-                  <>
-                    <button className="primary" onClick={() => runTrack(video, s.start, s.end)}>{selRaw ? "선택 구간 다시 분석" : "선택 구간 분석"}</button>
-                    <button onClick={() => {
-                      const end = video.times.length - 1;
-                      update({ start: 0, end });
-                      setTrimWindow(null);
-                      void runTrack(video, 0, end);
-                    }}>전체 영상 분석</button>
-                  </>
-                ) : (
-                  <button className="danger" disabled={!jobId.current} onClick={cancelTrack}>분석 취소</button>
-                )}
-              </div>
-              {job && (
-                <div className="progress">
-                  <progress aria-label="영상 분석 진행률" value={job.done} max={job.total} />
-                  <div className="muted">
-                    {job.status === "running" && `분석 중 ${job.done}/${job.total}`}
-                    {job.status === "complete" && `완료 ${job.done}/${job.total}`}
-                    {job.status === "cancelled" && `취소됨 (${job.done}/${job.total}). 완료분은 캐시에 남아 재사용됩니다.`}
-                    {job.cached > 0 && job.status !== "running" && ` · 캐시 재사용 ${job.cached}프레임`}
-                  </div>
-                </div>
-              )}
-              {trackError && <div className="error" role="alert">
-                {trackError}
-                <span>완료된 프레임은 캐시에 남아 있습니다.</span>
-                <button onClick={retryTrack} disabled={tracking}>실패한 분석 다시 시도</button>
-              </div>}
-              {!selRaw && !tracking && <p className="muted">선택 구간을 분석하면 관절과 3D 손이 표시됩니다.</p>}
             </>
           ) : (
             <p className="muted">영상을 먼저 가져오세요.</p>
@@ -1838,6 +1835,12 @@ export function App() {
           </div>
           <a href="#hand-correction" className="jump" data-testid="jump-correction" onClick={(e) => { e.preventDefault(); setShowInspector(true); setRightTab("correction"); document.getElementById("hand-correction")?.scrollIntoView({ block: "start" }); }}>손 보정</a>
           <button onClick={showOutput}>출력 설정</button>
+          <AiPanel provider={aiProvider} clip={() => clipBody(s.smoothing, s.gap)} disabled={!!busy || !selRaw || mode === "numeric"} videoId={video?.id ?? ""} videoUrl={video?.url ?? ""} times={times}
+            start={s.start} end={s.end} frame={frame} status={status} seek={seek}
+            onChangeProvider={() => { setShowInspector(true); setRightTab("settings"); }}
+            why={s.both ? "왼손이나 오른손 하나를 선택해야 AI 수정을 쓸 수 있습니다." : s.composite ? "기존 동작 합성 중에는 AI 수정을 쓸 수 없습니다." : null}
+            ranges={s.fingerRanges ?? []}
+            onRanges={(next) => { setTouched(true); setLastEdit("AI 손가락 수정"); update({ fingerRanges: next.slice(-FINGER_RANGE_LIMIT) }); }} />
           <select aria-label="내보내기 형식" data-testid="export-target" value={target} onChange={(e) => update({ exportTarget: e.target.value as ExportTarget })}>
             {EXPORT_TARGETS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
@@ -1902,6 +1905,32 @@ export function App() {
             {previewUnavailable && <span className="badge info">이 브라우저에서 원본 영상을 재생할 수 없습니다. 3D 재생과 출력은 계속 사용할 수 있습니다.</span>}
           </div>
         </div>
+        {video && (
+          <div className="analyze-bar" data-testid="analyze-bar">
+            <span>{s.both ? "양손" : s.side === "Right" ? "오른손" : "왼손"} · {s.start}–{s.end}프레임 · {duration.toFixed(2)}초</span>
+            {!tracking ? (
+              <>
+                <button className={selRaw ? "" : "primary"} onClick={() => runTrack(video, s.start, s.end)}>{selRaw ? "다시 분석" : "선택 구간 분석"}</button>
+                <button onClick={() => {
+                  const end = video.times.length - 1;
+                  update({ start: 0, end });
+                  setTrimWindow(null);
+                  void runTrack(video, 0, end);
+                }}>전체 영상 분석</button>
+              </>
+            ) : (
+              <button className="danger" disabled={!jobId.current} onClick={cancelTrack}>분석 취소</button>
+            )}
+            {job && job.status !== "complete" && (
+              <span className="progress">
+                <progress aria-label="영상 분석 진행률" value={job.done} max={job.total} />
+                <span className="muted">{job.status === "running" ? `분석 중 ${job.done}/${job.total}` : job.status === "cancelled" ? `취소됨 (${job.done}/${job.total}). 완료분은 재사용됩니다.` : ""}</span>
+              </span>
+            )}
+            {!selRaw && !tracking && <span className="muted">손을 고르고 분석하면 3D 손이 표시됩니다.</span>}
+            {trackError && <span className="error" role="alert">{trackError} <button onClick={retryTrack} disabled={tracking}>실패한 분석 다시 시도</button></span>}
+          </div>
+        )}
         <div className="transport">
           <button onClick={togglePlay} disabled={!video}>{playing ? "정지 (Space)" : "재생 (Space)"}</button>
           <button onClick={() => seek(frame - 1)} disabled={!video}>◀</button>
@@ -1988,11 +2017,27 @@ export function App() {
             onAllFingers={(v, coalesce) => { setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurl: v }, coalesce ? "curl" : ""); }}
             resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
             resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
-            resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {} }); }}
-            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, arm: { ...s.arm, elbow: 0, elbowRanges: [] } }); setLastEdit("보정 삭제"); }}
+            resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [] }); }}
+            linkedFingers={s.linkedFingers ?? []}
+            onLinkedFingers={(next) => { setTouched(true); setLastEdit("관절 함께 굽히기"); update({ linkedFingers: next }); }}
+            fingerLock={s.fingerLock ?? false}
+            onFingerLock={(next) => { setTouched(true); setLastEdit("손가락 옆·비틀림 잠금"); update({ fingerLock: next }); }}
+            fingerFree={s.fingerFree ?? []}
+            onFingerFree={(next) => { setTouched(true); setLastEdit("잠금 예외 구간"); update({ fingerFree: next }); }}
+            lockWhy={s.composite ? "기존 동작 합성 중에는 잠글 수 없습니다" : null}
+            fingerRanges={s.fingerRanges ?? []}
+            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [], arm: { ...s.arm, elbow: 0, elbowRanges: [] } }); setLastEdit("보정 삭제"); }}
           />
         </div>
         <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>
+        <section>
+          <h3>AI 수정</h3>
+          <label>사용할 AI{" "}
+            <select data-testid="ai-provider" value={aiProvider} onChange={(e) => { const next = e.target.value as api.AiProvider; setAiProvider(next); try { localStorage.setItem("handmotion-ai-provider", next); } catch { /* 저장소가 막힘 */ } }}>
+              {api.AI_PROVIDERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+        </section>
         <section>
           <h3>분석 결과 · 신뢰도</h3>
           {stats ? (
@@ -2027,7 +2072,8 @@ export function App() {
 
         {mode !== "numeric" && (
           <section>
-            <h3>본 매핑</h3>
+            <details className="more" open={Object.keys(relErrors).length > 0 || (mode === "custom" && diagnosis !== null) || undefined}>
+            <summary>본 매핑 · {Object.keys(relErrors).length ? `오류 ${Object.keys(relErrors).length}개` : "확인·교체"}</summary>
             {Object.keys(relErrors).length > 0 && (
               <p className="warn">⚠ 오류 {Object.keys(relErrors).length}개 — 해당 행에서 교체하거나 제외하세요. 리그 출력이 차단됩니다.</p>
             )}
@@ -2128,6 +2174,7 @@ export function App() {
                 <p className="muted">끄면(또는 0%) 팔·어깨는 정지 자세를 유지하고 손가락만 출력합니다.</p>
               </div>
             )}
+            </details>
           </section>
         )}
 
@@ -2251,17 +2298,13 @@ export function App() {
           {axes?.warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
           {axesError && <div className="error" role="alert">{axesError} <button type="button" className="mini" onClick={retryServer}>다시 시도</button></div>}
           <div className="col">
-            <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
-            <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
-            <button disabled={!caps || glbBlockers.length > 0 || fbxBlocked || !!busy} onClick={() => exportMotion("blend")}>Blender 파일(.blend) 저장 · 바로 편집</button>
-            <button disabled={glbBlockers.length > 0 || !!busy} onClick={() => exportMotion("glb")}>애니메이션 GLB 저장</button>
-            <div className="row wrap">
-              <button disabled={!caps || glbBlockers.length > 0 || fbxBlocked || !!busy} onClick={() => exportMotion("fbx")}>현재 축으로 FBX 저장</button>
-              <select value={s.fbxPreset} onChange={(e) => update({ fbxPreset: e.target.value as FbxPreset })} aria-label="FBX 축·단위" disabled={fbxBlocked}>
-                <option value="default">Y 위 · −Z 앞 (glTF 기준)</option>
-                <option value="ue5">Unreal Engine 5 (Z 위 · −Y 앞)</option>
-              </select>
-            </div>
+            <p className="muted">파일은 위 작업 표시줄에서 형식을 고르고 저장합니다.</p>
+            <details className="more"><summary>진단 자료 (JSON)</summary>
+              <div className="col">
+                <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
+                <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
+              </div>
+            </details>
             {fbxBlocked && <p className="warn">FBX 저장에는 <b>Blender 필요</b>: {caps?.blender.install}</p>}
             {caps?.blender.available && <p className="muted">FBX는 Blender {caps.blender.version ?? ""}로 변환합니다. 프레임율은 위 출력 FPS({s.fps}fps)입니다. 크기 단위는 FBX 단위 정보에 기록됩니다.</p>}
           </div>

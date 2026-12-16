@@ -576,6 +576,39 @@ export type Finger = (typeof FINGER_NAMES)[number];
 /** 손가락별 구부림(도, ±90). 0 인 손가락은 넣지 않는다. */
 export type FingerCurls = Partial<Record<Finger, number>>;
 
+/** 손가락 하나를 구간(원본 프레임, 양 끝 포함)만 고친다. 서버 `finger_ranges` 와 같은 모양. */
+export interface FingerRange { start: number; end: number; finger: Finger; mode: "bridge" | "curl" | "copy" | "keys"; curl: number; ref: number | null; keys?: [number, number][] }
+export const FINGER_RANGE_LIMIT = 64;
+
+export function parseFingerRanges(v: unknown): FingerRange[] {
+  if (!Array.isArray(v)) return [];
+  const out: FingerRange[] = [];
+  for (const x of v.slice(0, FINGER_RANGE_LIMIT)) {
+    const { start, end, finger, mode, curl, ref, keys } = (x ?? {}) as Record<string, unknown>;
+    const whole = (n: unknown): n is number => finite(n) && n >= 0 && Number.isInteger(n);
+    if (!whole(start) || !whole(end) || !FINGER_NAMES.includes(finger as Finger) || !["bridge", "curl", "copy", "keys"].includes(mode as string)) continue;
+    out.push({ start, end, finger: finger as Finger, mode: mode as FingerRange["mode"], curl: finite(curl) ? Math.max(-90, Math.min(90, curl)) : 0, ref: whole(ref) ? ref : null,
+      ...(Array.isArray(keys) ? { keys: keys.slice(0, 32).filter((k): k is [number, number] => Array.isArray(k) && whole(k[0]) && finite(k[1]) && k[1] >= 0 && k[1] <= 100) } : {}) });
+  }
+  return out;
+}
+
+/** 옆·비틀림 잠금을 푸는 구간(손가락 꼬기). 서버 `finger_free` 와 같은 모양. */
+export interface FreeRange { start: number; end: number; fingers: Finger[] }
+export const FREE_RANGE_LIMIT = 32;
+
+export function parseFreeRanges(v: unknown): FreeRange[] {
+  if (!Array.isArray(v)) return [];
+  const out: FreeRange[] = [];
+  for (const x of v.slice(0, FREE_RANGE_LIMIT)) {
+    const { start, end, fingers } = (x ?? {}) as Record<string, unknown>;
+    const whole = (n: unknown): n is number => finite(n) && n >= 0 && Number.isInteger(n);
+    const own = parseLinkedFingers(fingers);
+    if (whole(start) && whole(end) && own.length) out.push({ start, end, fingers: own });
+  }
+  return out;
+}
+
 export interface HandCorrections {
   rot: [number, number, number, number] | null;
   shift: [number, number, number] | null;
@@ -583,6 +616,15 @@ export interface HandCorrections {
   curl: number;
   /** 손가락별 값. 하나도 없으면 생략. */
   curls?: FingerCurls;
+  ranges?: FingerRange[];
+  linked?: Finger[];
+  lock?: boolean;
+  free?: FreeRange[];
+}
+
+/** 마디가 함께 굽는 손가락. 모르는 이름과 중복은 버린다. */
+export function parseLinkedFingers(v: unknown): Finger[] {
+  return Array.isArray(v) ? FINGER_NAMES.filter((f) => v.includes(f)) : [];
 }
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -615,12 +657,16 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
     const out: Record<string, HandCorrections> = {};
     for (const [id, v] of Object.entries(data as Record<string, unknown>)) {
       if (!v || typeof v !== "object") continue;
-      const { rot, shift, curl, curls } = v as Record<string, unknown>;
+      const { rot, shift, curl, curls, ranges, linked, lock, free } = v as Record<string, unknown>;
       const r = Array.isArray(rot) && rot.length === 4 && rot.every(finite) && rot.some((x) => x !== 0) ? (rot as HandCorrections["rot"]) : null;
       const s = Array.isArray(shift) && shift.length === 3 && shift.every(finite) && shift.some((x) => x !== 0) ? clampShift(shift as [number, number, number]) : null;
       const c = finite(curl) ? Math.max(-90, Math.min(90, curl)) : 0;
       const cs = parseFingerCurls(curls);
-      if (r || s || c || Object.keys(cs).length) out[id] = { rot: r, shift: s, curl: c, ...(Object.keys(cs).length ? { curls: cs } : {}) };
+      const rs = parseFingerRanges(ranges);
+      const ls = parseLinkedFingers(linked);
+      const k = lock === true;
+      const fs = parseFreeRanges(free);
+      if (r || s || c || Object.keys(cs).length || rs.length || ls.length || k || fs.length) out[id] = { rot: r, shift: s, curl: c, ...(Object.keys(cs).length ? { curls: cs } : {}), ...(rs.length ? { ranges: rs } : {}), ...(ls.length ? { linked: ls } : {}), ...(k ? { lock: k } : {}), ...(fs.length ? { free: fs } : {}) };
     }
     return out;
   } catch {
@@ -633,22 +679,30 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
  * 항목 자체가 없는 예전 프로젝트만 이 브라우저에 영상별로 기억해 둔 값을 가져온다. 섞으면 같은 영상의 다른 프로젝트 보정이 끼어든다.
  */
 export function mergeHandCorrections(
-  saved: { wristOffset?: unknown; wristShift?: unknown; fingerCurl?: unknown; fingerCurls?: unknown } | null | undefined,
+  saved: { wristOffset?: unknown; wristShift?: unknown; fingerCurl?: unknown; fingerCurls?: unknown; fingerRanges?: unknown; linkedFingers?: unknown; fingerLock?: unknown; fingerFree?: unknown } | null | undefined,
   stored: HandCorrections | null | undefined,
-): { wristOffset: HandCorrections["rot"]; wristShift: HandCorrections["shift"]; fingerCurl: number; fingerCurls: FingerCurls } {
+): { wristOffset: HandCorrections["rot"]; wristShift: HandCorrections["shift"]; fingerCurl: number; fingerCurls: FingerCurls; fingerRanges?: FingerRange[]; linkedFingers?: Finger[]; fingerLock?: boolean; fingerFree?: FreeRange[] } {
   const s = parseHandCorrections(
-    JSON.stringify({ v: { rot: saved?.wristOffset, shift: saved?.wristShift, curl: saved?.fingerCurl, curls: saved?.fingerCurls } }),
+    JSON.stringify({ v: { rot: saved?.wristOffset, shift: saved?.wristShift, curl: saved?.fingerCurl, curls: saved?.fingerCurls, ranges: saved?.fingerRanges, linked: saved?.linkedFingers, lock: saved?.fingerLock, free: saved?.fingerFree } }),
   ).v;
+  const ranges = saved?.fingerRanges !== undefined ? s?.ranges ?? [] : stored?.ranges ?? [];
+  const linked = saved?.linkedFingers !== undefined ? s?.linked ?? [] : stored?.linked ?? [];
+  const lock = saved?.fingerLock !== undefined ? s?.lock ?? false : stored?.lock ?? false;
+  const free = saved?.fingerFree !== undefined ? s?.free ?? [] : stored?.free ?? [];
   return {
     wristOffset: saved?.wristOffset !== undefined ? s?.rot ?? null : stored?.rot ?? null,
     wristShift: saved?.wristShift !== undefined ? s?.shift ?? null : stored?.shift ?? null,
     fingerCurl: saved?.fingerCurl !== undefined ? s?.curl ?? 0 : stored?.curl ?? 0,
     fingerCurls: saved?.fingerCurls !== undefined ? s?.curls ?? {} : stored?.curls ?? {},
+    ...(ranges.length ? { fingerRanges: ranges } : {}),
+    ...(linked.length ? { linkedFingers: linked } : {}),
+    ...(lock ? { fingerLock: lock } : {}),
+    ...(free.length ? { fingerFree: free } : {}),
   };
 }
 
 /** 서버가 알아야 손 보정이 적용되는 요청 항목. */
-export const CORRECTION_FIELDS = ["wrist_offset", "wrist_shift", "finger_curl", "finger_curls"] as const;
+export const CORRECTION_FIELDS = ["wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "finger_ranges", "linked_fingers", "finger_lock", "finger_free"] as const;
 
 /** `/openapi.json` 의 Clip 스키마에서 서버가 모르는 보정 항목. 스키마를 읽지 못하면 판단하지 않는다(빈 목록). */
 /** 없어도 편집은 되지만 미리보기가 근사가 되는 선택 기능(서버 경로)이 이 서버에 없는지. 스키마를 읽지 못하면 판단하지 않는다. */
@@ -737,6 +791,10 @@ export function projectSettings(state: Record<string, unknown>): { settings: Rec
   take("wristShift", "wrist_shift");
   take("fingerCurl", "finger_curl");
   take("fingerCurls", "finger_curls");
+  take("fingerRanges", "finger_ranges");
+  take("linkedFingers", "linked_fingers");
+  take("fingerLock", "finger_lock");
+  take("fingerFree", "finger_free");
   const arm = state.arm as Record<string, unknown> | undefined;
   // 화면의 촬영 구도는 1인칭/3인칭 둘뿐이다. 파일의 "auto"(또는 없음)는 서버가 팔 설정의 first_person 으로 풀므로 같은 값으로 풀어 둔다.
   if (state.view === "auto" || state.view === undefined) out.view = arm && typeof arm === "object" && arm.first_person ? "first_person" : "third_person";

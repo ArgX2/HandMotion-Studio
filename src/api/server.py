@@ -6,6 +6,7 @@ import logging.handlers
 import time
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import uuid
@@ -27,6 +28,7 @@ from pydantic import BaseModel, Field
 from scipy.spatial.transform import Rotation as R
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from src.api import ai
 from src.arm import armrig
 from src.arm import camera
 from src.core import composition
@@ -613,6 +615,12 @@ class Clip(Span):
         ]
         | None
     ) = None
+    finger_ranges: list[fingerfix.FingerRange] = Field(default_factory=list, max_length=64)
+    # fingers whose joints bend together instead of each as tracked
+    linked_fingers: list[Literal["thumb", "index", "middle", "ring", "pinky"]] = Field(default_factory=list, max_length=5)
+    # no sideways, backward or twisting finger joints (both hands too), except in `finger_free`
+    finger_lock: bool = False
+    finger_free: list[fingerfix.FreeRange] = Field(default_factory=list, max_length=32)
 
 
 def side_mapping(clip, r, side):
@@ -810,13 +818,26 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
         or (clip.wrist_shift is not None and any(clip.wrist_shift))
         or clip.finger_curl
         or any((clip.finger_curls or {}).values())
+        or clip.finger_ranges
+        or clip.linked_fingers
     )
     if clip.both and asked and side == clip.side:
         warnings.append("양손 모드에서는 손 보정(손목 회전·위치, 손가락 구부림)을 적용하지 않습니다")
     mine = side == clip.side and not clip.composite and not clip.both
+    if mine and clip.finger_ranges:
+        meta = clip.meta()
+        fingerfix.apply_ranges(
+            r, m, side, clip.finger_ranges, result["frames"], meta["times"], meta["times"][clip.start]
+        )
+    if not clip.composite:  # a composite keeps the base animation's own poses
+        if clip.finger_lock:
+            meta = clip.meta()
+            free = fingerfix.freedom(clip.finger_free, result["frames"], meta["times"], meta["times"][clip.start])
+            fingerfix.lock_sideways(r, m, side, result["frames"], free)
+        fingerfix.keep_forward(r, m, side, result["frames"], clip.linked_fingers if mine else (), clip.finger_lock)
     if mine:
         curl = fingerfix.build(
-            r, m, side, fingerfix.per_finger(clip.finger_curl, clip.finger_curls)
+            r, m, side, fingerfix.per_finger(clip.finger_curl, clip.finger_curls), clip.finger_lock
         )
         if curl is not None:
             held = {}
@@ -836,6 +857,7 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                     held[finger] = held.get(finger, 0) + was
             if any(held.values()):
                 warnings.append(fingerfix.describe(held))
+            fingerfix.keep_forward(r, m, side, result["frames"], lock=clip.finger_lock)
     shift = None
     if clip.wrist_shift is not None and mine and any(clip.wrist_shift):
         shift = np.asarray(clip.wrist_shift, float)
@@ -987,7 +1009,7 @@ def reach_context(clip, prepared=None):
     """The cached clip setup (hand poses, plan, filtered frames) shared by /api/reach and /api/arm_preview. None without arm roles.
     Call with REACH_LOCK held."""
     key = (DATA, "wrist_travel_mm" in clip.arm.model_fields_set, clip.model_dump_json(
-        exclude={"wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "composite", "frame"}
+        exclude={"wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "finger_ranges", "linked_fingers", "finger_lock", "finger_free", "composite", "frame"}
     ))
     ctx = REACH_CACHE.pop(key, None)
     if ctx is None:
@@ -1194,7 +1216,7 @@ def axes(clip: Clip):
     else:
         m, result, arm = calculate(clip, r, doc, blob, with_arm=True)
         out = dict(result, mapping=m)
-        out["finger_hinges"] = fingerfix.hinges(r, m, clip.side)
+        out["finger_hinges"] = fingerfix.hinges(r, m, clip.side, clip.finger_lock)
         if arm:
             out["arm"] = armrig.to_json(arm)
         offhand = offhand_arm(clip, r, [clip.side])
@@ -1444,6 +1466,8 @@ BUILD = build_info()
 def health():
     return {"ok": MODEL.is_file(), **BUILD}
 
+
+ai.register(app, sys.modules[__name__])
 
 dist = ROOT / "frontend" / "dist"
 class Frontend(StaticFiles):

@@ -334,3 +334,128 @@ def test_preview_from_the_original_angle_matches_the_server(client, side, first,
     assert any("finger_applied" in f for f in a["frames"]) or first["index"] == 0
     worst = _preview(a["finger_hinges"], "index", a["frames"], b["frames"], total_b)
     assert worst < 0.1, worst  # degrees (exact inverse, no projection error); the old "subtract the whole request" rule was off by tens of degrees at the limits
+
+
+def test_no_finger_joint_bends_backwards_and_a_wrapped_fist_stays_closed():
+    from src.arm import fingerfix as ff
+    from src.core import rig
+
+    r = rig.Rig(rig.standard())
+    m = r.auto("Right")
+    fix = ff.FingerFix(r, m, "Right", {f: 1.0 for f in ff.FINGERS})
+    floor, before, after, axis = fix.floors["index2"]
+
+    def sample(degrees):
+        rot = R.from_rotvec(axis * np.radians(degrees))
+        return {"rotations": {"index2": rot.as_quat().tolist()}, "axes": {"index2": None}}
+
+    samples = [sample(d) for d in (-60, 40, 100, 150, 178, -175)]
+    ff.keep_forward(r, m, "Right", samples)
+    got = [ff.flexion(before, R.from_quat(s["rotations"]["index2"]).apply(after), axis) for s in samples]
+    assert got == pytest.approx([0, 40, 100, 130, 130, 130], abs=0.5)
+
+
+def test_a_linked_finger_shares_its_bend_and_the_others_stay_independent():
+    from src.arm import fingerfix as ff
+    from src.core import rig
+
+    r = rig.Rig(rig.standard())
+    m = r.auto("Right")
+    fix = ff.FingerFix(r, m, "Right", {f: 1.0 for f in ff.FINGERS})
+    roles = [f"{f}{k}" for f in ("index", "middle") for k in (1, 2, 3)]
+    bends = dict(zip(roles, [10, 80, 0] * 2))
+
+    def rot(role):
+        return R.from_rotvec(fix.floors[role][3] * np.radians(bends[role])).as_quat().tolist()
+
+    samples = [{"rotations": {k: rot(k) for k in roles}, "axes": {k: None for k in roles}}]
+    ff.keep_forward(r, m, "Right", samples, ["index"])
+
+    def got(role):
+        _, before, after, axis = fix.floors[role]
+        return ff.flexion(before, R.from_quat(samples[0]["rotations"][role]).apply(after), axis)
+
+    assert [got(f"index{k}") for k in (1, 2, 3)] == pytest.approx([90 / 2.7, 90 / 2.7, 63 / 2.7], abs=0.5)
+    assert [got(f"middle{k}") for k in (1, 2, 3)] == pytest.approx([10, 80, 0], abs=0.5)
+
+
+def test_the_lock_keeps_bending_and_removes_spread_and_twist():
+    from src.arm import fingerfix as ff
+    from src.core import rig
+
+    r = rig.Rig(rig.standard())
+    m = r.auto("Right")
+    fix = ff.FingerFix(r, m, "Right", {f: 1.0 for f in ff.FINGERS})
+    roles = [f"{f}{k}" for f in ("index", "middle") for k in (1, 2, 3)]
+
+    def parts(role, rot):
+        _, before, after, axis = fix.floors[role]
+        goes = rot.apply(ff.unit(after))
+        return ff.flexion(before, goes, axis), np.degrees(np.arcsin(goes @ axis))
+
+    def tracked(role, bend, side, twist):
+        rest = fix.joints[role][0]
+        _, before, after, axis = fix.floors[role]
+        bone = ff.unit(after)
+        flat = R.from_rotvec(axis * np.radians(bend - ff.flexion(before, rest.apply(bone), axis))) * rest
+        out = R.from_rotvec(ff.unit(np.cross(flat.apply(bone), axis)) * np.radians(side)) * flat
+        return out * R.from_rotvec(bone * np.radians(twist))
+
+    def run(sides, **kw):
+        samples = [{"time": 0.0, "rotations": {}, "axes": {}}]
+        for role in roles:
+            samples[0]["rotations"][role] = tracked(role, 40, sides.get(role, 0), 25).as_quat().tolist()
+        ff.lock_sideways(r, m, "Right", samples, **kw)
+        return {role: R.from_quat(samples[0]["rotations"][role]) for role in roles}
+
+    pos_i, _, axis_i = fix.knuckles["index"]
+    out_ = -1 if axis_i @ (fix.knuckles["middle"][0] - pos_i) >= 0 else 1  # away from the middle finger
+    got = run({"index1": 45 * out_, "index2": 30, "index3": -30})
+    for role in roles:
+        bend, side = parts(role, got[role])
+        assert bend == pytest.approx(40, abs=0.5)
+        assert side == pytest.approx(20 * out_ if role == "index1" else 0, abs=0.5)
+        # no twist left: it is exactly the rotation built from that bend and spread
+        assert (got[role] * tracked(role, 40, side, 0).inv()).magnitude() < 1e-6
+    # knuckles turned into each other stop at parallel
+    crossed = run({"index1": -18 * out_, "middle1": 18 * out_})
+    apart = [parts(f"{f}1", crossed[f"{f}1"])[1] for f in ("index", "middle")]
+    assert abs(apart[0] - apart[1]) < 8
+    # a finger named in an exception keeps what was tracked
+    free = {f: np.ones(1) if f == "index" else np.zeros(1) for f in ff.FINGERS}
+    kept = run({"index2": 30}, free=free)
+    assert (kept["index2"] * tracked("index2", 40, 30, 25).inv()).magnitude() < 1e-6
+    assert parts("middle2", kept["middle2"])[1] == pytest.approx(0, abs=0.5)
+
+
+def test_locked_ceilings_and_the_knuckle_floor():
+    from src.arm import fingerfix as ff
+    from src.core import rig
+
+    r = rig.Rig(rig.standard())
+    m = r.auto("Right")
+    fix = ff.FingerFix(r, m, "Right", {f: 1.0 for f in ff.FINGERS})
+    for role, high in (("index1", 90), ("index2", 110), ("index3", 90)):
+        _, before, after, axis = fix.floors[role]
+        samples = [{"rotations": {role: R.from_rotvec(axis * np.radians(d)).as_quat().tolist()}, "axes": {role: None}} for d in (-60, 40, 125)]
+        ff.keep_forward(r, m, "Right", samples, lock=True)
+        got = [ff.flexion(before, R.from_quat(s["rotations"][role]).apply(after), axis) for s in samples]
+        assert got == pytest.approx([-20 if role == "index1" else 0, 40, high], abs=0.5)
+
+
+def test_key_poses_replace_the_tracked_bend():
+    from src.arm import fingerfix as ff
+    from src.core import rig
+
+    r = rig.Rig(rig.standard())
+    m = r.auto("Right")
+    fix = ff.FingerFix(r, m, "Right", {f: 1.0 for f in ff.FINGERS})
+    _, before, after, axis = fix.floors["index2"]
+    samples = [
+        {"time": i / 10, "rotations": {"index2": R.from_rotvec(axis * np.radians(a)).as_quat().tolist()}, "axes": {"index2": None}}
+        for i, a in enumerate((90, -40, 130, 5, 60))
+    ]
+    item = ff.FingerRange(start=0, end=4, finger="index", mode="keys", keys=[(0, 0), (4, 100)])
+    ff.apply_ranges(r, m, "Right", [item], samples, [i / 10 for i in range(5)], 0.0)
+    got = [ff.flexion(before, R.from_quat(s["rotations"]["index2"]).apply(after), axis) for s in samples]
+    assert got == pytest.approx([0, 25, 50, 75, 100], abs=0.5)

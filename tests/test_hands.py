@@ -54,7 +54,8 @@ def seed_two(n=120, make=None):
 
 
 def both_hands(i):
-    return [hand("Right", 0.7, i % 60), hand("Left", 0.3, (i * 2) % 60)]
+    # negative: the fingers close toward the palm (positive would bend them backwards)
+    return [hand("Right", 0.7, -(i % 60)), hand("Left", 0.3, -((i * 2) % 60))]
 
 
 def targets(glb):

@@ -472,9 +472,9 @@ describe("mergeHandCorrections", () => {
 describe("server support for hand corrections", () => {
   it("finds correction fields missing from the server's Clip schema", () => {
     const schema = (fields: string[]) => ({ components: { schemas: { Clip: { properties: Object.fromEntries(fields.map((f) => [f, {}])) } } } });
-    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset", "wrist_shift", "finger_curl", "finger_curls"]))).toEqual([]);
-    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset"]))).toEqual(["wrist_shift", "finger_curl", "finger_curls"]);
-    expect(unsupportedCorrectionFields(schema(["video"]))).toEqual(["wrist_offset", "wrist_shift", "finger_curl", "finger_curls"]);
+    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "finger_ranges", "linked_fingers", "finger_lock", "finger_free"]))).toEqual([]);
+    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset"]))).toEqual(["wrist_shift", "finger_curl", "finger_curls", "finger_ranges", "linked_fingers", "finger_lock", "finger_free"]);
+    expect(unsupportedCorrectionFields(schema(["video"]))).toEqual(["wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "finger_ranges", "linked_fingers", "finger_lock", "finger_free"]);
     expect(unsupportedCorrectionFields(null)).toEqual([]);
     expect(unsupportedCorrectionFields({ components: {} })).toEqual([]);
   });

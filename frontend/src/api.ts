@@ -1,3 +1,4 @@
+import type { FingerRange, FreeRange } from "./logic";
 // 모든 로컬 서버 통신은 이 파일에서만 한다 (같은 출처 /api).
 export const BASE = "/api";
 
@@ -145,6 +146,10 @@ export interface Clip {
   finger_curl?: number;
   /** 손가락별 구부림 보정(도): 그 손가락의 모든 관절이 함께 구부러진다. finger_curl 은 그 위에 모든 손가락에 더해진다 */
   finger_curls?: Partial<Record<"thumb" | "index" | "middle" | "ring" | "pinky", number>>;
+  finger_ranges?: FingerRange[];
+  linked_fingers?: ("thumb" | "index" | "middle" | "ring" | "pinky")[];
+  finger_lock?: boolean;
+  finger_free?: FreeRange[];
   arm?: ArmOptions;
   strict?: boolean;
   fbx_preset?: FbxPreset;
@@ -329,6 +334,20 @@ const json = (body: unknown): RequestInit => ({
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(body),
 });
+
+// ---------- AI 분석(Codex CLI) ----------
+export type AiProvider = "codex" | "claude" | "gemini";
+export const AI_PROVIDERS: [AiProvider, string][] = [["codex", "Codex (OpenAI)"], ["claude", "Claude (Anthropic)"], ["gemini", "Gemini (Google Antigravity)"]];
+export interface AiStatus { name: string; company: string; installed: boolean; logged_in: boolean; version: string; can_install: boolean; npm: boolean; command: string; url: string }
+export interface AiSheet { id: string; image: string; items: { n: number; frame: number; time: number }[] }
+export interface AiReview { summary: string; fixes: FingerRange[] }
+const aiCall = async <T>(path: string, init?: RequestInit): Promise<T> => (await request(path, init)).json() as Promise<T>;
+export const aiStatus = (provider: AiProvider) => aiCall<AiStatus>(`/ai/status?provider=${provider}`);
+export const aiInstall = (provider: AiProvider) => aiCall<AiStatus>(`/ai/install?provider=${provider}`, json({}));
+export const aiLogin = (provider: AiProvider) => aiCall<AiStatus>(`/ai/login?provider=${provider}`, json({}));
+export const aiPrepare = (clip: Clip, first: number, last: number, signal?: AbortSignal) =>
+  aiCall<AiSheet>(`/ai/prepare?first=${first}&last=${last}`, { ...json(clip), signal });
+export const aiRun = (id: string, provider: AiProvider, signal?: AbortSignal) => aiCall<AiReview>("/ai/run", { ...json({ id, provider }), signal });
 
 async function upload<T>(path: string, file: File): Promise<T> {
   const form = new FormData();

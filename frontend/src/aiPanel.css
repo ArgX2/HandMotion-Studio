@@ -1,0 +1,11 @@
+.flink { display: flex; align-items: center; gap: 2px; font-size: 11px; white-space: nowrap; }
+.ai-modal { width: min(760px, 92vw); max-height: 88vh; overflow: auto; padding: 14px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); }
+.ai-modal::backdrop { background: rgb(0 0 0 / 55%); }
+.ai-head { display: flex; justify-content: space-between; align-items: center; }
+.ai-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.ai-command { display: block; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); user-select: all; }
+.ai-sheet { display: block; width: 100%; border-radius: 6px; }
+.ai-error { white-space: pre-wrap; }
+.ai-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.ai-list li { display: flex; gap: 10px; align-items: flex-start; }
+.ai-video { display: block; width: 100%; max-height: 46vh; background: #000; border-radius: 6px; margin-bottom: 8px; }

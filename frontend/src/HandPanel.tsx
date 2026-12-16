@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { FINGER_KO, FINGER_NAMES, effectiveCurl, type ElbowRange, type Finger, type FingerCurls } from "./logic";
+import { Timeline } from "./Timeline";
+import { FINGER_KO, FINGER_NAMES, effectiveCurl, type ElbowRange, type Finger, type FingerCurls, type FingerRange, type FreeRange, FREE_RANGE_LIMIT } from "./logic";
 import { turnEuler, type Quat4, type Vec3 } from "./hand3d";
 import type { ArmCorrection } from "./api";
 
@@ -12,6 +13,14 @@ export interface HandPanelProps {
   onElbow: (deg: number) => void;
   elbowRanges: ElbowRange[];
   onElbowRanges: (next: ElbowRange[]) => void;
+  fingerRanges: FingerRange[];
+  linkedFingers: Finger[];
+  fingerLock: boolean;
+  onFingerLock: (next: boolean) => void;
+  fingerFree: FreeRange[];
+  onFingerFree: (next: FreeRange[]) => void;
+  lockWhy: string | null;
+  onLinkedFingers: (next: Finger[]) => void;
   /** 지금 보고 있는 원본 프레임과 선택 구간. */
   sourceFrame: number;
   clipStart: number;
@@ -217,7 +226,7 @@ export function HandPanel(p: HandPanelProps) {
   const cm = (p.wantShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
   const hasCurls = Object.keys(p.fingerCurls).length > 0;
   const anyFinger = hasCurls || !!p.fingerCurl;
-  const anyCorrection = !!p.wristOffset || !!p.wantShift || anyFinger || !!p.elbow || p.elbowRanges.length > 0;
+  const anyCorrection = !!p.wristOffset || !!p.wantShift || anyFinger || !!p.elbow || p.elbowRanges.length > 0 || p.fingerRanges.length > 0 || p.linkedFingers.length > 0 || p.fingerLock;
   const inClip = (f: number) => Math.max(p.clipStart, Math.min(p.clipEnd, Math.round(f)));
   const setRange = (i: number, patch: Partial<ElbowRange>) => p.onElbowRanges(p.elbowRanges.map((r, n) => (n === i ? { ...r, ...patch } : r)));
   const limitedFingers = FINGER_NAMES.filter((f) => (p.fingerLimits[f] ?? 0) > 0);
@@ -273,6 +282,107 @@ export function HandPanel(p: HandPanelProps) {
         {!p.rotWhy && p.posWhy && p.canEnableArm && <> <button type="button" className="mini" onClick={p.enableArm}>팔 추적 켜기</button></>}
       </div>
 
+      <fieldset className="hp-group" data-testid="finger-lock">
+        <legend title="끝·가운데 마디는 굽히고 펴기만, 첫 마디는 좌우 20°까지(옆 손가락을 넘지 않음), 뒤로는 20°까지만 움직이고 비틀리지 않습니다. 엄지 뿌리는 제외합니다.">손가락 관절 잠금</legend>
+        <label className="flink" title={p.lockWhy ?? "모든 손가락에 적용합니다."}>
+          <input type="checkbox" role="switch" aria-label="손가락 옆·비틀림 잠금" checked={p.fingerLock} disabled={!!p.lockWhy} onChange={(e) => p.onFingerLock(e.target.checked)} />
+          옆·뒤·비틀림 잠금
+        </label>
+        {p.lockWhy && <span className="muted why">{p.lockWhy}</span>}
+        {p.fingerLock && !p.lockWhy && (
+          <>
+            {p.fingerFree.map((r, i) => {
+              const set = (patch: Partial<FreeRange>) => p.onFingerFree(p.fingerFree.map((x, n) => (n === i ? { ...x, ...patch } : x)));
+              return (
+                <div className="hp-row" key={i} data-testid="free-range">
+                  <div className="range-trim" title="노란 손잡이로 구간을 고릅니다">
+                    <Timeline count={p.clipEnd + 1} start={r.start} end={r.end} frame={inClip(p.sourceFrame)} status={null} statusStart={p.clipStart} view={{ start: p.clipStart, end: p.clipEnd }} bounded onSeek={p.seekFrame}
+                      onRange={(start, end) => set({ start, end })} />
+                    <span className="muted">{r.start}–{r.end}프레임</span>
+                  </div>
+                  {FINGER_NAMES.map((f) => (
+                    <label className="flink" key={f}>
+                      <input type="checkbox" aria-label={`예외 구간 ${i + 1} ${FINGER_KO[f]}`} checked={r.fingers.includes(f)} disabled={r.fingers.length === 1 && r.fingers[0] === f}
+                        onChange={(e) => set({ fingers: FINGER_NAMES.filter((x) => (x === f ? e.target.checked : r.fingers.includes(x))) })} />
+                      {FINGER_KO[f]}
+                    </label>
+                  ))}
+                  <button type="button" className="mini" title="구간 시작으로 이동" onClick={() => p.seekFrame(r.start)}>보기</button>
+                  <button type="button" className="mini" aria-label={`예외 구간 ${i + 1} 삭제`} onClick={() => p.onFingerFree(p.fingerFree.filter((_, n) => n !== i))}>×</button>
+                </div>
+              );
+            })}
+            <button type="button" className="mini" data-testid="add-free-range" disabled={p.fingerFree.length >= FREE_RANGE_LIMIT} title="손가락 꼬기처럼 옆으로 움직여야 하는 구간"
+              onClick={() => p.onFingerFree([...p.fingerFree, { start: inClip(p.sourceFrame - 6), end: inClip(p.sourceFrame + 6), fingers: ["index", "middle"] }])}>+ 꼬기 예외 구간 추가</button>
+          </>
+        )}
+      </fieldset>
+
+      <fieldset className="hp-group fingers" data-testid="finger-correction" aria-describedby="why-finger">
+        <legend>손가락 구부림 <span className="muted">(°)</span></legend>
+        <p className="muted hp-note" id="why-finger" title="값은 관절 한계를 적용하기 전의 요청값입니다. 한계에 걸린 손가락에는 ‘제한됨’이 표시됩니다.">
+          {p.fingerWhy ?? "위 굽힘 · 아래 펴기 · 함께 = 한 손가락의 마디를 같이 굽힘"}
+        </p>
+        <div className="hp-hand" aria-label={`${p.side === "Left" ? "왼손" : "오른손"} 손가락, 엄지부터 소지 순서`}>
+          {FINGER_NAMES.map((f) => {
+            const own = p.fingerCurls[f] ?? 0;
+            const total = effectiveCurl(p.fingerCurls, p.fingerCurl, f);
+            const limited = (p.fingerLimits[f] ?? 0) > 0;
+            return (
+              <div key={f} className={`fcol${own || p.fingerCurl ? " on" : ""}`} data-finger={f} style={{ paddingTop: TOP_OFFSET[f] }}>
+                <span className="fname">{FINGER_KO[f]}{f === "thumb" && <span className="muted" title="엄지는 손바닥을 가로질러 굽습니다(굽힘 몫 60%)"> ↙</span>}</span>
+                <VTrack value={own} disabled={!!p.fingerWhy} label={`${FINGER_KO[f]} 구부림 보정(도)`} tint={!!own} onChange={(v, c) => p.onFinger(f, v, c)} />
+                <NumField value={own} label={`${FINGER_KO[f]} 구부림 값(도)`} disabled={!!p.fingerWhy} min={-90} max={90} onCommit={(v) => p.onFinger(f, clamp90(v), false)} />
+                <button type="button" className="fixed-reset" aria-label={`${FINGER_KO[f]} 보정 초기화`} title={`${FINGER_KO[f]} 보정을 0으로`} disabled={!own || !!p.fingerWhy} onClick={() => p.onFinger(f, 0, false)}>×</button>
+                <label className="flink" title={`켜면 ${FINGER_KO[f]}의 마디가 같이 굽습니다. 끄면 영상에서 추적한 대로 마디마다 따로 움직입니다.`}>
+                  <input type="checkbox" role="switch" aria-label={`${FINGER_KO[f]} 관절 함께 굽히기`} checked={p.linkedFingers.includes(f)} disabled={!!p.fingerWhy}
+                    onChange={(e) => p.onLinkedFingers(e.target.checked ? [...p.linkedFingers, f] : p.linkedFingers.filter((x) => x !== f))} />
+                  함께
+                </label>
+                <span className="fsum" aria-label="요청값 합산">
+                  {p.fingerCurl ? <>개별 {sign(own)}<br />전체 {sign(p.fingerCurl)}<br /><b>요청 {sign(total)}</b></> : <>&nbsp;<br />&nbsp;<br /><b>요청 {sign(total)}</b></>}
+                </span>
+                <span className="flimit" style={{ visibility: limited ? "visible" : "hidden" }} tabIndex={limited ? 0 : -1} role="note"
+                  title={limited ? `관절 가동 범위 때문에 일부 마디·표본에서 구부림 보정이 제한되었습니다(마디×출력 표본 ${p.fingerLimits[f]}회).` : ""}
+                  aria-label={limited ? `${FINGER_KO[f]} 제한됨: 관절 가동 범위 때문에 마디×출력 표본 ${p.fingerLimits[f]}회에서 구부림 보정이 제한되었습니다.` : undefined}
+                  data-testid={limited ? "finger-limit" : undefined}>제한됨</span>
+              </div>
+            );
+          })}
+        </div>
+        <div className="hp-foot">
+          <span className="muted" data-testid="finger-summary">{anyFinger ? `${FINGER_NAMES.filter((f) => effectiveCurl(p.fingerCurls, p.fingerCurl, f) !== 0).map((f) => FINGER_KO[f]).join("·")} 보정 중` : ""}</span>
+          {limitedFingers.length > 0 && <span className="muted" data-testid="finger-limit-note">· 관절 한계: {limitedFingers.map((f) => FINGER_KO[f]).join("·")}</span>}
+        </div>
+      </fieldset>
+
+      <fieldset className="hp-group" data-testid="elbow-direction" aria-describedby="why-elbow">
+        <legend title="어깨-손목을 잇는 축 둘레로 팔꿈치를 돌립니다. 손목 위치와 손 방향은 그대로입니다. 위 값은 영상 전체, 아래 구간은 그 부분만 바꿉니다.">팔꿈치 방향 <span className="muted">(°, −안쪽 / +바깥)</span></legend>
+        <div className="hp-row">
+          <input type="range" min={-90} max={90} step={5} value={p.elbow} aria-label="팔꿈치 방향(도, 더하기가 바깥)" disabled={!!p.elbowWhy} onChange={(e) => p.onElbow(+e.target.value)} />
+          <b>{sign(p.elbow)}°</b>
+          <button type="button" className="mini fixed-h" disabled={!p.elbow || !!p.elbowWhy} onClick={() => p.onElbow(0)} title="자동 방향으로 되돌리기">초기화</button>
+        </div>
+        {p.elbowRanges.map((r, i) => (
+          <div className="hp-row" key={i} data-testid="elbow-range">
+            <div className="range-trim" title="노란 손잡이로 구간을 고릅니다">
+              <Timeline count={p.clipEnd + 1} start={r.start} end={r.end} frame={inClip(p.sourceFrame)} status={null} statusStart={p.clipStart} view={{ start: p.clipStart, end: p.clipEnd }} bounded onSeek={p.seekFrame}
+                onRange={(start, end) => { if (!p.elbowWhy) setRange(i, { start, end }); }} />
+              <span className="muted">{r.start}–{r.end}프레임</span>
+            </div>
+            <input type="range" min={-90} max={90} step={5} value={r.deg} aria-label={`구간 ${i + 1} 팔꿈치 방향(도)`} disabled={!!p.elbowWhy} onChange={(e) => setRange(i, { deg: +e.target.value })} />
+            <b>{sign(r.deg)}°</b>
+            <button type="button" className="mini" title="구간 시작으로 이동" onClick={() => p.seekFrame(r.start)}>보기</button>
+            <button type="button" className="mini" aria-label={`구간 ${i + 1} 삭제`} disabled={!!p.elbowWhy} onClick={() => p.onElbowRanges(p.elbowRanges.filter((_, n) => n !== i))}>×</button>
+          </div>
+        ))}
+        <button type="button" className="mini" data-testid="add-elbow-range" disabled={!!p.elbowWhy || p.elbowRanges.length >= 32} title="지금 프레임부터 30프레임 구간을 만듭니다. 경계는 0.25초에 걸쳐 부드럽게 이어집니다."
+          onClick={() => p.onElbowRanges([...p.elbowRanges, { start: inClip(p.sourceFrame), end: inClip(p.sourceFrame + 30), deg: p.elbow }])}>+ 지금 위치에 구간 추가</button>
+        <span className="muted why" id="why-elbow" hidden={!p.elbowWhy}>{p.elbowWhy ?? ""}</span>
+      </fieldset>
+
+      <details className="hp-fine" open={!!p.wristOffset || !!p.wantShift || undefined}>
+        <summary>손목 정밀 조정 (숫자 입력)</summary>
       <fieldset className="hp-group" aria-describedby="why-rot">
         <legend data-testid="wrist-offset" title="월드 축 기준 X·Y·Z 회전(도). 숫자를 입력하고 Enter를 누르면 적용됩니다.">
           손목 회전 <span className="muted">(°, 월드 축)</span>
@@ -321,6 +431,9 @@ export function HandPanel(p: HandPanelProps) {
           ))}
         </div>
         <span className="muted why" id="why-pos" hidden={!p.posWhy}>{p.posWhy ?? ""}</span>
+      </fieldset>
+
+      </details>
         {p.reachError && (
           <div className="warn" role="alert" data-testid="reach-error">
             ⚠ 팔이 닿는지 확인하지 못했습니다({p.reachError.message.slice(0, 60)}). 이 값은 저장하지 않았습니다. <button type="button" className="mini" onClick={p.retryReach}>다시 시도</button>
@@ -331,64 +444,6 @@ export function HandPanel(p: HandPanelProps) {
             ⚠ 팔이 닿는 한계라 {p.reachNote.applied.map((v, i) => (Math.abs(v - p.reachNote!.asked[i]) > 0.0005 ? `${"XYZ"[i]} ${(v * 100).toFixed(1)}cm(요청 ${(p.reachNote!.asked[i] * 100).toFixed(1)}cm)` : null)).filter(Boolean).join(", ")}에서 멈췄습니다
           </div>
         )}
-      </fieldset>
-
-      <fieldset className="hp-group" data-testid="elbow-direction" aria-describedby="why-elbow">
-        <legend title="어깨-손목을 잇는 축 둘레로 팔꿈치를 돌립니다. 손목 위치와 손 방향은 그대로입니다. 위 값은 영상 전체, 아래 구간은 그 부분만 바꿉니다.">팔꿈치 방향 <span className="muted">(°, −안쪽 / +바깥)</span></legend>
-        <div className="hp-row">
-          <input type="range" min={-90} max={90} step={5} value={p.elbow} aria-label="팔꿈치 방향(도, 더하기가 바깥)" disabled={!!p.elbowWhy} onChange={(e) => p.onElbow(+e.target.value)} />
-          <b>{sign(p.elbow)}°</b>
-          <button type="button" className="mini fixed-h" disabled={!p.elbow || !!p.elbowWhy} onClick={() => p.onElbow(0)} title="자동 방향으로 되돌리기">초기화</button>
-        </div>
-        {p.elbowRanges.map((r, i) => (
-          <div className="hp-row" key={i} data-testid="elbow-range">
-            <NumField value={r.start} label={`구간 ${i + 1} 시작 프레임`} disabled={!!p.elbowWhy} min={0} max={r.end} width="52px" onCommit={(v) => setRange(i, { start: Math.max(0, Math.min(r.end, Math.round(v))) })} />
-            <span>–</span>
-            <NumField value={r.end} label={`구간 ${i + 1} 끝 프레임`} disabled={!!p.elbowWhy} min={r.start} max={1e6} width="52px" onCommit={(v) => setRange(i, { end: Math.max(r.start, Math.round(v)) })} />
-            <input type="range" min={-90} max={90} step={5} value={r.deg} aria-label={`구간 ${i + 1} 팔꿈치 방향(도)`} disabled={!!p.elbowWhy} onChange={(e) => setRange(i, { deg: +e.target.value })} />
-            <b>{sign(r.deg)}°</b>
-            <button type="button" className="mini" title="구간 시작으로 이동" onClick={() => p.seekFrame(r.start)}>보기</button>
-            <button type="button" className="mini" aria-label={`구간 ${i + 1} 삭제`} disabled={!!p.elbowWhy} onClick={() => p.onElbowRanges(p.elbowRanges.filter((_, n) => n !== i))}>×</button>
-          </div>
-        ))}
-        <button type="button" className="mini" data-testid="add-elbow-range" disabled={!!p.elbowWhy || p.elbowRanges.length >= 32} title="지금 프레임부터 30프레임 구간을 만듭니다. 경계는 0.25초에 걸쳐 부드럽게 이어집니다."
-          onClick={() => p.onElbowRanges([...p.elbowRanges, { start: inClip(p.sourceFrame), end: inClip(p.sourceFrame + 30), deg: p.elbow }])}>+ 지금 위치에 구간 추가</button>
-        <span className="muted why" id="why-elbow" hidden={!p.elbowWhy}>{p.elbowWhy ?? ""}</span>
-      </fieldset>
-
-      <fieldset className="hp-group fingers" data-testid="finger-correction" aria-describedby="why-finger">
-        <legend>손가락 구부림 <span className="muted">(°)</span></legend>
-        <p className="muted hp-note" id="why-finger" title="값은 관절 한계를 적용하기 전의 요청값입니다. 한계에 걸린 손가락에는 ‘제한됨’이 표시됩니다.">
-          {p.fingerWhy ?? "위 = 굽힘(+) · 아래 = 펴기(−) · 요청값(한계 적용 전)"}
-        </p>
-        <div className="hp-hand" aria-label={`${p.side === "Left" ? "왼손" : "오른손"} 손가락, 엄지부터 소지 순서`}>
-          {FINGER_NAMES.map((f) => {
-            const own = p.fingerCurls[f] ?? 0;
-            const total = effectiveCurl(p.fingerCurls, p.fingerCurl, f);
-            const limited = (p.fingerLimits[f] ?? 0) > 0;
-            return (
-              <div key={f} className={`fcol${own || p.fingerCurl ? " on" : ""}`} data-finger={f} style={{ paddingTop: TOP_OFFSET[f] }}>
-                <span className="fname">{FINGER_KO[f]}{f === "thumb" && <span className="muted" title="엄지는 손바닥을 가로질러 굽습니다(굽힘 몫 60%)"> ↙</span>}</span>
-                <VTrack value={own} disabled={!!p.fingerWhy} label={`${FINGER_KO[f]} 구부림 보정(도)`} tint={!!own} onChange={(v, c) => p.onFinger(f, v, c)} />
-                <NumField value={own} label={`${FINGER_KO[f]} 구부림 값(도)`} disabled={!!p.fingerWhy} min={-90} max={90} onCommit={(v) => p.onFinger(f, clamp90(v), false)} />
-                <button type="button" className="fixed-reset" aria-label={`${FINGER_KO[f]} 보정 초기화`} title={`${FINGER_KO[f]} 보정을 0으로`} disabled={!own || !!p.fingerWhy} onClick={() => p.onFinger(f, 0, false)}>×</button>
-                <span className="fsum" aria-label="요청값 합산">
-                  {p.fingerCurl ? <>개별 {sign(own)}<br />전체 {sign(p.fingerCurl)}<br /><b>요청 {sign(total)}</b></> : <>&nbsp;<br />&nbsp;<br /><b>요청 {sign(total)}</b></>}
-                </span>
-                <span className="flimit" style={{ visibility: limited ? "visible" : "hidden" }} tabIndex={limited ? 0 : -1} role="note"
-                  title={limited ? `관절 가동 범위 때문에 일부 마디·표본에서 구부림 보정이 제한되었습니다(마디×출력 표본 ${p.fingerLimits[f]}회).` : ""}
-                  aria-label={limited ? `${FINGER_KO[f]} 제한됨: 관절 가동 범위 때문에 마디×출력 표본 ${p.fingerLimits[f]}회에서 구부림 보정이 제한되었습니다.` : undefined}
-                  data-testid={limited ? "finger-limit" : undefined}>제한됨</span>
-              </div>
-            );
-          })}
-        </div>
-        <div className="hp-foot">
-          <span className="muted" data-testid="finger-summary">{anyFinger ? `${FINGER_NAMES.filter((f) => effectiveCurl(p.fingerCurls, p.fingerCurl, f) !== 0).map((f) => FINGER_KO[f]).join("·")} 보정 중` : ""}</span>
-          {limitedFingers.length > 0 && <span className="muted" data-testid="finger-limit-note">· 관절 한계: {limitedFingers.map((f) => FINGER_KO[f]).join("·")}</span>}
-        </div>
-      </fieldset>
-
       <div className="hp-foot">
         {p.storeOk
           ? <span className="muted" title="이 브라우저에 영상별로 저장되어 다시 열어도 그대로 반영됩니다">이 브라우저에 영상별로 저장</span>
