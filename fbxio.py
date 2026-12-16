@@ -135,12 +135,12 @@ def read_fbx(data, data_dir, finder=find_blender):
         )
 
 
-def write_fbx(glb, data_dir, fps, preset="default", finder=find_blender):
+def write_fbx(glb, data_dir, fps, preset="default", finder=find_blender, name="HandMotion"):
     """Animated GLB bytes -> FBX bytes (.blend bytes with preset "blend")."""
     with tempfile.TemporaryDirectory(dir=data_dir) as folder:
         source, target = Path(folder, "in.glb"), Path(folder, "out.blend" if preset == "blend" else "out.fbx")
         source.write_bytes(glb)
-        done = run(finder, "blender_fbx.py", [source, target, fps, preset])
+        done = run(finder, "blender_fbx.py", [source, target, fps, preset, name])
         if done.returncode or not target.is_file() or target.stat().st_size < 1000:
             raise AppError(
                 issue(

@@ -1328,7 +1328,8 @@ def blend(clip: Clip):
     if not find_blender():
         raise fbxio.missing()
     data, report = build_glb(clip)
-    out = fbxio.write_fbx(data, DATA, clip.fps, "blend", find_blender)
+    name = f"HandMotion_{'LR' if clip.both else clip.side[0]}_{clip.start}-{clip.end}"
+    out = fbxio.write_fbx(data, DATA, clip.fps, "blend", find_blender, name)
     return Response(
         out,
         media_type="application/octet-stream",
@@ -1348,6 +1349,24 @@ def put_project(id: ID, body: dict):
 @app.get("/api/projects/{id}")
 def get_project(id: ID):
     return read(DATA / "projects" / ("project-" + id + ".json"))["state"]
+
+
+@app.get("/api/recent")
+def recent():
+    """Newest saved work first, for "continue where you left off"."""
+    files = sorted((DATA / "projects").glob("project-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out = []
+    for p in files:
+        try:
+            state = read(p)["state"]
+            settings = state.get("settings") or state
+            out.append({"id": p.stem[8:], "saved": p.stat().st_mtime, "video": state["video"],
+                        "side": settings.get("side"), "start": settings.get("start"), "end": settings.get("end")})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # a damaged or foreign file does not hide the others
+        if len(out) == 5:
+            break
+    return out
 
 
 @app.get("/api/projects")

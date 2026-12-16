@@ -93,6 +93,7 @@ interface Settings {
   armSkip: ("clavicle" | "deltoid")[];
   strict: boolean;
   fbxPreset: FbxPreset;
+  exportTarget?: ExportTarget;
   /** 촬영 구도: 카메라가 캐릭터 시선과 같은지(1인칭) 캐릭터를 마주 보는지(3인칭). */
   view: "first_person" | "third_person";
   /** 좌우 반전(셀피 거울 영상 등). auto 는 손 라벨 기준. */
@@ -135,6 +136,8 @@ const DEFAULTS: Settings = {
   fingerCurl: 0,
   fingerCurls: {},
 };
+type ExportTarget = "blend" | "ue5" | "fbx" | "glb" | "axes";
+const EXPORT_TARGETS: [ExportTarget, string][] = [["blend", "Blender 편집용 (.blend)"], ["ue5", "UE5 FBX"], ["fbx", "FBX (Y 위)"], ["glb", "GLB"], ["axes", "축·회전 JSON"]];
 type Mode = "numeric" | "standard" | "mannequin" | "custom";
 type TrackAttempt = { video: VideoMeta; start: number; end: number; backend: api.Backend; adoptSide: boolean; job?: JobInfo };
 type ExportSnapshot = { clip: api.Clip; format: "glb" | "fbx" | "blend"; filename: string };
@@ -1476,7 +1479,15 @@ export function App() {
     void runExport({ format, clip: { ...clip, ...(format === "fbx" ? { fbx_preset: preset } : {}) }, filename: `${stem}_${s.fps}fps${ue5 ? "_ue5" : ""}.${format}` });
   };
   const fbxBlocked = caps ? !caps.blender.available : false;
-  const ueExportHint = !caps ? "Blender 확인 중" : fbxBlocked ? "FBX는 Blender가 필요합니다." : glbBlockers[0] ?? `${s.fps}fps · ${duration.toFixed(2)}초 · Z 위, −Y 앞`;
+  const target: ExportTarget = s.exportTarget ?? "blend";
+  const targetBlocked = !!busy || (target === "axes" ? !axes : glbBlockers.length > 0 || (target !== "glb" && (!caps || fbxBlocked)));
+  const exportTargetNow = () => {
+    if (target === "axes") void exportAxes();
+    else if (target === "ue5") exportMotion("fbx", "ue5");
+    else exportMotion(target, "default");
+  };
+  const longestInterp = gaps.filter((g) => g.kind === "interp").reduce<(typeof gaps)[number] | null>((a, g) => (!a || g.ms > a.ms ? g : a), null);
+  const ueExportHint = !caps ? "Blender 확인 중" : fbxBlocked ? "FBX는 Blender가 필요합니다." : glbBlockers[0] ?? `${duration.toFixed(2)}초`;
   const showOutput = () => {
     setShowInspector(true);
     requestAnimationFrame(() => outputRef.current?.scrollIntoView({ block: "start" }));
@@ -1514,9 +1525,18 @@ export function App() {
       setProjects(await api.listProjects());
       setNotice(`프로젝트 "${pid}" 를 저장했습니다.`);
     });
-  const loadProj = () =>
+  const [recent, setRecent] = useState<api.RecentWork[]>([]);
+  useEffect(() => {
+    if (!video) void api.getRecent().then(setRecent).catch(() => undefined);
+  }, [video, offline]);
+  const continueRecent = (id: string) => {
+    const named = id.replace(/^auto-[0-9a-f]{12}-/, "");
+    if (named !== "unnamed" && named !== "autosave") setProjectId(named);
+    void loadProj(id);
+  };
+  const loadProj = (from: string = pid!) =>
     busyGuard("프로젝트 불러오는 중…", async () => {
-      const p = (await api.loadProject(pid!)) as ReturnType<typeof projectState>;
+      const p = (await api.loadProject(from)) as ReturnType<typeof projectState>;
       const { settings: saved, flat } = projectSettings(p as unknown as Record<string, unknown>);
       // 영상과 모델을 모두 읽은 뒤에 화면을 바꾼다: 모델 조회가 실패하면 새 영상에 이전 모델이 섞이지 않고 오류가 보인다.
       const v = await api.getVideo(p.video!);
@@ -1551,7 +1571,7 @@ export function App() {
       }
       if (p.tracked) await runTrack(v, p.tracked.start, p.tracked.end, loaded.backend ?? "auto", false);
       setNotice(
-        `프로젝트 "${pid}" 를 복원했습니다: ${projectSummary(loaded)}. ${p.tracked ? "영상 재분석 없이 저장된 추적 캐시를 사용합니다." : "추적 결과는 저장되어 있지 않으니 ‘구간 분석’을 다시 실행하세요."}${flat ? " (clip.json 형식)" : ""}`,
+        `프로젝트 "${from}" 를 복원했습니다: ${projectSummary(loaded)}. ${p.tracked ? "영상 재분석 없이 저장된 추적 캐시를 사용합니다." : "추적 결과는 저장되어 있지 않으니 ‘구간 분석’을 다시 실행하세요."}${flat ? " (clip.json 형식)" : ""}`,
       );
     });
   // 저장할 내용 전체를 비교한다: 시점·화각·속도처럼 설정 밖의 값만 바꿔도 자동 저장한다.
@@ -1559,7 +1579,7 @@ export function App() {
   useEffect(() => {
     if (!video) return;
     const id = setTimeout(() => {
-      api.saveProject("autosave", projectState()).then(() => setAutosaveFailed(false)).catch(() => setAutosaveFailed(true));
+      api.saveProject(`auto-${video.id.slice(0, 12)}-${pid ?? "unnamed"}`.slice(0, 64), projectState()).then(() => setAutosaveFailed(false)).catch(() => setAutosaveFailed(true));
     }, 2000);
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1582,6 +1602,7 @@ export function App() {
     ["무보정", { smoothing: 0, outliers: 0, denoise: 0 }],
     ["자연스러운 동작", { smoothing: 0.2, outliers: 0.5, denoise: 0.4 }],
     ["빠른 탭", { smoothing: 0.05, outliers: 0.3, denoise: 0.15 }],
+    ["정밀 편집(보간 300ms)", { gapLimit: 300 }],
     ["1인칭 손가락 전용", { smoothing: 0.2, selected: ROLES.filter((r) => r !== "wrist"), arm: { ...s.arm, enabled: false } }],
   ];
 
@@ -1591,7 +1612,8 @@ export function App() {
         <b className="logo">HandMotion Studio</b>
         <span className="muted">로컬 처리 · 외부 업로드 없음</span>
         <span className="spacer" />
-        <span className="build mono" data-testid="build" title={build ? `실행 폴더 ${build.folder} · 추적 ${s.backend}` : ""}>
+        {video && <span className="muted" data-testid="work-summary">{s.both ? "양손" : s.side === "Right" ? "오른손" : "왼손"} · {mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"} · {s.start}–{s.end}</span>}
+        <span className="build mono" data-testid="build" hidden={build?.sha === "unknown"} title={build ? `실행 폴더 ${build.folder} · 추적 ${s.backend}` : ""}>
           {build ? `빌드 ${build.sha}${build.dirty ? "+수정" : ""}` : "빌드 확인 중…"}
         </span>
         <button type="button" aria-controls="input-panel" aria-expanded={showInput} onClick={() => setShowInput((v) => !v)}>가져오기</button>
@@ -1609,7 +1631,7 @@ export function App() {
         <input className="pid" value={projectId} onChange={(e) => setProjectId(e.target.value)} list="projlist" aria-label="프로젝트 이름" />
         <datalist id="projlist">{projects.map((p) => <option key={p} value={p} />)}</datalist>
         <button onClick={saveProj} disabled={!video || !pid}>프로젝트 저장</button>
-        <button onClick={loadProj} disabled={!pid || !projects.includes(projectId)}>불러오기</button>
+        <button onClick={() => void loadProj()} disabled={!pid || !projects.includes(projectId)}>불러오기</button>
         {autosaveFailed && <span className="warn" role="status" data-testid="autosave-failed">⚠ 자동 저장 실패: 프로젝트 저장을 직접 하세요</span>}
       </header>
       {offline && <div className="banner failure" role="alert" data-testid="offline-banner">
@@ -1628,6 +1650,16 @@ export function App() {
             MP4 / MOV 영상 선택
             <input type="file" accept=".mp4,.mov,video/mp4,video/quicktime" hidden onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void openVideo(file); }} />
           </label>
+          {!video && recent.length > 0 && (
+            <div className="col" data-testid="recent-work">
+              <span className="muted">최근 작업 계속</span>
+              {recent.map((r) => (
+                <button key={r.id} type="button" disabled={!!busy} onClick={() => continueRecent(r.id)} title={r.id}>
+                  {new Date(r.saved * 1000).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} · {r.side === "Left" ? "왼손" : "오른손"}{r.start != null && ` · ${r.start}–${r.end}`} · {r.id.replace(/^auto-[0-9a-f]{12}-/, "")}
+                </button>
+              ))}
+            </div>
+          )}
           {videoErr && (
             <div className="error" role="alert">
               <b>영상을 디코딩하지 못했습니다.</b>
@@ -1799,13 +1831,16 @@ export function App() {
       <main>
         <div className="workbar">
           <div className="output-state">
-            <strong>게임용 내보내기</strong>
+            <strong>내보내기</strong>
             <span className="muted" data-testid="export-readiness" role="status">{ueExportHint}</span>
           </div>
           <a href="#hand-correction" className="jump" data-testid="jump-correction" onClick={(e) => { e.preventDefault(); setShowInspector(true); setRightTab("correction"); document.getElementById("hand-correction")?.scrollIntoView({ block: "start" }); }}>손 보정</a>
           <button onClick={showOutput}>출력 설정</button>
-          <button className="primary" title="애니메이션·FPS·프레임 범위가 설정된 .blend 파일" onClick={() => exportMotion("blend")} disabled={!caps || fbxBlocked || !!busy || glbBlockers.length > 0}>Blender 파일 저장</button>
-          <button className="primary" onClick={() => exportMotion("fbx", "ue5")} disabled={!caps || fbxBlocked || !!busy || glbBlockers.length > 0}>UE5 FBX 저장</button>
+          <select aria-label="내보내기 형식" data-testid="export-target" value={target} onChange={(e) => update({ exportTarget: e.target.value as ExportTarget })}>
+            {EXPORT_TARGETS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+          <button className="primary" data-testid="export-now" onClick={exportTargetNow} disabled={targetBlocked}>{target === "axes" ? "JSON 저장" : `${target === "ue5" ? "FBX" : target.toUpperCase()} 저장`} · {s.fps}fps</button>
+          {longestInterp && <button type="button" data-testid="longest-interp" title="추정으로 채운 가장 긴 구간으로 이동" onClick={() => seek(longestInterp.firstFrame)}>최장 보간 {Math.round(longestInterp.ms)}ms</button>}
         </div>
         <div className="toolbar view-bar">
           <button type="button" aria-pressed={only3d} className={only3d ? "on" : ""} title="원본 영상 창을 접고 3D 를 넓게 봅니다" onClick={() => setOnly3d((value) => !value)}>{only3d ? "영상 창 보기" : "영상 창 접기"}</button>

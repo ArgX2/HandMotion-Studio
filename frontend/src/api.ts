@@ -414,6 +414,8 @@ export const saveProject = async (id: string, state: Record<string, unknown>): P
 };
 export const loadProject = async (id: string): Promise<Record<string, unknown>> =>
   (await request(`/projects/${id}`)).json();
+export interface RecentWork { id: string; saved: number; video: string; side: string | null; start: number | null; end: number | null }
+export const getRecent = async (): Promise<RecentWork[]> => (await request("/recent")).json();
 export const listProjects = async (): Promise<string[]> => (await request("/projects")).json();
 
 /** 실행 중인 서버의 요청 스키마(/openapi.json). 읽지 못하면 null. */

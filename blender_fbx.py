@@ -13,6 +13,7 @@ import bpy
 args = sys.argv[sys.argv.index("--") + 1 :]
 source, target, fps = args[:3]
 preset = args[3] if len(args) > 3 else "default"
+name = args[4] if len(args) > 4 else "HandMotion"
 bpy.ops.wm.read_factory_settings(use_empty=True)  # no default cube, light or camera
 bpy.context.scene.render.fps = int(fps)
 # Bones follow the node transforms. Guessing the bind pose from inverse bind matrices moves
@@ -48,8 +49,18 @@ if preset == "blend":
     for a in armatures:
         a.show_in_front = True  # bones stay clickable through the mesh
     if action:
-        action.name = "HandMotion"
+        # The export as baked stays untouched; editing happens on a copy of it.
+        action.name = name + "_baked"
         action.use_fake_user = True
+        for a in armatures:
+            data = a.animation_data
+            if data and data.action == action:
+                slot = data.action_slot.identifier if getattr(data, "action_slot", None) else None
+                edit = action.copy()
+                edit.name = name + "_edit"
+                data.action = edit
+                if slot:
+                    data.action_slot = edit.slots[slot]
     bpy.ops.file.pack_all()  # textures travel inside the file
     bpy.ops.wm.save_as_mainfile(filepath=target, compress=True)
     sys.exit(0)
