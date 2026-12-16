@@ -38,6 +38,8 @@ class Context:
         self.coarse = frames[::STEP] or frames
         self.baselines = {}
         self.results = {}
+        self.previews = {}
+        self.roll_bounds = (None, None)  # latest shift and its braking envelope
 
     def run(self, sample, shift):
         plan, m, rows, options, smoothing, gap, tilt = self.args
