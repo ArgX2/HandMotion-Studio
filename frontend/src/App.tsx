@@ -922,6 +922,9 @@ export function App() {
   const anim = rig?.animations?.find((x) => x.index === s.composite?.animation);
   if (s.composite && mode !== "numeric" && anim && !compositeFits(s.composite.insert, duration, anim.duration))
     glbBlockers.push(`합성 구간(삽입 ${s.composite.insert}초 + 길이 ${duration.toFixed(3)}초)이 기존 애니메이션 길이 ${anim.duration.toFixed(3)}초를 넘습니다.`);
+  // 옛 서버는 보정 항목을 모르고 버리므로, 그대로 저장하면 보정이 빠진 파일이 조용히 만들어진다.
+  if (staleServer.length && (s.wristOffset || s.wristShift || s.fingerCurl))
+    glbBlockers.push("실행 중인 서버가 손 보정을 지원하지 않는 예전 코드라 보정이 빠진 파일이 저장됩니다. 서버를 완전히 종료하고 start.cmd로 다시 시작하세요.");
   if (axesError) glbBlockers.push("결과 계산 오류: " + axesError);
   else if (tracking) glbBlockers.unshift("영상 분석 중입니다.");
   else if (selRaw && (axesPending || (!axes && mappingOk))) glbBlockers.unshift("현재 설정으로 모션을 계산하고 있습니다.");
