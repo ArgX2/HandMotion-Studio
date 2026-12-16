@@ -24,9 +24,16 @@ export interface HandPanelProps {
   staleServer: string[];
   recheckServer: () => void;
   readOnlyRaw: boolean;
+  /** 원본 보기·양손·합성·옛 서버 등으로 모든 편집을 막아야 하는 이유(없으면 null). */
+  readOnlyLock: string | null;
   backToCorrected: () => void;
   storeOk: boolean;
   reachNote: { asked: Vec3; applied: Vec3 } | null;
+  /** 도달 확인 요청이 실패했을 때(조용히 승인하지 않고 보여 준다). */
+  reachError: { next: Vec3; message: string } | null;
+  retryReach: () => void;
+  /** 끄는 동안 팔이 닿는 한계에 닿아 미리보기가 멈춰 있는가. */
+  dragLimit: boolean;
   /** 손가락별 관절 제한 횟수(서버 경고), 손목 가동 범위·도달 범위 경고 원문. */
   fingerLimits: FingerCurls;
   wristLimit: string | null;
@@ -106,8 +113,13 @@ function VTrack({ value, disabled, label, onChange, tint }: { value: number; dis
 /** 부호 있는 숫자 입력칸: Enter 또는 포커스를 잃을 때 확정한다. */
 function NumField({ value, onCommit, label, disabled, min, max, step = 1, width = "100%", unit }: { value: number; onCommit: (v: number) => void; label: string; disabled: boolean; min: number; max: number; step?: number; width?: string; unit?: string }) {
   const [text, setText] = useState(String(value));
-  useEffect(() => setText(String(value)), [value]);
+  // 사용자가 실제로 글자를 고쳤을 때만 확정한다. 그러지 않으면 영상이 바뀌어 값이 0 으로 돌아오는 순간 포커스를 잃으면서
+  // 아직 이전 영상의 글자가 남은 칸이 그 값을 새 영상에 확정해 버린다.
+  const dirty = useRef(false);
+  useEffect(() => { dirty.current = false; setText(String(value)); }, [value]);
   const commit = () => {
+    if (!dirty.current) return;
+    dirty.current = false;
     const v = Number(text);
     if (text.trim() === "" || !Number.isFinite(v)) { setText(String(value)); return; }
     const c = Math.max(min, Math.min(max, v));
@@ -117,7 +129,7 @@ function NumField({ value, onCommit, label, disabled, min, max, step = 1, width 
   return (
     <span className="numfield" style={{ width }}>
       <input type="number" aria-label={label} value={text} min={min} max={max} step={step} disabled={disabled}
-        onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
+        onChange={(e) => { dirty.current = true; setText(e.target.value); }} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {unit && <span className="unit">{unit}</span>}
     </span>
   );
@@ -144,6 +156,8 @@ export function HandPanel(p: HandPanelProps) {
       <div className="hp-status" role="status" data-testid="correction-status" aria-live="polite">
         {p.axesError ? (
           <span className="warn">계산 실패: {p.axesError.slice(0, 60)}</span>
+        ) : p.dragLimit ? (
+          <span className="warn" data-testid="drag-limit">팔이 닿는 한계에서 멈춤 · 점선이 요청한 목표</span>
         ) : p.pendingSince != null ? (
           <span className={slow ? "warn" : "muted"} data-testid="correction-pending">
             계산 중 · {Math.floor(elapsed)}초 경과 · 이전 결과에 미리보기를 얹어 표시{slow ? " — 서버 응답이 느립니다" : ""}
@@ -183,7 +197,7 @@ export function HandPanel(p: HandPanelProps) {
       <fieldset className="hp-group" aria-describedby="why-rot">
         <legend data-testid="wrist-offset" title="월드 축 기준 X·Y·Z 회전(도). 숫자를 입력하고 Enter를 누르면 적용됩니다.">
           손목 회전 <span className="muted">(°, 월드 축)</span>
-          {!!p.wristLimit && <span className="badge-limit" title={p.wristLimit} data-testid="wrist-limit">제한됨</span>}
+          {!!p.wristLimit && <span className="badge-limit" title={p.wristLimit} aria-label={`제한됨: ${p.wristLimit}`} tabIndex={0} role="note" data-testid="wrist-limit">제한됨</span>}
         </legend>
         <div className="xyz">
           {(["X", "Y", "Z"] as const).map((axis, i) => (
@@ -192,7 +206,7 @@ export function HandPanel(p: HandPanelProps) {
                 onCommit={(v) => { const next: [number, number, number] = [...euler]; next[i] = v; p.onRotate(next); }} />
             </label>
           ))}
-          <button type="button" className="mini fixed-h" disabled={!p.wristOffset} onClick={p.resetRotation} title="손목 회전 보정을 모두 0으로">초기화</button>
+          <button type="button" className="mini fixed-h" disabled={!p.wristOffset || !!p.rotWhy} onClick={p.resetRotation} title="손목 회전 보정을 모두 0으로">초기화</button>
         </div>
         <span className="muted why" id="why-rot" hidden={!p.rotWhy}>{p.rotWhy ?? ""}</span>
       </fieldset>
@@ -200,7 +214,7 @@ export function HandPanel(p: HandPanelProps) {
       <fieldset className="hp-group" aria-describedby="why-pos">
         <legend data-testid="wrist-shift" title="월드 축 기준 손목 위치 이동(cm, ±100). 팔이 닿는 범위까지만 따라갑니다.">
           손목 위치 <span className="muted">(cm, 월드 축)</span>
-          {!!p.reachLimit && <span className="badge-limit" title={p.reachLimit} data-testid="reach-limit">제한됨</span>}
+          {!!p.reachLimit && <span className="badge-limit" title={p.reachLimit} aria-label={`제한됨: ${p.reachLimit}`} tabIndex={0} role="note" data-testid="reach-limit">제한됨</span>}
         </legend>
         <div className="xyz">
           {(["X", "Y", "Z"] as const).map((axis, i) => (
@@ -209,9 +223,14 @@ export function HandPanel(p: HandPanelProps) {
                 onCommit={(v) => { const next: Vec3 = [cm[0] / 100, cm[1] / 100, cm[2] / 100]; next[i] = v / 100; p.onShift(next.every((x) => x === 0) ? null : next); }} />
             </label>
           ))}
-          <button type="button" className="mini fixed-h" disabled={!p.wantShift} onClick={p.resetPosition} title="손목 위치 보정을 모두 0으로">초기화</button>
+          <button type="button" className="mini fixed-h" disabled={!p.wantShift || !!p.posWhy} onClick={p.resetPosition} title="손목 위치 보정을 모두 0으로">초기화</button>
         </div>
         <span className="muted why" id="why-pos" hidden={!p.posWhy}>{p.posWhy ?? ""}</span>
+        {p.reachError && (
+          <div className="warn" role="alert" data-testid="reach-error">
+            ⚠ 팔이 닿는지 확인하지 못했습니다({p.reachError.message.slice(0, 60)}). 이 값은 저장하지 않았습니다. <button type="button" className="mini" onClick={p.retryReach}>다시 시도</button>
+          </div>
+        )}
         {p.reachNote && (
           <div className="warn" role="status" data-testid="reach-note" title={`요청한 값(cm): ${p.reachNote.asked.map((v) => (v * 100).toFixed(1)).join(", ")} → 적용된 값(cm): ${p.reachNote.applied.map((v) => (v * 100).toFixed(1)).join(", ")}`}>
             ⚠ 팔이 닿는 한계라 {p.reachNote.applied.map((v, i) => (Math.abs(v - p.reachNote!.asked[i]) > 0.0005 ? `${"XYZ"[i]} ${(v * 100).toFixed(1)}cm(요청 ${(p.reachNote!.asked[i] * 100).toFixed(1)}cm)` : null)).filter(Boolean).join(", ")}에서 멈췄습니다
@@ -234,39 +253,44 @@ export function HandPanel(p: HandPanelProps) {
                 <span className="fname">{FINGER_KO[f]}{f === "thumb" && <span className="muted" title="엄지는 손바닥을 가로질러 굽습니다(굽힘 몫 60%)"> ↙</span>}</span>
                 <VTrack value={own} disabled={!!p.fingerWhy} label={`${FINGER_KO[f]} 구부림 보정(도)`} tint={!!own} onChange={(v, c) => p.onFinger(f, v, c)} />
                 <NumField value={own} label={`${FINGER_KO[f]} 구부림 값(도)`} disabled={!!p.fingerWhy} min={-90} max={90} onCommit={(v) => p.onFinger(f, clamp90(v), false)} />
-                <button type="button" className="fixed-reset" aria-label={`${FINGER_KO[f]} 보정 초기화`} title={`${FINGER_KO[f]} 보정을 0으로`} disabled={!own} onClick={() => p.onFinger(f, 0, false)}>×</button>
+                <button type="button" className="fixed-reset" aria-label={`${FINGER_KO[f]} 보정 초기화`} title={`${FINGER_KO[f]} 보정을 0으로`} disabled={!own || !!p.fingerWhy} onClick={() => p.onFinger(f, 0, false)}>×</button>
                 <span className="fsum" aria-label="요청값 합산">
                   {p.fingerCurl ? <>개별 {sign(own)}<br />전체 {sign(p.fingerCurl)}<br /><b>요청 {sign(total)}</b></> : <>&nbsp;<br />&nbsp;<br /><b>요청 {sign(total)}</b></>}
                 </span>
-                <span className="flimit" style={{ visibility: limited ? "visible" : "hidden" }} title={limited ? `관절 가동 범위 때문에 일부 마디·표본에서 구부림 보정이 제한되었습니다(마디×출력 표본 ${p.fingerLimits[f]}회).` : ""} data-testid={limited ? "finger-limit" : undefined}>제한됨</span>
+                <span className="flimit" style={{ visibility: limited ? "visible" : "hidden" }} tabIndex={limited ? 0 : -1} role="note"
+                  title={limited ? `관절 가동 범위 때문에 일부 마디·표본에서 구부림 보정이 제한되었습니다(마디×출력 표본 ${p.fingerLimits[f]}회).` : ""}
+                  aria-label={limited ? `${FINGER_KO[f]} 제한됨: 관절 가동 범위 때문에 마디×출력 표본 ${p.fingerLimits[f]}회에서 구부림 보정이 제한되었습니다.` : undefined}
+                  data-testid={limited ? "finger-limit" : undefined}>제한됨</span>
               </div>
             );
           })}
         </div>
-        <div className="hp-all">
-          <span className="fname">전체</span>
-          <input type="range" min={-90} max={90} step={1} value={p.fingerCurl} disabled={!!p.fingerWhy} aria-label="손가락 전체 구부림 보정(도)" className="all-track"
-            title="다섯 손가락 모두에 같은 값을 더합니다. 손가락별 값은 그대로 두고 그 위에 더해집니다."
-            onChange={(e) => p.onAllFingers(+e.target.value, true)} />
-          <NumField value={p.fingerCurl} label="손가락 전체 구부림 값(도)" disabled={!!p.fingerWhy} min={-90} max={90} width="64px" onCommit={(v) => p.onAllFingers(clamp90(v), false)} />
-          <button type="button" className="fixed-reset" aria-label="전체 보정 초기화" title="전체 값을 0으로(개별 값은 그대로)" disabled={!p.fingerCurl} onClick={() => p.onAllFingers(0, false)}>×</button>
-        </div>
         <div className="hp-foot">
-          <button type="button" className="mini" disabled={!anyFinger} onClick={p.resetFingers}>손가락 모두 초기화</button>
+          <button type="button" className="mini" disabled={!anyFinger || !!p.fingerWhy} onClick={p.resetFingers}>손가락 모두 초기화</button>
           <span className="muted" data-testid="finger-summary">{anyFinger ? `${FINGER_NAMES.filter((f) => effectiveCurl(p.fingerCurls, p.fingerCurl, f) !== 0).map((f) => FINGER_KO[f]).join("·")} 보정 중` : ""}</span>
           {limitedFingers.length > 0 && <span className="muted" data-testid="finger-limit-note">· 관절 한계: {limitedFingers.map((f) => FINGER_KO[f]).join("·")}</span>}
         </div>
       </fieldset>
 
-      <div className="hp-row hp-actions">
-        <button type="button" disabled={!p.canUndo} onClick={p.undo} title="Ctrl+Z">{p.lastEdit ? `${p.lastEdit} 취소` : "실행 취소"}</button>
-        <button type="button" disabled={!p.canRedo} onClick={p.redo} title="Shift+Ctrl+Z">다시 실행</button>
-        <button type="button" disabled={!anyCorrection} title="이 영상에 저장된 손목 회전·위치·손가락 보정을 모두 지웁니다(실행 취소로 되돌릴 수 있습니다). 팔·필터 같은 편집 설정은 그대로입니다." onClick={p.resetAll}>이 영상의 보정 모두 삭제</button>
-      </div>
       <div className="hp-foot">
         {p.storeOk
           ? <span className="muted" title="이 브라우저에 영상별로 저장되어 다시 열어도 그대로 반영됩니다">이 브라우저에 영상별로 저장</span>
           : <span className="warn" role="status" title="브라우저가 저장을 거부했습니다(저장 공간 부족·시크릿 모드 등)">⚠ 이번 세션에서만 유지됩니다. 프로젝트 저장을 권장합니다</span>}
+      </div>
+      <div className="hp-dock">
+          <div className="hp-all">
+            <span className="fname">전체</span>
+            <input type="range" min={-90} max={90} step={1} value={p.fingerCurl} disabled={!!p.fingerWhy} aria-label="손가락 전체 구부림 보정(도)" className="all-track"
+              title="다섯 손가락 모두에 같은 값을 더합니다. 손가락별 값은 그대로 두고 그 위에 더해집니다."
+              onChange={(e) => p.onAllFingers(+e.target.value, true)} />
+            <NumField value={p.fingerCurl} label="손가락 전체 구부림 값(도)" disabled={!!p.fingerWhy} min={-90} max={90} width="64px" onCommit={(v) => p.onAllFingers(clamp90(v), false)} />
+            <button type="button" className="fixed-reset" aria-label="전체 보정 초기화" title="전체 값을 0으로(개별 값은 그대로)" disabled={!p.fingerCurl || !!p.fingerWhy} onClick={() => p.onAllFingers(0, false)}>×</button>
+          </div>
+      <div className="hp-row hp-actions">
+        <button type="button" disabled={!p.canUndo} onClick={p.undo} title="Ctrl+Z">{p.lastEdit ? `${p.lastEdit} 취소` : "실행 취소"}</button>
+        <button type="button" disabled={!p.canRedo} onClick={p.redo} title="Shift+Ctrl+Z">다시 실행</button>
+        <button type="button" disabled={!anyCorrection || !!p.readOnlyLock} title="이 영상에 저장된 손목 회전·위치·손가락 보정을 모두 지웁니다(실행 취소로 되돌릴 수 있습니다). 팔·필터 같은 편집 설정은 그대로입니다." onClick={p.resetAll}>이 영상의 보정 모두 삭제</button>
+      </div>
       </div>
     </div>
   );

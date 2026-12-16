@@ -169,6 +169,8 @@ export interface Clip {
   mapping_left?: Record<string, number>;
 }
 export interface AxesFrame {
+  /** 서버가 이 표본에서 손가락 관절마다 실제로 더한 구부림(도, 한계 적용 후). 없으면 0. */
+  finger_applied?: Record<string, number>;
   time: number;
   rotations: Record<string, number[]> | null;
   missing?: boolean;

@@ -43,6 +43,9 @@ button.on { background: var(--accent-bg); border-color: var(--accent); }
 progress { width: 100%; }
 .stage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; flex: 1; min-height: 240px; }
 .stage.only-3d { grid-template-columns: minmax(0, 1fr); }
+.stage .video-pane[data-corner=br] { left: auto; right: 8px; }
+.stage .video-pane[data-corner=tl] { bottom: auto; top: 8px; }
+.stage .video-pane[data-corner=tr] { left: auto; right: 8px; bottom: auto; top: 8px; }
 .stage.only-3d .video-pane { display: none; }
 .pane { background: #101820; border-radius: 8px; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; min-height: 0; }
 .three-pane { background: linear-gradient(#15181d, #20252d); }
@@ -112,7 +115,12 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 .xyz .axis-input { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 4px; align-items: center; }
 .xyz .ax { font-weight: 700; text-align: center; }
 .numfield { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
-.numfield input { width: 100%; min-width: 0; text-align: right; padding: 2px 4px; }
+.numfield input { width: 100%; min-width: 3.4em; text-align: right; padding: 2px 4px; -moz-appearance: textfield; appearance: textfield; }
+.numfield input::-webkit-outer-spin-button, .numfield input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.xyz { grid-template-columns: repeat(3, minmax(4.6em, 1fr)); }
+.xyz .fixed-h { grid-column: 1 / -1; justify-self: end; }
+.hp-dock { position: sticky; bottom: 0; z-index: 3; background: var(--panel); border-top: 1px solid var(--line); margin: 0 -12px -20px; padding: 6px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+.hp-dock .hp-all { margin-top: 0; padding-top: 0; border-top: 0; }
 .numfield .unit { color: var(--muted); font-size: 11px; }
 .badge-limit { margin-left: 6px; padding: 0 6px; border-radius: 8px; background: #fdecec; color: #8f2b28; font-size: 11px; font-weight: 600; }
 .hp-hand { display: grid; grid-template-columns: repeat(5, 52px); gap: 0 11px; justify-content: center; }
@@ -145,7 +153,7 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 @media (max-width: 1400px) {
   /* 입력 패널은 서랍으로: 가져오기 버튼으로 열면 3D 위에 겹쳐 나타난다 */
   .app { --input-width: 0px; }
-  .left { position: fixed; left: 0; top: 46px; bottom: 0; width: 280px; z-index: 40; box-shadow: 4px 0 18px rgba(0,0,0,.25); overflow: auto; }
+  .left { position: fixed; left: 0; top: var(--header-h, 46px); bottom: 0; width: 280px; z-index: 40; box-shadow: 4px 0 18px rgba(0,0,0,.25); overflow: auto; }
 }
 @media (max-width: 700px) {
   .app { height: auto; min-height: 100dvh; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }

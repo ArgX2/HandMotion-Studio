@@ -92,9 +92,14 @@ class FingerFix:
 
     def apply(self, role, rot):
         """Local rotation of one joint with the curl added. Returns (rotation, held)."""
+        out, held, _ = self.apply_detail(role, rot)
+        return out, held
+
+    def apply_detail(self, role, rot):
+        """Like apply, plus the degrees really added to this joint (after the limits): (rotation, held, extra)."""
         joint = self.joints.get(role)
         if joint is None:
-            return rot, False
+            return rot, False, 0.0
         rest, axis, share, (lo, hi), finger = joint
         now = float(np.degrees((rot * rest.inv()).as_rotvec() @ axis))
         want = now + self.degrees[finger] * share
@@ -102,8 +107,8 @@ class FingerFix:
         held = want > hi + 1e-9 or want < lo - 1e-9
         extra = min(max(want, lo), hi) - now
         if abs(extra) < 1e-12:
-            return rot, held
-        return R.from_rotvec(axis * np.radians(extra)) * rot, held
+            return rot, held, 0.0
+        return R.from_rotvec(axis * np.radians(extra)) * rot, held, extra
 
 
 def per_finger(curl=0.0, curls=None):
