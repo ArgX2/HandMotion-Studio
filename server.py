@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import logging.handlers
+import time
 import os
 import sqlite3
 import tempfile
@@ -48,11 +50,21 @@ MODEL = ROOT / "hand.task"
 
 @asynccontextmanager
 async def lifespan(app):
+    DATA.mkdir(exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(DATA / "requests.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s pid=%(process)d %(levelname)s %(message)s"))
+    logger = logging.getLogger("handmotion")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.info("server start")
     if os.environ.get("HANDMOTION_OPEN") == "1":
         import webbrowser
 
         threading.Timer(0.7, webbrowser.open, args=["http://127.0.0.1:8000/"]).start()
     yield
+    logger.info("server stop (normal shutdown)")
+    logger.removeHandler(handler)
+    handler.close()
 
 
 app = FastAPI(title="HandMotion Studio", version="0.1.0", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -86,7 +98,21 @@ class LocalOnly:
                 origin is not None or headers.get("sec-fetch-site") == "cross-site"
             ):
                 return await JSONResponse({"detail": "Local clients only"}, 403)(scope, receive, send)
-        await self.app(scope, receive, send)
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        # How long each calculation took and how it ended (409: the client stopped waiting).
+        began, status = time.monotonic(), "no response"
+
+        async def record(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, record)
+        finally:
+            log.info("%s %s %.2fs", scope["path"], status, time.monotonic() - began)
 
 
 app.add_middleware(LocalOnly)
@@ -771,8 +797,9 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     # Keep the legacy settings payload. Both controls remain in the cache key.
     result["settings"]["arm"].pop("twist_bones", None)
     result["settings"]["arm"].pop("wrist_travel_mm", None)
-    if not result["settings"]["arm"].get("elbow_deg"):
-        result["settings"]["arm"].pop("elbow_deg", None)
+    for key in ("elbow_deg", "elbow_ranges"):
+        if not result["settings"]["arm"].get(key):
+            result["settings"]["arm"].pop(key, None)
     if clip.composite:
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None

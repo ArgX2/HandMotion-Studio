@@ -42,6 +42,28 @@ ASSIST_SPEED = 0.18  # m/s, change of the requested wrist displacement
 ROLE_OF_BRANCH = "handroot"
 
 
+ELBOW_BLEND = 0.25  # seconds over which a range's elbow angle eases in and out
+
+
+class ElbowRange(BaseModel):
+    """Elbow angle for source frames start..end (inclusive); overrides ArmOptions.elbow_deg."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    deg: float = Field(ge=-90, le=90, allow_inf_nan=False)
+
+
+def elbow_at(options, spans, t):
+    """(angle, hold 0..1) at clip time t. hold says how much the player, rather than
+    the solver, owns the elbow: 1 inside a range or whenever a whole-clip angle is set."""
+    angle, hold = options.elbow_deg, 1.0 if options.elbow_deg else 0.0
+    for t0, t1, deg in spans:
+        w = min(max(1 - max(t0 - t, t - t1, 0) / ELBOW_BLEND, 0), 1)
+        w = w * w * (3 - 2 * w)
+        angle, hold = angle + (deg - angle) * w, hold + (1 - hold) * w
+    return angle, hold
+
+
 class ArmOptions(BaseModel):
     enabled: bool = False
     twist_bones: bool = True
@@ -49,6 +71,7 @@ class ArmOptions(BaseModel):
     correct_from_wrist: bool = False
     # Player-chosen elbow swivel about the shoulder-wrist line; positive moves it outward.
     elbow_deg: float = Field(default=0, ge=-90, le=90, allow_inf_nan=False)
+    elbow_ranges: list[ElbowRange] = Field(default_factory=list, max_length=32)
     first_person: bool = False
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
     shoulder: float = Field(default=0.35, ge=0, le=1, allow_inf_nan=False)
@@ -702,7 +725,7 @@ class ArmPlan:
         fore = R.from_matrix(arc(transport.apply(f), unit(v * length - new_upper))) * transport
         return socket, tip, upper, fore, offset
 
-    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False, travel=WRIST_TRAVEL, roll_range=None, hold_elbow=False):
+    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False, travel=WRIST_TRAVEL, roll_range=None, hold_elbow=0.0):
         a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
         delta = pose["delta"]
         fore = self.ids["forearm"]
@@ -950,6 +973,10 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     previous_time = state.previous_time
     last_wrist = state.last_wrist
     max_gap = 0.0
+    # Ranges are given in source frames; a range outside this clip still eases into it.
+    numbers = [row.get("frame", i) for i, row in enumerate(rows)]
+    frame_time = lambda n: float(np.interp(n, numbers, times)) + min(n - numbers[0], 0) / 30 + max(n - numbers[-1], 0) / 30
+    spans = [(frame_time(x.start), frame_time(x.end), x.deg) for x in options.elbow_ranges if x.end >= x.start]
     for frame_ in frames:
         if state.cancel is not None and state.cancel():
             raise Cancelled
@@ -1008,10 +1035,11 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 )
                 wrist_limited += 1
         pose = {} if wrist_fix is not None and rotation is not None else None
+        elbow_deg, elbow_hold = elbow_at(options, spans, t)
         q, tr, tip, was = plan.solve(
             target, direction, options.strength, anchor=anchor, pole=pole,
             shoulder_wish=shoulder, history=history, time=t, pose=pose,
-            elbow_deg=options.elbow_deg,
+            elbow_deg=elbow_deg,
         )
         if rotation is not None:
             parent = plan.parent_world(q)  # once per frame: used by the hold and by the player's correction
@@ -1032,7 +1060,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                     wrist_fix, pose, rotation, parent, previous_share, max(0, t - previous_time),
                     distribute=bool(segments), travel=travel,
                     roll_range=(state.roll_ranges or {}).get(t),
-                    hold_elbow=bool(options.elbow_deg),
+                    hold_elbow=elbow_hold,
                 )
                 previous_time = t
                 fix_held += held

@@ -255,7 +255,7 @@ class WristFix:
         wrist = self.rotation([twist[k,i,j], fx[k,i,j], dz[k,i,j]])
         return wrist, not exact[k,i,j], around[i], move, (swivel[i], chosen, twist[k,i,j]+chosen)
 
-    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False, roll_range=None, elbow=None, hold_elbow=False):
+    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False, roll_range=None, elbow=None, hold_elbow=0.0):
         """Choose a bounded elbow swivel and forearm roll, then solve the wrist.
 
         Evaluate the possible bends together in the anatomical wrist basis.
@@ -281,6 +281,11 @@ class WristFix:
         limit = SKIN_SWIVEL_LIMIT if distribute else SWIVEL_LIMIT
         preferred = np.clip(assist + 0.4 * (turn @ bend), -limit, limit)
         swivel = np.r_[np.arange(-limit, limit + 1), preferred]
+        if hold_elbow:
+            # The player places the elbow: the wrist turn may move it less, or not at all.
+            limit *= 1 - hold_elbow
+            preferred = float(np.clip(preferred, -limit, limit))
+            swivel = np.clip(swivel, -limit, limit)
         if previous is not None:
             last, roll0, accepted = previous
             step = SWIVEL_SPEED * dt
@@ -289,10 +294,6 @@ class WristFix:
                 # Rate limiting usually leaves only a handful of distinct
                 # candidates. Retain their original order for tie-breaking.
                 swivel = swivel[np.sort(np.unique(swivel, return_index=True)[1])]
-
-        if hold_elbow:
-            # The player placed the elbow: the wrist turn may not move it.
-            swivel, preferred, elbow = np.zeros(1), 0.0, None
 
         if elbow is not None:
             # (bend direction, body outward, lowest allowed outward part): a wrist

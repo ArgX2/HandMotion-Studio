@@ -267,3 +267,32 @@ def test_an_abandoned_request_stops_the_reach_search(client):
         server.solve_reach(server.Clip(**body), lambda: True)
     assert not server.REACH_LOCK.locked()
     assert reach(client, body)["limited"]  # nothing half-done was cached
+
+
+def test_elbow_ranges_ease_in_and_own_the_elbow():
+    options = armrig.ArmOptions(enabled=True, elbow_deg=10)
+    spans = [(1.0, 2.0, 40.0)]
+    assert armrig.elbow_at(options, spans, 1.5) == (40.0, 1.0)
+    assert armrig.elbow_at(options, spans, 0.5) == (10, 1.0)  # outside: the whole-clip angle
+    half, _ = armrig.elbow_at(options, spans, 1.0 - armrig.ELBOW_BLEND / 2)
+    assert half == pytest.approx(25)
+
+    auto = armrig.ArmOptions(enabled=True)
+    assert armrig.elbow_at(auto, spans, 0.0) == (0, 0.0)  # untouched: the solver's elbow
+    angle, hold = armrig.elbow_at(auto, [(1.0, 2.0, 0.0)], 1.5)
+    assert (angle, hold) == (0, 1.0)  # a manual 0 is not "automatic"
+
+
+def test_elbow_range_changes_only_its_frames(client):
+    body = clip(client)
+    plain = client.post("/api/axes", json=body).json()
+
+    def change(first, last):
+        ranged = dict(body, arm=dict(body["arm"], elbow_ranges=[dict(start=first, end=last, deg=45)]))
+        out = client.post("/api/axes", json=ranged).json()
+        role = [n["role"] for n in out["arm"]["nodes"]].index("upperarm")
+        return [np.abs(np.subtract(a["q"][role], b["q"][role])).sum()
+                for a, b in zip(plain["arm"]["frames"], out["arm"]["frames"])]
+
+    assert change(body["start"], body["end"])[0] > 0.05
+    assert max(change(body["end"] + 100, body["end"] + 200)) < 1e-9  # far away: no effect

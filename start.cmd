@@ -28,7 +28,9 @@ if /i not "%~1"=="server" (
   set "UVICORN_PORT=8000"
 )
 .venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1
-if errorlevel 1 (echo Server stopped with an error. See the messages above. & pause)
+set "CODE=%errorlevel%"
+echo %date% %time% server exit code %CODE% >> .data\exit.log
+if not "%CODE%"=="0" (echo Server stopped with an error. See the messages above. & pause)
 exit /b
 :fail
 echo Setup failed. Check Python 3.13, Node.js and npm, network and hand.task.

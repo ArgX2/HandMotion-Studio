@@ -117,6 +117,7 @@ export interface ArmOptions {
   correct_from_wrist?: boolean;
   /** 팔꿈치 방향(도, -90~90): 어깨-손목 축 둘레로 돌린다. +는 몸 바깥쪽. */
   elbow_deg?: number;
+  elbow_ranges?: { start: number; end: number; deg: number }[];
   first_person?: boolean;
   /** 0~1: 영상에서 추정한 손목 이동을 얼마나 반영할지 */
   strength?: number;

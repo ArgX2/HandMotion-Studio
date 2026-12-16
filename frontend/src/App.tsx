@@ -57,6 +57,7 @@ import {
   makeGate,
   CORRECTION_FIELDS,
   mergeHandCorrections,
+  type ElbowRange,
   FINGER_NAMES,
   effectiveCurl,
   type FingerCurls,
@@ -87,7 +88,7 @@ interface Settings {
   gapLimit: number;
   composite: Required<api.Composite> | null;
   /** 손목 위치를 따라 어깨부터 팔을 움직일지와 반영 강도(0~1). */
-  arm: { enabled: boolean; strength: number; correctFromWrist?: boolean; elbow?: number };
+  arm: { enabled: boolean; strength: number; correctFromWrist?: boolean; elbow?: number; elbowRanges?: ElbowRange[] };
   /** 모호한 전완 중 팔 체인으로 쓸 본. null 이면 서버 추천(상완 아래). */
   armForearm: number | null;
   armSkip: ("clavicle" | "deltoid")[];
@@ -967,6 +968,7 @@ export function App() {
           strength: s.arm.strength,
           correct_from_wrist: tuned && !!s.arm.correctFromWrist,
           ...(tuned && s.arm.elbow ? { elbow_deg: s.arm.elbow } : {}),
+          ...(tuned && s.arm.elbowRanges?.length ? { elbow_ranges: s.arm.elbowRanges } : {}),
           ...(s.armForearm != null ? { forearm: s.armForearm } : {}),
           ...(s.armSkip.length ? { skip: s.armSkip } : {}),
         },
@@ -980,7 +982,7 @@ export function App() {
         ...(tuned && Object.keys(s.fingerCurls ?? {}).length ? { finger_curls: s.fingerCurls } : {}),
       };
     },
-    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.arm.elbow, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
+    [video, rig, s.view, s.mirror, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.start, s.end, s.side, s.fps, s.reference, s.swaps, s.anyHand, s.both, s.backend, s.outliers, s.denoise, s.gapLimit, s.composite, s.strict, s.arm.strength, s.arm.correctFromWrist, s.arm.elbow, s.arm.elbowRanges, s.armForearm, s.armSkip, armOn, mode, effMapping, effOther, selected],
   );
   reachBody.current = () => clipBody(s.smoothing, s.gap);
   // 서버가 돌아온 뒤: 끊겨 있는 동안 실패한 것들을 같은 설정으로 다시 요청한다.
@@ -1141,7 +1143,7 @@ export function App() {
   const tabAutoDone = useRef(false);
   // 분석 결과가 처음 나오면 보정 탭을 앞에 보여 준다(그 뒤에는 사용자가 고른 탭을 유지한다).
   useEffect(() => { if (shown && !tabAutoDone.current) { tabAutoDone.current = true; setRightTab("correction"); } }, [shown]);
-  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + (s.arm.elbow ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
+  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + (s.arm.elbow ? 1 : 0) + (s.arm.elbowRanges?.length ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
   // 요청 상태: 값을 바꾼 뒤 결과가 올 때까지의 시각(패널에 "계산 중 · N초 경과"를 보인다).
   const busyCorrection = (axesPending || shiftPreview !== undefined) && (touched || correctionCount > 0);
   const [pendingSince, setPendingSince] = useState<number | null>(null);
@@ -1971,6 +1973,8 @@ export function App() {
             retryApprox={() => { setPreviewFailure(null); setSoftReply([]); previewWarm.current = ""; schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) setSoftSchema(missingOptionalFeatures(doc)); }); setAxesRetry((n) => n + 1); }}
             planeAssist={planeAssist} setPlaneAssist={setPlaneAssist}
             elbow={s.arm.elbow ?? 0} elbowWhy={!armOn ? "팔 추적을 켜야 바꿀 수 있습니다." : compare === "raw" ? "원본 보기에서는 바꿀 수 없습니다." : null}
+            elbowRanges={s.arm.elbowRanges ?? []} sourceFrame={frame} clipStart={s.start} clipEnd={s.end} seekFrame={seek}
+            onElbowRanges={(next) => { setLastEdit("팔꿈치 구간"); update({ arm: { ...s.arm, elbowRanges: next } }, "arm"); }}
             onElbow={(deg) => { setLastEdit("팔꿈치 방향"); update({ arm: { ...s.arm, elbow: deg } }, "arm"); }}
             nudge={(axis, cm) => { const cur = shiftRef.current ?? [0, 0, 0]; const next: Vec3 = [...cur]; next[axis] = Math.round((next[axis] + cm / 100) * 1000) / 1000; setTouched(true); setLastEdit("손목 이동"); commitShift(clampShift(next).every((x) => x === 0) ? null : clampShift(next)); }}
             correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
@@ -1985,7 +1989,7 @@ export function App() {
             resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
             resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
             resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {} }); }}
-            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, arm: { ...s.arm, elbow: 0 } }); setLastEdit("보정 삭제"); }}
+            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, arm: { ...s.arm, elbow: 0, elbowRanges: [] } }); setLastEdit("보정 삭제"); }}
           />
         </div>
         <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FINGER_KO, FINGER_NAMES, effectiveCurl, type Finger, type FingerCurls } from "./logic";
+import { FINGER_KO, FINGER_NAMES, effectiveCurl, type ElbowRange, type Finger, type FingerCurls } from "./logic";
 import { turnEuler, type Quat4, type Vec3 } from "./hand3d";
 import type { ArmCorrection } from "./api";
 
@@ -10,6 +10,13 @@ export interface HandPanelProps {
   elbow: number;
   elbowWhy: string | null;
   onElbow: (deg: number) => void;
+  elbowRanges: ElbowRange[];
+  onElbowRanges: (next: ElbowRange[]) => void;
+  /** 지금 보고 있는 원본 프레임과 선택 구간. */
+  sourceFrame: number;
+  clipStart: number;
+  clipEnd: number;
+  seekFrame: (frame: number) => void;
   /** 사용자가 지금 원하는 위치 보정(닿는 값 확인 중에는 요청한 값). */
   wantShift: Vec3 | null;
   fingerCurl: number;
@@ -210,7 +217,9 @@ export function HandPanel(p: HandPanelProps) {
   const cm = (p.wantShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
   const hasCurls = Object.keys(p.fingerCurls).length > 0;
   const anyFinger = hasCurls || !!p.fingerCurl;
-  const anyCorrection = !!p.wristOffset || !!p.wantShift || anyFinger || !!p.elbow;
+  const anyCorrection = !!p.wristOffset || !!p.wantShift || anyFinger || !!p.elbow || p.elbowRanges.length > 0;
+  const inClip = (f: number) => Math.max(p.clipStart, Math.min(p.clipEnd, Math.round(f)));
+  const setRange = (i: number, patch: Partial<ElbowRange>) => p.onElbowRanges(p.elbowRanges.map((r, n) => (n === i ? { ...r, ...patch } : r)));
   const limitedFingers = FINGER_NAMES.filter((f) => (p.fingerLimits[f] ?? 0) > 0);
 
   return (
@@ -325,12 +334,25 @@ export function HandPanel(p: HandPanelProps) {
       </fieldset>
 
       <fieldset className="hp-group" data-testid="elbow-direction" aria-describedby="why-elbow">
-        <legend title="어깨-손목을 잇는 축 둘레로 팔꿈치를 돌립니다. 손목 위치와 손 방향은 그대로입니다. 영상 전체에 적용됩니다.">팔꿈치 방향 <span className="muted">(°, −안쪽 / +바깥)</span></legend>
+        <legend title="어깨-손목을 잇는 축 둘레로 팔꿈치를 돌립니다. 손목 위치와 손 방향은 그대로입니다. 위 값은 영상 전체, 아래 구간은 그 부분만 바꿉니다.">팔꿈치 방향 <span className="muted">(°, −안쪽 / +바깥)</span></legend>
         <div className="hp-row">
           <input type="range" min={-90} max={90} step={5} value={p.elbow} aria-label="팔꿈치 방향(도, 더하기가 바깥)" disabled={!!p.elbowWhy} onChange={(e) => p.onElbow(+e.target.value)} />
           <b>{sign(p.elbow)}°</b>
           <button type="button" className="mini fixed-h" disabled={!p.elbow || !!p.elbowWhy} onClick={() => p.onElbow(0)} title="자동 방향으로 되돌리기">초기화</button>
         </div>
+        {p.elbowRanges.map((r, i) => (
+          <div className="hp-row" key={i} data-testid="elbow-range">
+            <NumField value={r.start} label={`구간 ${i + 1} 시작 프레임`} disabled={!!p.elbowWhy} min={0} max={r.end} width="52px" onCommit={(v) => setRange(i, { start: Math.max(0, Math.min(r.end, Math.round(v))) })} />
+            <span>–</span>
+            <NumField value={r.end} label={`구간 ${i + 1} 끝 프레임`} disabled={!!p.elbowWhy} min={r.start} max={1e6} width="52px" onCommit={(v) => setRange(i, { end: Math.max(r.start, Math.round(v)) })} />
+            <input type="range" min={-90} max={90} step={5} value={r.deg} aria-label={`구간 ${i + 1} 팔꿈치 방향(도)`} disabled={!!p.elbowWhy} onChange={(e) => setRange(i, { deg: +e.target.value })} />
+            <b>{sign(r.deg)}°</b>
+            <button type="button" className="mini" title="구간 시작으로 이동" onClick={() => p.seekFrame(r.start)}>보기</button>
+            <button type="button" className="mini" aria-label={`구간 ${i + 1} 삭제`} disabled={!!p.elbowWhy} onClick={() => p.onElbowRanges(p.elbowRanges.filter((_, n) => n !== i))}>×</button>
+          </div>
+        ))}
+        <button type="button" className="mini" data-testid="add-elbow-range" disabled={!!p.elbowWhy || p.elbowRanges.length >= 32} title="지금 프레임부터 30프레임 구간을 만듭니다. 경계는 0.25초에 걸쳐 부드럽게 이어집니다."
+          onClick={() => p.onElbowRanges([...p.elbowRanges, { start: inClip(p.sourceFrame), end: inClip(p.sourceFrame + 30), deg: p.elbow }])}>+ 지금 위치에 구간 추가</button>
         <span className="muted why" id="why-elbow" hidden={!p.elbowWhy}>{p.elbowWhy ?? ""}</span>
       </fieldset>
 

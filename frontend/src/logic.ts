@@ -568,6 +568,9 @@ export function parseWristOffsets(raw: string | null): Record<string, [number, n
   }
 }
 
+/** 구간별 팔꿈치 방향: 원본 프레임 start~end(양끝 포함). 전체 값보다 우선한다. */
+export interface ElbowRange { start: number; end: number; deg: number }
+
 export const FINGER_NAMES = ["thumb", "index", "middle", "ring", "pinky"] as const;
 export type Finger = (typeof FINGER_NAMES)[number];
 /** 손가락별 구부림(도, ±90). 0 인 손가락은 넣지 않는다. */
