@@ -266,3 +266,70 @@ def test_axes_reply_carries_the_hinges(client):
             "smoothing": 0, "outliers": 0, "denoise": 0, "arm": OFF}
     out = client.post("/api/axes", json=body).json()
     assert len(out["finger_hinges"]) == 15
+
+
+def _preview(hinges, finger, frames_a, frames_b, role_totals_b):
+    """The client's preview (frontend fingerPreviewExtra) from the reply of request A, compared with the reply of request B."""
+    worst = 0.0
+    import rig  # noqa: F401
+
+    for fa, fb in zip(frames_a, frames_b):
+        for role, h in hinges.items():
+            if h["finger"] != finger or role not in fa["rotations"]:
+                continue
+            rest_flex = None  # the displayed flexion is measured from the rig's rest pose below
+            rot = R.from_quat(fa["rotations"][role])
+            axis = np.array(h["axis"])
+            now = float(np.degrees((rot * REST[role].inv()).as_rotvec() @ axis))
+            applied = fa.get("finger_applied", {}).get(role, 0.0)
+            base = now - applied
+            lo, hi = min(h["limits"][0], base), max(h["limits"][1], base)
+            target = min(max(base + role_totals_b * h["share"], lo), hi)
+            predicted = R.from_rotvec(axis * np.radians(target - now)) * rot
+            worst = max(worst, np.degrees((predicted * R.from_quat(fb["rotations"][role]).inv()).magnitude()))
+            assert rest_flex is None
+    return worst
+
+
+REST = {}
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({"index": 90}, {"index": 0}),
+        ({"index": -90}, {"index": 90}),
+        ({"index": 22}, {"index": -22}),
+        ({"index": 30, "all": 0}, {"index": 30, "all": -30}),  # own and all cancel
+        ({"index": 90, "all": 20}, {"index": 0, "all": 0}),
+    ],
+)
+def test_preview_from_the_original_angle_matches_the_server(client, side, first, second):
+    """The reply carries what each joint really got (finger_applied); with it a client reproduces the next reply."""
+    import rig
+    from test_orientation import body_rig, seed
+
+    r = rig.Rig(body_rig())
+    m = r.auto(side)
+    for role, node in m.items():
+        if role != "wrist":
+            REST[role] = R.from_matrix(rig.orientation(r.local[node]))
+    info = client.post("/api/rigs", files={"file": ("rig.glb", rig.pack(body_rig(True)))})
+    key = seed(client, hands(side, 0.5, count=5))
+    base = {"rig": info.json()["id"], "video": key, "start": 0, "end": 4, "side": side, "smoothing": 0,
+            "outliers": 0, "denoise": 0, "edge_hold": True, "arm": OFF}
+
+    def reply(spec):
+        body = dict(base, finger_curl=spec.get("all", 0), finger_curls={k: v for k, v in spec.items() if k != "all"})
+        res = client.post("/api/axes", json=body)
+        assert res.is_success, res.text
+        return res.json()
+
+    a, b = reply(first), reply(second)
+    if first.get("index") == 90:
+        assert any("가동 범위" in w for w in a["warnings"]), "the case must really hit a joint limit"
+    total_b = second.get("index", 0) + second.get("all", 0)
+    assert any("finger_applied" in f for f in a["frames"]) or first["index"] == 0
+    worst = _preview(a["finger_hinges"], "index", a["frames"], b["frames"], total_b)
+    assert worst < 0.5, worst  # degrees; the old "subtract the whole request" rule was off by tens of degrees at the limits

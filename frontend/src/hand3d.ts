@@ -3,7 +3,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
-import { clampShift } from "./logic";
+import { clampShift, fingerPreviewExtra } from "./logic";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
 const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
@@ -226,9 +226,23 @@ export class Hand3D {
   private pending: { node: number; q: THREE.Quaternion } | null = null;
   /** 서버 결과가 아직 반영하지 못한 손목 위치 보정(월드 축, 미터): 결과가 올 때까지 손목을 그만큼 옮겨 보여 준다. */
   /** 서버 결과가 아직 반영하지 못한 손가락 구부림: 관절마다 hinge 축 둘레로 더 돌려 보여 준다(관절 한계는 근사). */
-  private pendingFingers: { node: number; axis: THREE.Vector3; degrees: number; limits: [number, number] }[] = [];
+  private pendingFingers: { node: number; axis: THREE.Vector3; want: number; applied: number; limits: [number, number] }[] = [];
   private pendingShift: { node: number; d: THREE.Vector3 } | null = null;
   private dragWorld = new THREE.Vector3();
+  /** 이미 팔이 닿는 것으로 확인된 위치 보정의 범위(월드 축, 미터)와 지금 저장된 값: 끄는 동안 미리보기를 이 안으로 제한한다. */
+  private moveMin: Vec3 | null = null;
+  private moveMax: Vec3 | null = null;
+  private moveBase: Vec3 = [0, 0, 0];
+  private dashLine: THREE.Line | null = null;
+  private dragFore: { obj: THREE.Object3D; local: THREE.Quaternion } | null = null;
+  /** 마지막으로 적용한 포즈들의 팔 전완 본(양팔이면 여러 개): 손목의 조상인 것이 그 손의 전완이다. */
+  private forearms = new Set<number>();
+  /** 끄는 중 도달 한계에 닿았는지가 바뀔 때 호출된다. */
+  onMoveLimit: (hit: boolean) => void = () => {};
+  private moveHit = false;
+  /** 카메라가 움직였을 때(사용자가 돌리거나 옮길 때, 손목 맞춤으로 옮길 때) 호출된다. */
+  onViewChange: () => void = () => {};
+  private viewChanged = () => this.onViewChange();
   private gizmo: TransformControls | null = null;
   private gizmoProxy = new THREE.Object3D();
   private gizmoWrist: number | null = null;
@@ -287,6 +301,7 @@ export class Hand3D {
     c.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.DOLLY };
     c.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
     c.addEventListener("change", this.clampPan);
+    c.addEventListener("change", this.viewChanged);
     return c;
   }
 
@@ -310,6 +325,8 @@ export class Hand3D {
 
   private pointerDown = (e: PointerEvent) => {
     this.downAt = { x: e.clientX, y: e.clientY, button: e.button };
+    // 조작 핸들을 잡는 클릭은 카메라 조작이 아니므로 머리 시점을 해제하지 않는다(핸들 위에 마우스가 올라가 있으면 TransformControls.axis 가 설정되어 있다).
+    if (this.gizmo && (this.gizmo as unknown as { axis: string | null }).axis) return;
     this.leaveHead();
   };
   private downAt: { x: number; y: number; button: number } | null = null;
@@ -595,6 +612,7 @@ export class Hand3D {
     this.camera.up.copy(this.viewBasis.up);
     // OrbitControls caches the camera up axis at construction time.
     this.controls.removeEventListener("change", this.clampPan);
+    this.controls.removeEventListener("change", this.viewChanged);
     this.controls.dispose();
     this.controls = this.makeControls();
 
@@ -769,6 +787,7 @@ export class Hand3D {
     this.gizmo?.setSize(this.gizmoSize());
     if (this.baseIndex != null) this.stopBase();
     this.restoreArm();
+    this.forearms.clear();
     for (const [id, o] of this.objs) {
       if (this.driven.has(id)) {
         o.quaternion.copy(this.rest.get(id)!);
@@ -782,8 +801,8 @@ export class Hand3D {
     if (this.gizmo && !this.dragging) this.revealWrist(0.8);
   }
 
-  setPendingFingers(turns: { node: number; axis: Vec3; degrees: number; limits: [number, number] }[]) {
-    this.pendingFingers = turns.map((t) => ({ node: t.node, axis: new THREE.Vector3(...t.axis).normalize(), degrees: t.degrees, limits: t.limits }));
+  setPendingFingers(turns: { node: number; axis: Vec3; want: number; applied: number; limits: [number, number] }[]) {
+    this.pendingFingers = turns.map((t) => ({ node: t.node, axis: new THREE.Vector3(...t.axis).normalize(), want: t.want, applied: t.applied, limits: t.limits }));
   }
 
   /** fingerfix.py 와 같은 방식: 부모 기준 hinge 축으로 (현재 회전의 앞에) 돌리되, 휴식 자세 대비 굽힘이 관절 범위를 넘지 않게 한다. */
@@ -798,9 +817,7 @@ export class Hand3D {
       const sin = Math.sqrt(Math.max(1 - w * w, 0));
       const sign = w < 0 ? -1 : 1;
       const now = sin > 1e-9 ? (angle * (new THREE.Vector3(dq.x, dq.y, dq.z).multiplyScalar(sign / sin).dot(t.axis)) * 180) / Math.PI : 0;
-      const lo = Math.min(t.limits[0], now);
-      const hi = Math.max(t.limits[1], now);
-      const extra = Math.min(Math.max(now + t.degrees, lo), hi) - now;
+      const extra = fingerPreviewExtra({ now, applied: t.applied, want: t.want, limits: t.limits });
       if (Math.abs(extra) < 1e-9) continue;
       o.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(t.axis, (extra * Math.PI) / 180));
       this.driven.add(t.node);
@@ -817,6 +834,48 @@ export class Hand3D {
     const w = o.getWorldPosition(new THREE.Vector3()).add(p.d);
     o.position.copy(o.parent.worldToLocal(w));
     o.updateMatrixWorld(true);
+  }
+
+  /** 손목(조작 핸들 중심)의 캔버스 안 화면 좌표(px)와 캔버스 크기. 카메라 뒤이면 null. */
+  wristScreen(): { x: number; y: number; w: number; h: number } | null {
+    const o = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
+    if (!o) return null;
+    o.updateWorldMatrix(true, false);
+    const p = o.getWorldPosition(new THREE.Vector3());
+    if (p.clone().applyMatrix4(this.camera.matrixWorldInverse).z > 0) return null;
+    const n = p.project(this.camera);
+    const w = this.host.clientWidth;
+    const h = this.host.clientHeight;
+    return { x: ((n.x + 1) / 2) * w, y: ((1 - n.y) / 2) * h, w, h };
+  }
+
+  private forearmOf(wrist: THREE.Object3D): THREE.Object3D | undefined {
+    for (const id of this.forearms) {
+      const f = this.objs.get(id);
+      for (let p = wrist.parent; f && p; p = p.parent) if (p === f) return f;
+    }
+    return undefined;
+  }
+
+  setMoveLimits(min: Vec3 | null, max: Vec3 | null, base: Vec3 | null) {
+    this.moveMin = min;
+    this.moveMax = max;
+    this.moveBase = base ?? [0, 0, 0];
+  }
+
+  /** 끌어 옮긴 양 d(월드, 미터)를 이미 확인된 도달 범위 안으로 줄인다. 범위를 모르면 그대로. */
+  private clampMove(d: THREE.Vector3): { d: THREE.Vector3; hit: boolean } {
+    const out = d.clone();
+    let hit = false;
+    const axes = ["x", "y", "z"] as const;
+    axes.forEach((k, i) => {
+      const lo = this.moveMin ? this.moveMin[i] - this.moveBase[i] : -Infinity;
+      const hi = this.moveMax ? this.moveMax[i] - this.moveBase[i] : Infinity;
+      const v = Math.min(Math.max(out[k], Math.min(lo, 0)), Math.max(hi, 0));
+      if (Math.abs(v - out[k]) > 1e-9) hit = true;
+      out[k] = v;
+    });
+    return { d: out, hit };
   }
 
   setPendingWristShift(node: number | null, delta: Vec3 | null) {
@@ -851,6 +910,8 @@ export class Hand3D {
       if (on && wrist) {
         this.dragging = true;
         this.onWristDragStart();
+        const fo = this.forearmOf(wrist);
+        this.dragFore = fo ? { obj: fo, local: fo.quaternion.clone() } : null;
         this.dragFrom.copy(this.gizmoProxy.position);
         wrist.updateWorldMatrix(true, false);
         wrist.getWorldPosition(this.dragWorld);
@@ -859,8 +920,11 @@ export class Hand3D {
         this.dragging = false;
         const q = this.gizmoProxy.quaternion;
         this.dragBase = null;
+        this.dragFore = null;
+        if (this.dashLine) this.dashLine.visible = false;
+        if (this.moveHit) { this.moveHit = false; this.onMoveLimit(false); }
         if (this.gizmoMode === "translate") {
-          const d = this.gizmoProxy.position.clone().sub(this.dragFrom);
+          const d = this.clampMove(this.gizmoProxy.position.clone().sub(this.dragFrom)).d;
           if (d.length() > 1e-6) this.onWristShift([d.x, d.y, d.z]);
         } else if (Math.abs(q.w) < 1 - 1e-9) this.onWristTurn([q.x, q.y, q.z, q.w]);
         this.gizmoProxy.quaternion.identity();
@@ -871,7 +935,19 @@ export class Hand3D {
       const base = this.dragBase;
       if (wrist && base && this.gizmoMode === "translate" && wrist.parent) {
         // 끄는 동안에도 손목이 기즈모를 따라 움직이는 것이 보이게 한다(확정은 놓을 때 서버가 계산).
-        const target = this.dragWorld.clone().add(this.gizmoProxy.position).sub(this.dragFrom);
+        const asked = this.gizmoProxy.position.clone().sub(this.dragFrom);
+        const { d, hit } = this.clampMove(asked);
+        const target = this.dragWorld.clone().add(d);
+        if (hit !== this.moveHit) { this.moveHit = hit; this.onMoveLimit(hit); }
+        if (!this.dashLine) {
+          this.dashLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), new THREE.LineDashedMaterial({ color: 0xff9a1a, dashSize: 0.02, gapSize: 0.015, depthTest: false }));
+          this.dashLine.renderOrder = 10;
+          this.scene.add(this.dashLine);
+        }
+        // 검증 전 목표(핸들)와 지금 보이는 손목을 점선으로 잇는다
+        this.dashLine.geometry.setFromPoints([target, this.dragWorld.clone().add(asked)]);
+        this.dashLine.computeLineDistances();
+        this.dashLine.visible = hit;
         wrist.parent.updateWorldMatrix(true, false);
         if (this.gizmoWrist != null) this.armDriven.add(this.gizmoWrist);
         wrist.position.copy(wrist.parent.worldToLocal(target));
@@ -882,7 +958,12 @@ export class Hand3D {
       if (!wrist || !base || this.gizmoMode !== "rotate") return;
       // 월드 회전 q 를 부모 기준 로컬 회전으로 바꿔 지금 보이는 손목에 바로 보여 준다(한계는 확정 후 서버가 적용).
       const q = this.gizmoProxy.quaternion;
-      wrist.quaternion.copy(base.parent.clone().invert().multiply(q).multiply(base.parent).multiply(base.local));
+      if (this.dragFore) {
+        // 서버처럼 전완이 비틀기를 나눠 맡는 모양으로 미리 보여 준다(손목 방향은 요청대로).
+        this.dragFore.obj.quaternion.copy(this.dragFore.local);
+        wrist.quaternion.copy(base.local);
+        this.applyShared(wrist, this.dragFore.obj, q.clone());
+      } else wrist.quaternion.copy(base.parent.clone().invert().multiply(q).multiply(base.parent).multiply(base.local));
       this.refreshGeometry();
     });
     this.gizmo = g;
@@ -905,11 +986,14 @@ export class Hand3D {
     o.updateWorldMatrix(true, false);
     const p = o.getWorldPosition(new THREE.Vector3());
     const ndc = p.clone().project(this.camera);
-    const out = Math.max(Math.abs(ndc.x), Math.abs(ndc.y));
-    if (ndc.z > 1 || out <= limit) return;
+    // 카메라 뒤에 있으면 투영 좌표가 뒤집혀 화면 안처럼 보이므로 따로 확인한다.
+    const behind = p.clone().applyMatrix4(this.camera.matrixWorldInverse).z > 0;
+    const out = behind ? Infinity : Math.max(Math.abs(ndc.x), Math.abs(ndc.y));
+    if (!behind && (ndc.z > 1 || out <= limit)) return;
     if (this.fixed) {
-      if (out <= 0.7) return; // 머리 시점은 눈이 고정이라 화면 안쪽 70% 안에 있으면 그대로 두고, 가장자리면 자유 카메라로 바꿔 손목을 가운데로 옮긴다
-      this.leaveHead();
+      if (!behind && out <= 0.7) return; // 머리 시점은 눈이 고정이라 화면 안쪽 70% 안에 있으면 그대로 두고, 가장자리나 카메라 뒤면 자유 카메라로 바꿔 손목을 가운데로 옮긴다
+      this.setCameraMode(false, true);
+      this.onCameraFree();
     }
     // 카메라 평면 위에서 손목이 화면 중심에 오도록 카메라와 목표점을 같이 옮긴다.
     const look = this.controls.target.clone().sub(this.camera.position).normalize();
@@ -926,7 +1010,11 @@ export class Hand3D {
    * (팔꿈치 스위블과 관절 한계는 서버만 안다).
    */
   private applyPendingTurn(wrist: THREE.Object3D, fore?: THREE.Object3D) {
-    const q = this.pending!.q;
+    this.applyShared(wrist, fore, this.pending!.q);
+  }
+
+  /** 월드 회전 q 를 wrist 에 얹되, fore 가 있으면 전완 축 비틀기의 ROLL_SHARE 를 전완이 맡는다. */
+  private applyShared(wrist: THREE.Object3D, fore: THREE.Object3D | undefined, q: THREE.Quaternion) {
     if (!fore || !wrist.parent) {
       this.addWorldTurn(wrist, q);
       return;
@@ -981,6 +1069,7 @@ export class Hand3D {
     this.controls.enabled = true;
     this.gizmo.detach();
     this.scene.remove(this.gizmo.getHelper(), this.gizmoProxy);
+    if (this.dashLine) { this.scene.remove(this.dashLine); this.dashLine.geometry.dispose(); this.dashLine = null; }
     this.gizmo.dispose();
     this.gizmo = null;
   }
@@ -991,6 +1080,8 @@ export class Hand3D {
     arm?: { info: ArmResult; frame: ArmFrame | null } | null,
   ) {
     if (arm?.frame) {
+      const fa = arm.info.nodes.find((n) => n.role === "forearm")?.node;
+      if (fa != null) this.forearms.add(fa);
       arm.info.nodes.forEach((n, i) => {
         const o = this.objs.get(n.node);
         const q = arm.frame!.q[i];

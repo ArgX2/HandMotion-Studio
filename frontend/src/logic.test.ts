@@ -10,9 +10,11 @@ import {
   parseFingerLimits,
   fingerPreviewTurns,
   fingerTotals,
+  fingerPreviewExtra,
   projectSettings,
   projectSummary,
   reachCovered,
+  makeGate,
   effectiveCurl,
   mergeHandCorrections,
   unsupportedCorrectionFields,
@@ -556,6 +558,12 @@ describe("project file formats", () => {
     expect(r.settings.arm).toEqual({ enabled: true, strength: 0.5, correctFromWrist: true });
     expect("smoothing" in r.settings).toBe(false); // keys the file does not have are left to the defaults
   });
+  it("resolves view=auto from the arm's first_person so the screen shows what is requested", () => {
+    expect(projectSettings({ view: "auto", arm: { enabled: true, first_person: false } }).settings.view).toBe("third_person");
+    expect(projectSettings({ view: "auto", arm: { enabled: true, first_person: true } }).settings.view).toBe("first_person");
+    expect(projectSettings({ view: "first_person", arm: { enabled: true } }).settings.view).toBe("first_person");
+    expect(projectSettings({ arm: { enabled: false } }).settings.view).toBe("third_person");
+  });
   it("summarises what was restored", () => {
     expect(projectSummary({ side: "Left", start: 300, end: 359, arm: { enabled: true } })).toBe("왼손 · 300–359 · 팔 추적 켬");
     expect(projectSummary({ side: "Right", both: true, arm: { enabled: false } })).toBe("양손 · 구간 미지정 · 팔 추적 끔");
@@ -563,15 +571,31 @@ describe("project file formats", () => {
 });
 
 describe("reachCovered", () => {
-  it("covers a smaller shift in the same directions only", () => {
+  it("covers only the same direction scaled down, never a per-axis smaller request", () => {
     const known = [[0.1, 0, -0.05]];
-    expect(reachCovered(known, [0.05, 0, 0])).toBe(true);
     expect(reachCovered(known, [0.1, 0, -0.05])).toBe(true);
-    expect(reachCovered(known, [0.11, 0, 0])).toBe(false);
-    expect(reachCovered(known, [-0.05, 0, 0])).toBe(false);
+    expect(reachCovered(known, [0.05, 0, -0.025])).toBe(true);
+    expect(reachCovered(known, [0.05, 0, 0])).toBe(false); // one axis smaller on its own is a different shift
+    expect(reachCovered(known, [0.05, 0, -0.05])).toBe(false);
+    expect(reachCovered(known, [0.11, 0, -0.055])).toBe(false);
+    expect(reachCovered(known, [-0.05, 0, 0.025])).toBe(false);
     expect(reachCovered(known, [0, 0.01, 0])).toBe(false);
     expect(reachCovered([], [0.01, 0, 0])).toBe(false);
     expect(reachCovered([], [0, 0, 0])).toBe(true);
+  });
+});
+
+describe("makeGate", () => {
+  it("drops replies that finish out of order or after a switch", () => {
+    const g = makeGate();
+    const a = g.next();
+    const b = g.next();
+    expect(g.valid(a)).toBe(false); // the newer request superseded it, even if it answers last
+    expect(g.valid(b)).toBe(true);
+    g.invalidate(); // video/project switch, undo, reset
+    expect(g.valid(b)).toBe(false);
+    const c = g.next();
+    expect(g.valid(c)).toBe(true);
   });
 });
 
@@ -586,14 +610,44 @@ describe("finger limit warnings and instant preview", () => {
     index3: { finger: "index" as const, axis: [1, 0, 0] as [number, number, number], share: 0.7, limits: [-10, 80] as [number, number] },
     ring1: { finger: "ring" as const, axis: [0, 1, 0] as [number, number, number], share: 1, limits: [-30, 90] as [number, number] },
   };
-  it("previews only the difference from what the shown result already contains", () => {
+  it("previews only fingers whose total changed, with the server's applied angle of the shown sample", () => {
     const zero = fingerTotals({}, 0);
-    expect(fingerPreviewTurns(hinges, zero, zero)).toEqual([]);
-    const turns = fingerPreviewTurns(hinges, fingerTotals({ index: 40 }, 10), fingerTotals({ index: 20 }, 10));
-    expect(turns.map((t) => [t.role, t.degrees])).toEqual([["index1", 20], ["index3", 14]]); // ring unchanged; tip joint takes 70%
-    expect(fingerPreviewTurns(undefined, fingerTotals({ index: 5 }, 0), zero)).toEqual([]);
+    expect(fingerPreviewTurns(hinges, zero, zero, {})).toEqual([]);
+    const turns = fingerPreviewTurns(hinges, fingerTotals({ index: 40 }, 10), fingerTotals({ index: 20 }, 10), { index1: 30, index3: 21 });
+    expect(turns.map((t) => [t.role, t.want, t.applied])).toEqual([["index1", 50, 30], ["index3", 35, 21]]); // ring unchanged; tip joint takes 70%
+    expect(fingerPreviewTurns(undefined, fingerTotals({ index: 5 }, 0), zero, undefined)).toEqual([]);
   });
   it("totals add the all-fingers value to each finger's own", () => {
     expect(fingerTotals({ index: 20, pinky: -5 }, 10)).toEqual({ thumb: 10, index: 30, middle: 10, ring: 10, pinky: 5 });
+  });
+});
+
+describe("finger preview from the original angle (regression: fingers cut at a limit)", () => {
+  // joint: tracked (original) flexion 10°, limits [-30, 90], share 1
+  const joint = (now: number, applied: number, want: number) => fingerPreviewExtra({ now, applied, want, limits: [-30, 90] });
+  // what the server would show for a request, starting from the original
+  const server = (base: number, want: number) => Math.min(Math.max(base + want, Math.min(-30, base)), Math.max(90, base));
+  it("+90 (cut at the limit) then 0 returns to the original, not 90° further", () => {
+    const shown = server(10, 90); // 90, applied 80
+    expect(shown).toBe(90);
+    expect(joint(shown, shown - 10, 0)).toBe(-80); // the old rule subtracted the whole request: -90
+    expect(shown + joint(shown, shown - 10, 0)).toBe(server(10, 0));
+  });
+  it("-90 then +90 lands where the server does", () => {
+    const shown = server(10, -90); // -30
+    expect(shown + joint(shown, shown - 10, 90)).toBe(server(10, 90));
+  });
+  it("own and all cancel: totals 30 → 0", () => {
+    const shown = server(10, 30);
+    expect(shown + joint(shown, 30, fingerTotals({ index: 30 }, -30).index)).toBe(10);
+  });
+  it("+22 then -22", () => {
+    const shown = server(10, 22);
+    expect(shown + joint(shown, 22, -22)).toBe(server(10, -22));
+  });
+  it("a tracked angle already past the limit is never pulled back", () => {
+    // tracked 100° (beyond 90): a +20 request adds nothing, and opening to -20 works from the original
+    expect(joint(100, 0, 20)).toBe(0);
+    expect(100 + joint(100, 0, -20)).toBe(80);
   });
 });

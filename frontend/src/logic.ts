@@ -663,12 +663,36 @@ export function ignoredCorrectionFields(sent: Record<string, unknown>, settings:
 }
 
 /**
- * 이미 팔이 닿는 것으로 확인된 위치 보정(known) 중 하나가 요청을 축마다 같은 방향으로 덮으면, 서버에 다시 묻지 않아도 닿는다.
- * (더 작은 이동은 더 큰 이동이 닿는 곳 안에 있다고 본다. 서버의 축별 한계 탐색과 같은 가정이다.)
+ * 이미 팔이 닿는 것으로 확인된 위치 보정(known) 중 하나를 같은 방향 그대로 줄인 것(req = t × known, 0 < t ≤ 1)이면 서버에 다시 묻지 않는다.
+ * 축마다 따로 작다고 건너뛰면 안 된다: 한 축의 보상이 사라지면 같은 영역이 아닐 수 있다.
  */
 export function reachCovered(known: readonly (readonly number[])[], req: readonly number[]): boolean {
   if (req.every((v) => v === 0)) return true;
-  return known.some((k) => req.every((v, i) => v === 0 || (Math.sign(k[i]) === Math.sign(v) && Math.abs(v) <= Math.abs(k[i]) + 1e-9)));
+  return known.some((k) => {
+    let t: number | null = null;
+    for (let i = 0; i < req.length; i++) {
+      if (k[i] === 0) {
+        if (req[i] !== 0) return false;
+        continue;
+      }
+      const r = req[i] / k[i];
+      if (r < 0 || r > 1 + 1e-9) return false;
+      if (t === null) t = r;
+      else if (Math.abs(r - t) > 1e-6) return false;
+    }
+    return true;
+  });
+}
+
+/** 요청마다 세대 번호를 매겨, 영상·프로젝트가 바뀌거나 더 새 요청이 나간 뒤 늦게 돌아온 응답을 버리게 한다. */
+export function makeGate() {
+  let n = 0;
+  return {
+    next: () => ++n,
+    /** 세대를 올려 진행 중인 모든 요청을 무효로 만든다. */
+    invalidate: () => { n += 1; },
+    valid: (token: number) => token === n,
+  };
 }
 
 /**
@@ -704,6 +728,8 @@ export function projectSettings(state: Record<string, unknown>): { settings: Rec
   take("fingerCurl", "finger_curl");
   take("fingerCurls", "finger_curls");
   const arm = state.arm as Record<string, unknown> | undefined;
+  // 화면의 촬영 구도는 1인칭/3인칭 둘뿐이다. 파일의 "auto"(또는 없음)는 서버가 팔 설정의 first_person 으로 풀므로 같은 값으로 풀어 둔다.
+  if (state.view === "auto" || state.view === undefined) out.view = arm && typeof arm === "object" && arm.first_person ? "first_person" : "third_person";
   if (arm && typeof arm === "object") {
     out.arm = { enabled: !!arm.enabled, strength: typeof arm.strength === "number" ? arm.strength : 1, ...(arm.correct_from_wrist ? { correctFromWrist: true } : {}) };
     if (arm.forearm != null) out.armForearm = arm.forearm;
@@ -735,27 +761,38 @@ export function parseFingerLimits(warnings: readonly string[] | undefined): Fing
 export interface FingerTurn {
   role: string;
   axis: [number, number, number];
-  /** 이전 결과에 이미 들어 있는 값에서 더 돌려야 하는 각도(도): 손가락 값 차이 × 관절 몫. */
-  degrees: number;
+  /** 이 관절이 새 요청에서 받아야 하는 구부림(도): 손가락 합계 × 관절 몫. 관절 한계를 적용하기 전 값이다. */
+  want: number;
+  /** 화면에 보이는 결과(이 표본)에서 서버가 이 관절에 실제로 더한 각(도, 한계 적용 후). */
+  applied: number;
   limits: [number, number];
 }
 
 /**
- * 손가락 구부림 미리보기: 화면의 결과에 이미 들어 있는 값(applied)과 지금 원하는 값(want)의 차이만큼만 각 관절을 더 돌린다.
- * want/applied 는 손가락별 합계("전체" 포함). 차이가 없는 손가락은 건드리지 않는다.
+ * 손가락 구부림 미리보기. 서버가 한계에서 잘라 낸 요청량이 아니라 "실제로 더한 각(applied)"을 알고 있으므로,
+ * 화면의 관절 각에서 그것을 빼 보정 전 원본 각을 구하고, 새 요청을 원본에 다시 적용(한계 포함)한다. 이미 한계에서 잘린 손가락을 펴도 틀리지 않는다.
+ * totals/shownTotals 는 손가락별 합계(개별 + 전체). 합계가 바뀐 손가락만 돌려준다.
  */
 export function fingerPreviewTurns(
   hinges: Record<string, { finger: Finger; axis: [number, number, number]; share: number; limits: [number, number] }> | undefined,
-  want: Record<Finger, number>,
-  applied: Record<Finger, number>,
+  totals: Record<Finger, number>,
+  shownTotals: Record<Finger, number>,
+  appliedByRole: Record<string, number> | undefined,
 ): FingerTurn[] {
   const out: FingerTurn[] = [];
   for (const [role, h] of Object.entries(hinges ?? {})) {
-    const d = (want[h.finger] ?? 0) - (applied[h.finger] ?? 0);
-    if (Math.abs(d) < 1e-9) continue;
-    out.push({ role, axis: h.axis, degrees: d * h.share, limits: h.limits });
+    if (Math.abs((totals[h.finger] ?? 0) - (shownTotals[h.finger] ?? 0)) < 1e-9) continue;
+    out.push({ role, axis: h.axis, want: (totals[h.finger] ?? 0) * h.share, applied: appliedByRole?.[role] ?? 0, limits: h.limits });
   }
   return out;
+}
+
+/** 화면에 보이는 관절 각(now)에 더 돌려야 하는 각(도). fingerfix.py 의 apply 와 같은 규칙. */
+export function fingerPreviewExtra(p: { now: number; applied: number; want: number; limits: [number, number] }): number {
+  const base = p.now - p.applied;
+  const lo = Math.min(p.limits[0], base);
+  const hi = Math.max(p.limits[1], base);
+  return Math.min(Math.max(base + p.want, lo), hi) - p.now;
 }
 
 /** 다섯 손가락의 합계(개별 + 전체). */

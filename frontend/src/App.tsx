@@ -51,6 +51,7 @@ import {
   projectSettings,
   projectSummary,
   reachCovered,
+  makeGate,
   CORRECTION_FIELDS,
   mergeHandCorrections,
   FINGER_NAMES,
@@ -241,7 +242,7 @@ function useHistory(initial: Settings) {
 const errText = describeError;
 
 export function App() {
-  const { s, update, undo, redo, reset, canUndo, canRedo } = useHistory(DEFAULTS);
+  const { s, update, undo: undoRaw, redo: redoRaw, reset, canUndo, canRedo } = useHistory(DEFAULTS);
   const [video, setVideo] = useState<VideoMeta | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [previewUnavailable, setPreviewUnavailable] = useState(false);
@@ -312,6 +313,12 @@ export function App() {
   const [reachNote, setReachNote] = useState<{ asked: Vec3; applied: Vec3 } | null>(null);
   /** 지금 화면의 계산 결과에 들어 있는 위치 보정(아직 못 따라온 만큼을 임시로 보여 주는 데 쓴다). */
   const [axesShift, setAxesShift] = useState<Vec3 | null>(null);
+  const [reachError, setReachError] = useState<{ next: Vec3; message: string } | null>(null);
+  /** 이동 핸들을 끄는 동안 팔이 닿는 한계에 닿아 미리보기가 멈춰 있는가. */
+  const [dragLimit, setDragLimit] = useState(false);
+  /** 영상 창(3D 위의 작은 창)이 놓일 모서리: 조작 핸들이 있는 손목과 겹치면 겹치지 않는 모서리로 옮긴다. */
+  const [viewTick, setViewTick] = useState(0);
+  const [insetCorner, setInsetCorner] = useState<"bl" | "br" | "tl" | "tr">("bl");
   const [axesCurls, setAxesCurls] = useState<Record<Finger, number>>(() => fingerTotals({}, 0));
   /** 서버에 연결하지 못해 결과 계산이 실패했을 때 몇 번째 재시도인지. 서버를 다시 시작하는 동안 3D 결과(와 보정)가 사라진 채 남지 않게 한다. */
   const [axesRetry, setAxesRetry] = useState(0);
@@ -319,6 +326,22 @@ export function App() {
   const [only3d, setOnly3d] = useState(false);
   const [showInput, setShowInput] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
+  const headerEl = useRef<HTMLElement>(null);
+  // 서랍·고정 요소가 실제 헤더 높이를 기준으로 놓이게 하고, 창이 좁아져 서랍 폭 기준을 넘으면 열려 있던 서랍을 접는다.
+  useEffect(() => {
+    const apply = () => document.documentElement.style.setProperty("--header-h", `${headerEl.current?.offsetHeight ?? 46}px`);
+    apply();
+    const ro = new ResizeObserver(apply);
+    if (headerEl.current) ro.observe(headerEl.current);
+    let wide = window.innerWidth > 1400;
+    const onResize = () => {
+      const now = window.innerWidth > 1400;
+      if (wide && !now) setShowInput(false);
+      wide = now;
+    };
+    window.addEventListener("resize", onResize);
+    return () => { ro.disconnect(); window.removeEventListener("resize", onResize); };
+  }, []);
   const [trimWindow, setTrimWindow] = useState<{ start: number; end: number } | null>(null);
   const [projectId, setProjectId] = useState("project1");
   const [projects, setProjects] = useState<string[]>([]);
@@ -381,6 +404,7 @@ export function App() {
 
   // ---------- 영상 가져오기 ----------
   const adoptVideo = (v: VideoMeta, settings?: Settings) => {
+    cancelShiftWork(); // 이전 영상의 진행 중인 위치 확인·임시값이 새 영상에 저장되지 않게 한다
     if (jobId.current) void api.cancelJob(jobId.current).catch(() => undefined);
     trackAttempt.current = null;
     retryAttempt.current = null;
@@ -664,50 +688,82 @@ export function App() {
   shiftRef.current = wantShift;
   // 위치 보정을 확정한다: 값을 바로 반영해 화면에 임시로 보여 주고, 서버에서 팔이 실제로 닿는 값을 받아 그보다 크면 그 값으로 줄인다.
   // 닿는 한계를 넘는 값이 저장되면 되돌려도 한참 움직임이 없는 구간("죽은 구간")이 생기기 때문이다.
-  const reachSeq = useRef(0);
+  const reachGate = useRef(makeGate());
+  const reachToken = useRef(0);
+  const reachBounds = useRef<{ ctx: string; min: Vec3; max: Vec3 } | null>(null);
+  const prewarmed = useRef("");
   const reachCtrl = useRef<AbortController | null>(null);
+  const ctxOf = (b: api.Clip | null) => (b ? JSON.stringify({ ...b, wrist_offset: undefined, wrist_shift: undefined, finger_curl: undefined, finger_curls: undefined }) : "");
+  /**
+   * 위치 확인과 관련된 모든 진행 중 작업·임시값·경고·캐시를 한 번에 폐기한다.
+   * 영상·프로젝트를 바꿀 때, 실행 취소·다시 실행, 편집 설정 초기화, 서버 재검사 때 부른다. 폐기하지 않으면 늦게 온 응답이
+   * 지금 열려 있는 다른 영상에 보정을 저장한다.
+   */
+  const cancelShiftWork = useCallback(() => {
+    reachGate.current.invalidate();
+    reachCtrl.current?.abort();
+    reachCtrl.current = null;
+    reachKnown.current = { ctx: "", shifts: [] };
+    reachBounds.current = null;
+    prewarmed.current = "";
+    setShiftPreview(undefined);
+    setReachNote(null);
+    setReachError(null);
+    setDragLimit(false);
+    viewer.current?.setMoveLimits(null, null, null);
+  }, []);
+  const undo = () => { cancelShiftWork(); undoRaw(); };
+  const redo = () => { cancelShiftWork(); redoRaw(); };
   const reachKnown = useRef<{ ctx: string; shifts: Vec3[] }>({ ctx: "", shifts: [] });
   const reachBody = useRef<() => api.Clip | null>(() => null);
   const armOnRef = useRef(false);
   armOnRef.current = armOn;
-  const commitShift = useCallback((next: Vec3 | null, recheck = false) => {
-    const mine = recheck ? reachSeq.current : ++reachSeq.current;
+  /** extra: 같은 이력 한 단계로 함께 바꿀 다른 설정(예: "이 영상의 보정 모두 삭제"). */
+  const commitShift = useCallback((next: Vec3 | null, recheck = false, extra?: Partial<Settings>) => {
+    const token = recheck ? reachToken.current : (reachToken.current = reachGate.current.next());
     const body = reachBody.current();
-    // 같은 (영상·구간·손·모델·팔 설정)에서 이미 팔이 닿는 것으로 확인된 값보다 작은 이동은 서버에 다시 묻지 않는다.
-    const ctx = body ? JSON.stringify({ ...body, wrist_offset: undefined, wrist_shift: undefined, finger_curl: undefined, finger_curls: undefined }) : "";
+    // 같은 (영상·구간·손·모델·팔 설정)에서 이미 팔이 닿는 것으로 확인된 값을 같은 방향으로 줄인 이동은 서버에 다시 묻지 않는다.
+    const ctx = ctxOf(body);
     if (reachKnown.current.ctx !== ctx) reachKnown.current = { ctx, shifts: [] };
     const covered = !!next && reachCovered(reachKnown.current.shifts, next);
     const check = !!next && !!body && armOnRef.current && !covered;
     if (!recheck) {
       setReachNote(null);
+      setReachError(null);
       reachCtrl.current?.abort();
-      if (check) setShiftPreview(next); // 화면에는 바로 보여 주고, 저장은 닿는 값을 확인한 뒤에 한다(계산을 두 번 하지 않으려고)
-      else {
+      if (check) {
+        setShiftPreview(next); // 화면에는 바로 보여 주고, 저장은 닿는 값을 확인한 뒤에 한다(계산을 두 번 하지 않으려고)
+        if (extra) update(extra);
+      } else {
         setShiftPreview(undefined);
-        update({ wristShift: next });
+        update({ wristShift: next, ...extra });
       }
     }
     if (!check) return;
     const ctrl = new AbortController();
     reachCtrl.current = ctrl;
+    // 응답이 돌아왔을 때 세대와 (영상·구간·모델·팔 설정)이 그대로일 때만 저장한다.
+    const stillCurrent = () => reachGate.current.valid(token) && ctxOf(reachBody.current()) === ctx;
     api.computeReach({ ...body, wrist_shift: next }, ctrl.signal).then((res) => {
-      if (mine !== reachSeq.current) return;
+      if (!stillCurrent()) return;
       if (recheck && !res.limited) return;
       const applied = (res.limited ? res.wrist_shift.map((v) => Math.round(v * 1000) / 1000) : next) as Vec3;
       reachKnown.current.shifts = [applied, ...reachKnown.current.shifts].slice(0, 12);
       update({ wristShift: applied.every((v) => v === 0) ? null : applied });
       setShiftPreview(undefined);
       if (res.limited) setReachNote({ asked: res.requested, applied });
-    }).catch(() => {
-      if (ctrl.signal.aborted) return;
-      if (mine !== reachSeq.current || recheck) return;
-      update({ wristShift: next });
+    }).catch((e: unknown) => {
+      if (ctrl.signal.aborted || !stillCurrent() || recheck) return;
+      // 확인에 실패한 값을 조용히 저장하지 않는다: 미리보기를 거두고 오류와 다시 시도를 보여 준다.
       setShiftPreview(undefined);
+      setReachError({ next, message: errText(e) });
     });
   }, [update]);
   useEffect(() => {
     if (!viewer.current) return;
     viewer.current.onWristTurn = (turn) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: composeTurn(turn, offsetRef.current) }); };
+    viewer.current.onMoveLimit = (hit) => setDragLimit(hit);
+    viewer.current.onViewChange = () => setViewTick((t) => t + 1);
     viewer.current.onWristShift = (d) => { setTouched(true); setLastEdit("손목 이동"); commitShift(addShift(shiftRef.current, d)); };
     viewer.current.onWristDragStart = () => { // 재생 중에 돌리면 프레임이 바뀌며 돌린 모양이 사라지므로 멈춘다
       videoEl.current?.pause();
@@ -891,7 +947,8 @@ export function App() {
             ? "원본(무보정) 보기는 읽기 전용입니다."
             : null;
   const rotWhy = corrWhy ?? (selected.includes("wrist") ? null : "손목이 출력에 포함되어야 합니다(본 매핑에서 손목 ‘적용’을 켜세요).");
-  const fingerWhy = corrWhy;
+  // 손가락은 손가락 관절이 하나라도 출력에 포함되어야 한다(손목만 선택했다면 서버가 손가락 보정을 적용할 곳이 없다).
+  const fingerWhy = corrWhy ?? (selected.some((r) => r !== "wrist") ? null : "손가락 관절이 출력에 포함되어야 합니다(본 매핑에서 손가락 ‘적용’을 켜세요).");
   const gizmoWrist = gizmoOn && !rotWhy ? (effMapping.wrist ?? null) : null;
   // 팔 추적이 꺼지면 이동 기즈모는 쓸 수 없으므로(버튼도 비활성) 회전으로 돌아간다. 이동 모드가 남아 있으면 옮겨도 아무 일도 일어나지 않는다.
   const translateWhy = !armCapable
@@ -914,23 +971,62 @@ export function App() {
   const [pendingSince, setPendingSince] = useState<number | null>(null);
   useEffect(() => { setPendingSince((prev) => (busyCorrection ? prev ?? Date.now() : null)); }, [busyCorrection]);
   // 손가락 구부림 미리보기: 화면의 결과(axes)에 들어 있는 값과 지금 원하는 값의 차이만큼 관절을 먼저 돌린다.
+  // 지금 화면에 쓰이는 표본(누락이면 직전 유효 표본): 서버가 그 표본에서 관절마다 실제로 더한 각(finger_applied)을 쓴다.
+  const shownFrame = (() => {
+    if (!axes) return null;
+    let i = Math.max(0, Math.min(axesIndex, axes.count - 1));
+    while (i > 0 && !axes.frames[i]?.rotations) i--;
+    return axes.frames[i] ?? null;
+  })();
   const fingerTurns = (shown && shown === axes && !corrWhy)
-    ? fingerPreviewTurns(axes?.finger_hinges, fingerTotals(s.fingerCurls, s.fingerCurl ?? 0), axesCurls)
-        .flatMap((t) => (effMapping[t.role] != null ? [{ node: effMapping[t.role], axis: t.axis, degrees: t.degrees, limits: t.limits }] : []))
+    ? fingerPreviewTurns(axes?.finger_hinges, fingerTotals(s.fingerCurls, s.fingerCurl ?? 0), axesCurls, shownFrame?.finger_applied)
+        .flatMap((t) => (effMapping[t.role] != null ? [{ node: effMapping[t.role], axis: t.axis, want: t.want, applied: t.applied, limits: t.limits }] : []))
     : [];
-  const fingerTurnKey = fingerTurns.map((t) => `${t.node}:${t.degrees.toFixed(3)}`).join();
+  const fingerTurnKey = fingerTurns.map((t) => `${t.node}:${t.want.toFixed(3)}:${t.applied.toFixed(3)}`).join();
   useEffect(() => { if (!axesPending && shiftPreview === undefined) setTouched(false); }, [axesPending, shiftPreview]);
   // 이동 핸들을 켜는 순간 서버가 이 클립의 팔 계산 준비(손 자세 계산·기준 계산)를 미리 해 두게 한다. 첫 이동의 대기가 그만큼 줄어든다.
-  const prewarmed = useRef("");
+  useEffect(() => {
+    const pane = document.querySelector<HTMLElement>(".stage .video-pane");
+    const scr = gizmoWrist != null ? viewer.current?.wristScreen() : null;
+    if (!pane || !scr) { if (!gizmoWrist) setInsetCorner("bl"); return; }
+    const w = pane.offsetWidth, h = pane.offsetHeight, m = 8, reach = 130; // 핸들은 손목 중심에서 대략 130px 안에 있다
+    const spots: Record<string, [number, number]> = { bl: [m, scr.h - h - m], br: [scr.w - w - m, scr.h - h - m], tl: [m, m], tr: [scr.w - w - m, m] };
+    const gap = (c: string) => { // 손목 중심과 영상 창 사각형의 거리
+      const [x, y] = spots[c];
+      return Math.hypot(Math.max(x - scr.x, 0, scr.x - (x + w)), Math.max(y - scr.y, 0, scr.y - (y + h)));
+    };
+    const order = ["bl", "br", "tl", "tr"] as const;
+    const free = order.find((c) => gap(c) > reach);
+    const next = free ?? order.reduce((a, c) => (gap(c) > gap(a) ? c : a), "bl" as (typeof order)[number]);
+    setInsetCorner((cur) => (gap(cur) > reach ? cur : next)); // 지금 모서리가 비어 있으면 그대로 둔다
+  }, [gizmoWrist, gizmoMode, poseList, only3d, fixedCam, focus, layers.video, viewTick]);
   const moveReady = gizmoOn && gizmoMode === "translate" && !posWhy;
+  // 이동 핸들을 켜면 팔이 닿는 범위를 축·방향별로 한 번 확인해 둔다(서버 준비를 겸한다). 끄는 동안의 미리보기는 이 범위 안에서만 움직인다.
   useEffect(() => {
     if (!moveReady) return;
     const body = reachBody.current();
     if (!body) return;
-    const ctx = JSON.stringify({ ...body, wrist_offset: undefined, wrist_shift: undefined, finger_curl: undefined, finger_curls: undefined });
+    const ctx = ctxOf(body);
     if (prewarmed.current === ctx) return;
     prewarmed.current = ctx;
-    api.computeReach({ ...body, wrist_shift: [0.002, 0, 0] }).catch(() => { prewarmed.current = ""; });
+    const ctrl = new AbortController();
+    let finished = false;
+    const lim = { ctx, min: [-1, -1, -1] as Vec3, max: [1, 1, 1] as Vec3 };
+    (async () => {
+      for (let axis = 0; axis < 3; axis++) {
+        for (const sign of [1, -1]) {
+          const req: Vec3 = [0, 0, 0];
+          req[axis] = sign;
+          const res = await api.computeReach({ ...body, wrist_shift: req }, ctrl.signal);
+          if (ctxOf(reachBody.current()) !== ctx) return;
+          (sign > 0 ? lim.max : lim.min)[axis] = res.wrist_shift[axis];
+          reachBounds.current = { ctx, min: [...lim.min], max: [...lim.max] };
+          viewer.current?.setMoveLimits(lim.min, lim.max, shiftRef.current);
+        }
+      }
+      finished = true;
+    })().catch(() => undefined).finally(() => { if (!finished && !ctrl.signal.aborted) prewarmed.current = ""; });
+    return () => { ctrl.abort(); if (!finished) prewarmed.current = ""; };
   }, [moveReady, rig, video, s.side, s.start, s.end, s.arm, selRaw]);
   // 이미 저장되어 있던(예: 예전에 끌어 둔) 위치 보정이 팔 도달 범위를 넘으면, 값별로 한 번만 닿는 범위로 맞춘다.
   const reachChecked = useRef("");
@@ -959,6 +1055,7 @@ export function App() {
     void rigReady.current.then(() => {
       viewer.current?.setPendingWristTurn(effMapping.wrist ?? null, pendingRot);
       viewer.current?.setPendingWristShift(effMapping.wrist ?? null, pendingMove);
+      viewer.current?.setMoveLimits(reachBounds.current?.min ?? null, reachBounds.current?.max ?? null, wantShift);
       viewer.current?.setPendingFingers(fingerTurns);
       if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
       else if (poseInfo.has) viewer.current?.setPoses(poseList);
@@ -1079,7 +1176,7 @@ export function App() {
         if (k === "z" && !e.shiftKey) { undo(); setLastEdit(null); e.preventDefault(); return; }
         if ((k === "z" && e.shiftKey) || k === "y") { redo(); e.preventDefault(); return; }
       }
-      if (!video || !(t instanceof HTMLElement) || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || t.isContentEditable || t.closest("input, select, textarea")) return;
+      if (!video || !(t instanceof HTMLElement) || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || t.isContentEditable || t.closest("input, select, textarea, [role=tablist], [role=slider]")) return;
       if (e.key === " " && t.closest("button, summary, a, [role=button]")) return;
       const step = e.shiftKey ? 10 : 1;
       if (e.key === "i" || e.key === "I") update({ start: frame, end: Math.max(frame, s.end) });
@@ -1268,7 +1365,7 @@ export function App() {
 
   return (
     <div className={`app${showInput ? "" : " input-closed"}${showInspector ? "" : " inspector-closed"}`}>
-      <header>
+      <header ref={headerEl}>
         <b className="logo">HandMotion Studio</b>
         <span className="muted">로컬 처리 · 외부 업로드 없음</span>
         <span className="spacer" />
@@ -1280,7 +1377,7 @@ export function App() {
         <button onClick={undo} disabled={!canUndo}>실행 취소</button>
         <button onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
-          onClick={() => video && reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) })}
+          onClick={() => video && (cancelShiftWork(), reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) }))}
           disabled={!video}
           title="편집 설정(범위·필터·출력 등)을 처음 값으로 되돌립니다. 팔 추적 설정과 이 영상의 손 보정은 그대로 둡니다."
         >
@@ -1521,10 +1618,10 @@ export function App() {
             {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
             {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : poseInfo.has ? "준비 자세" : "분석 후 3D 결과가 표시됩니다"}</span>}
           </div>
-          <div className="pane video-pane">
+          <div className="pane video-pane" data-corner={insetCorner}>
             {video ? (
               <div className="vwrap" style={{ aspectRatio: `${video.width}/${video.height}` }}>
-                <video key={video.id} ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video && !previewUnavailable ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => { if (!previewUnavailable) setPlaying(false); }} onSeeked={() => { if (!previewUnavailable && videoEl.current) setTime(videoEl.current.currentTime); }} onError={() => setPreviewUnavailable(true)} />
+                <video key={video.id} ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video && !previewUnavailable ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => { if (!previewUnavailable) setPlaying(false); }} onEnded={() => { const v = videoEl.current; if (loop && v) { v.currentTime = times[s.start] ?? 0; void v.play().catch(() => undefined); } }} onSeeked={() => { if (!previewUnavailable && videoEl.current) setTime(videoEl.current.currentTime); }} onError={() => setPreviewUnavailable(true)} />
                 <canvas ref={overlay} />
               </div>
             ) : (
@@ -1586,11 +1683,11 @@ export function App() {
       <aside className="right" id="inspector-panel" aria-label="편집 및 출력" hidden={!showInspector}>
         <div className="tabs" role="tablist" aria-label="편집 패널">
           <button type="button" role="tab" id="tab-correction" aria-selected={rightTab === "correction"} aria-controls="panel-correction" tabIndex={rightTab === "correction" ? 0 : -1} className={rightTab === "correction" ? "on" : ""}
-            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { setRightTab("settings"); document.getElementById("tab-settings")?.focus(); } }}>
+            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("settings"); document.getElementById("tab-settings")?.focus(); } }}>
             손 보정{correctionCount > 0 && <span className="count" aria-label={`보정 중인 항목 ${correctionCount}개`}>{correctionCount}</span>}
           </button>
           <button type="button" role="tab" id="tab-settings" aria-selected={rightTab === "settings"} aria-controls="panel-settings" tabIndex={rightTab === "settings" ? 0 : -1} className={rightTab === "settings" ? "on" : ""}
-            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { setRightTab("correction"); document.getElementById("tab-correction")?.focus(); } }}>
+            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("correction"); document.getElementById("tab-correction")?.focus(); } }}>
             분석 · 설정
           </button>
         </div>
@@ -1599,8 +1696,8 @@ export function App() {
             wristOffset={s.wristOffset ?? null} wantShift={wantShift} fingerCurl={s.fingerCurl ?? 0} fingerCurls={s.fingerCurls ?? {}} side={s.side} both={s.both}
             gizmoOn={gizmoOn} gizmoMode={gizmoModeNow} setGizmoOn={setGizmoOn} setGizmoMode={setGizmoMode}
             rotWhy={rotWhy} posWhy={posWhy} fingerWhy={fingerWhy} canEnableArm={!armOn && armCapable && !s.composite && !staleServer.length} enableArm={() => update({ arm: { ...s.arm, enabled: true } })}
-            staleServer={staleServer} recheckServer={() => { schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
-            readOnlyRaw={compare === "raw"} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
+            staleServer={staleServer} recheckServer={() => { cancelShiftWork(); schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
+            readOnlyRaw={compare === "raw"} readOnlyLock={corrWhy} reachError={reachError} retryReach={() => { if (reachError) commitShift(reachError.next); }} dragLimit={dragLimit} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
             fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError}
             lastEdit={lastEdit} canUndo={canUndo} canRedo={canRedo} undo={() => { undo(); setLastEdit(null); }} redo={redo}
             onRotate={(euler) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: eulerTurn(euler) }); }}
@@ -1610,7 +1707,7 @@ export function App() {
             resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
             resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
             resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {} }); }}
-            resetAll={() => { commitShift(null); update({ wristOffset: null, fingerCurl: 0, fingerCurls: {} }); setLastEdit("보정 삭제"); }}
+            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {} }); setLastEdit("보정 삭제"); }}
           />
         </div>
         <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>

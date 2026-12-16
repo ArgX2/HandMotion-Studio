@@ -776,7 +776,10 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                 for role in clip.selected:
                     if role == "wrist" or role not in curl.joints:
                         continue
-                    rot, was = curl.apply(role, R.from_quat(f["rotations"][role]))
+                    rot, was, extra = curl.apply_detail(role, R.from_quat(f["rotations"][role]))
+                    if extra:
+                        # degrees really added to this joint in this sample (after the joint limits)
+                        f.setdefault("finger_applied", {})[role] = round(extra, 4)
                     f["rotations"][role] = rot.as_quat().tolist()
                     f["axes"][role] = rot.as_matrix().T.tolist()
                     finger = fingerfix.finger_of(role)
