@@ -120,7 +120,7 @@ npm.cmd --prefix frontend test     # 화면 테스트
 - 손 추적: [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (Google, Apache-2.0)
 - 보조 손 검출: [RTMDet-hand](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) (OpenMMLab, Apache-2.0)
 - 3D 화면: [three.js](https://threejs.org/) (MIT) · [React](https://react.dev/) (MIT)
-- 서버·계산: [FastAPI](https://fastapi.tiangolo.com/) (MIT) · [NumPy](https://numpy.org/) · [SciPy](https://scipy.org/) · [OpenCV](https://opencv.org/) · [PyAV](https://pyav.basswoodai.com/)
+- 서버·계산: [FastAPI](https://fastapi.tiangolo.com/) (MIT) · [NumPy](https://numpy.org/) · [SciPy](https://scipy.org/) · [OpenCV](https://opencv.org/) · [PyAV](https://github.com/PyAV-Org/PyAV)
 - 떨림 완화: [1€ Filter](https://gery.casiez.net/1euro/) (Casiez, Roussel, Vogel, CHI 2012)
 - 파일 변환: [Blender](https://www.blender.org/) (별도 설치)
 
