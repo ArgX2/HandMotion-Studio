@@ -1,0 +1,127 @@
+"""Measure manual rotation sharing on a synthetic arm using forward kinematics."""
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation as R
+
+import armrig
+import rig
+import wristfix
+from test_arm import evaluate
+from test_orientation import body_rig
+
+
+def sample(axis, degrees, count=1, under=True):
+    r = rig.Rig(body_rig(under))
+    m = r.auto("Right")
+    plan = armrig.ArmPlan(r, m, "Right")
+    fix = wristfix.WristFix(r, m, R.identity(), plan.e)
+    neutral = fix.rotation([fix.twist_centre, 0, 0])
+    direction = (fix.rest_parent * fix.wrist_rest).apply(fix.axes[:, axis])
+    fix.delta = R.from_rotvec(direction * degrees, degrees=True)
+    rows = [dict(time=i / 60, position=[0.02 * np.sin(i / 6), 0, 0], absolute=True)
+            for i in range(count)]
+    options = armrig.ArmOptions(enabled=True)
+
+    def run(correction):
+        frames = [dict(time=row["time"], missing=False, axes={},
+                       rotations={"wrist": neutral.as_quat().tolist()}) for row in rows]
+        warnings = []
+        result = armrig.track(plan, m, rows, frames, options, 0, None, warnings,
+                              wrist_fix=correction)
+        return result["frames"], frames, warnings
+
+    before, frames, _ = run(None)
+    after, output, warnings = run(fix)
+    values = []
+    for plain, changed, f, g in zip(before, after, frames, output):
+        q, _ = plain
+        q2, _ = changed
+        parent = plan.parent_world(q)
+        local = R.from_quat(f["rotations"]["wrist"])
+        final = R.from_quat(g["rotations"]["wrist"])
+        old, _ = fix.apply(local, parent)
+        goal = fix.delta * parent * local
+        achieved = plan.parent_world(q2) * final
+
+        def positions(pair):
+            return [evaluate(r, plan, pair, n) for n in
+                    (plan.ids["upperarm"], plan.ids["forearm"], plan.wrist)]
+
+        a, e, w = positions(plain)
+        b, h, v = positions(changed)
+        assert np.linalg.norm(w - v) < 1e-12
+        assert abs(np.linalg.norm(h - b) - plan.l1) < 1e-12
+        assert abs(np.linalg.norm(v - h) - plan.l2) < 1e-12
+        u = armrig.unit(w - a)
+        x = e - a - u * ((e - a) @ u)
+        y = h - b - u * ((h - b) @ u)
+        swivel = np.degrees(np.arctan2(np.cross(x, y) @ u, x @ y))
+
+        def angle(rot):
+            return np.degrees(rot.magnitude())
+
+        def change(role):
+            node = plan.ids[role]
+            return angle(R.from_quat(q2[node]) * R.from_quat(q[node]).inv())
+
+        # Remove swivel before measuring signed axial roll, so a sign jump
+        # cannot hide behind an unchanged rotation magnitude.
+        swing = R.from_rotvec(u * swivel, degrees=True)
+        roll = swing.inv() * plan.parent_world(q2) * parent.inv()
+        signed = roll.as_rotvec(degrees=True) @ armrig.unit(w - e)
+        assert abs(abs(signed) - change("forearm")) < 1e-7
+        values.append([angle(goal.inv() * parent * old), angle(goal.inv() * achieved),
+                       change("forearm"), change("upperarm"), change("clavicle"),
+                       swivel, angle(old * local.inv()), angle(final * local.inv()), signed])
+    return np.array(values), warnings
+
+
+@pytest.mark.parametrize("under", [True, False])
+@pytest.mark.parametrize("count", [1, 31])
+@pytest.mark.parametrize("axis,degrees", [(1, 40), (1, 90), (1, 150), (0, 50), (2, 20), (2, 35)])
+def test_rotation_sharing(axis, degrees, count, under):
+    data, warnings = sample(axis, degrees, count, under)
+    old, error, fore, upper, clav, swivel, wrist0, wrist, roll = data.T
+    assert np.max(abs(swivel)) <= wristfix.SWIVEL_LIMIT + 1e-8
+    assert np.all(abs(np.diff(swivel)) <= wristfix.SWIVEL_SPEED / 60 + 1e-8)
+    assert np.all(abs(np.diff(roll)) <= wristfix.ROLL_SPEED / 60 + 1e-8)
+    if degrees == 150:
+        assert np.all((error > 40) & (error < old - 15))
+        assert any("가동 범위" in message for message in warnings)
+    else:
+        assert not warnings
+        assert error.max() < 1e-6
+    if axis == 1:
+        assert np.all(fore > 0.55 * wrist0)
+        assert np.all(wrist < 0.5 * wrist0)
+        if degrees >= 90:
+            assert upper.min() > 8
+            assert clav.min() > 0.5
+    else:
+        assert wrist.min() > 0.8 * degrees
+    if degrees in (90, 35):
+        assert old.min() > 3
+
+
+def test_no_offset_keeps_unmodified_ik_channels_bit_for_bit():
+    r = rig.Rig(body_rig(False))
+    m = r.auto("Right")
+    plan = armrig.ArmPlan(r, m, "Right")
+    options = armrig.ArmOptions(enabled=True, first_person=True)
+    rows = [dict(time=0, position=[0, 0, 0], absolute=True)]
+    frames = [dict(time=0, missing=False, axes={}, rotations={"wrist": [0, 0, 0, 1]})]
+    arm = armrig.track(plan, m, rows, frames, options, 0, None, [])
+    target, anchor, pole = plan.first_person_target(np.zeros(3))
+    shoulder = armrig.shoulder_motion(plan, np.zeros((1, 3)), np.zeros(1), True, None, 0)
+    expected, translation, _, _ = plan.solve(
+        target, anchor=anchor, pole=pole, shoulder_wish=shoulder[0],
+    )
+    q, tr = arm["frames"][0]
+    for node in expected:
+        assert q[node].tobytes() == expected[node].tobytes()
+    assert tr.tobytes() == translation.tobytes()
+    wrist = plan.hold_world_orientation(R.identity(), expected).as_quat()
+    if wrist[3] < 0:
+        wrist = -wrist
+    assert wrist.tobytes() == np.array(frames[0]["rotations"]["wrist"]).tobytes()

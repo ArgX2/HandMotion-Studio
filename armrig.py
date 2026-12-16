@@ -35,6 +35,7 @@ DELTOID_LIMIT = math.radians(25)
 SWING_LIMIT = math.radians(150)
 WRIST_LIMIT = math.radians(75)
 POLE_ADJUST_LIMIT = math.radians(45)
+CLAVICLE_ASSIST = 0.15  # small axial share of large elbow swivels
 ROLE_OF_BRANCH = "handroot"
 
 
@@ -407,6 +408,7 @@ class ArmPlan:
         shoulder_wish=None,
         history=None,
         time=0.0,
+        pose=None,
     ):
         """Local transforms for a wrist target in rig world space.
 
@@ -508,6 +510,15 @@ class ArmPlan:
         q_fore = frame(unit(t - elbow), n1) @ frame(fore_axis0, self.normal0).T
         delta[self.ids["upperarm"]] = q_up
         delta[self.ids["forearm"]] = q_fore
+        if pose is not None:
+            pose.update(delta=delta, shoulder=a, elbow=elbow, tip=t, pos=pos)
+        out, translation = self.transforms(delta, t)
+        return out, translation, t, limited
+
+    def transforms(self, delta, t):
+        """Convert world changes to local channels, including detached hands."""
+        r, o = self.r, self.order
+        q_fore = delta[self.ids["forearm"]]
         out = {}
         for n in [self.ids[k] for k in o]:
             parent = r.parents.get(n)
@@ -531,7 +542,43 @@ class ArmPlan:
             place = t + q_fore @ (r.world[b][:3, 3] - self.w)
             translation = (np.linalg.inv(mpar) @ np.append(place, 1))[:3]
             out[b] = R.from_matrix(rigmod.orientation(mpar).T @ rot).as_quat()
-        return out, translation, t, limited
+        return out, translation
+
+    def share_correction(self, fix, pose, rotation, parent, previous, dt):
+        a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
+        delta = pose["delta"]
+        fore = self.ids["forearm"]
+        # A detached wrist with no intermediate root has no animated parent.
+        # Measure it relative to the virtual forearm, then fold the result back.
+        if self.branch == self.wrist:
+            virtual = R.from_matrix(delta[fore]) * parent
+            rotation = virtual.inv() * parent * rotation
+            parent = virtual
+        local, held, swing, move, state = fix.share(
+            rotation, parent, unit(t - a), unit(t - e), previous, dt,
+        )
+        if "clavicle" in self.order and self.share:
+            n = self.ids["clavicle"]
+            axis = a - pose["pos"][n]
+            # Axial rotation leaves the shoulder socket fixed. Propagate it
+            # through any deltoid, then solve upper arm in the new parent.
+            if np.linalg.norm(axis) > 1e-9:
+                swivel = state[0]
+                amount = math.copysign(max(abs(swivel) - 5, 0), swivel)
+                weight = min(1, self.share / 0.35) * (np.linalg.norm(t-a) / self.reach_max)**2
+                angle = math.radians(amount) * CLAVICLE_ASSIST * weight
+                room = max(0, CLAVICLE_LIMIT - R.from_matrix(delta[n]).magnitude())
+                assist = R.from_rotvec(unit(axis) * np.clip(angle, -room, room)).as_matrix()
+                for role in self.order[:self.order.index("upperarm")]:
+                    node = self.ids[role]
+                    delta[node] = assist @ delta[node]
+        up = self.ids["upperarm"]
+        delta[up] = swing.as_matrix() @ delta[up]
+        delta[fore] = move.as_matrix() @ delta[fore]
+        q, tr = self.transforms(delta, t)
+        if self.branch == self.wrist:
+            local = self.parent_world(q).inv() * move * parent * local
+        return q, tr, local, held, state
 
     def rest(self):
         out = {}
@@ -658,6 +705,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     limited = 0
     wrist_limited = 0
     fix_held = 0
+    previous_share = None
+    previous_time = 0.0
     last_wrist = None
     max_gap = 0.0
     for frame_ in frames:
@@ -676,6 +725,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             shoulder = shoulder * (1 - f) + shoulders[i + 1] * f
         if frame_["missing"] or not np.isfinite(p).all():
             history = BendHistory()
+            previous_share = None
             if gap == "hold":
                 item = last
             elif gap == "rest":
@@ -705,9 +755,10 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                     relative * WRIST_LIMIT / angle
                 )
                 wrist_limited += 1
+        pose = {} if wrist_fix is not None and rotation is not None else None
         q, tr, tip, was = plan.solve(
             target, direction, options.strength, anchor=anchor, pole=pole,
-            shoulder_wish=shoulder, history=history, time=t,
+            shoulder_wish=shoulder, history=history, time=t, pose=pose,
         )
         if rotation is not None:
             parent = plan.parent_world(q)  # once per frame: used by the hold and by the player's correction
@@ -723,7 +774,10 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 if pole is not None:
                     rotation = plan.first_person_wrist(rotation, q)
             if wrist_fix is not None:
-                rotation, held = wrist_fix.apply(rotation, parent)
+                q, tr, rotation, held, previous_share = plan.share_correction(
+                    wrist_fix, pose, rotation, parent, previous_share, max(0, t - previous_time),
+                )
+                previous_time = t
                 fix_held += held
             q_wrist = rotation.as_quat()
             if np.dot(q_wrist, wrist if last_wrist is None else last_wrist) < 0:
