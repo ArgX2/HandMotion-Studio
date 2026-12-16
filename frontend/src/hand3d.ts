@@ -225,6 +225,8 @@ export class Hand3D {
   /** 서버 결과가 아직 반영하지 못한 손목 보정: 새 결과가 올 때까지 화면이 보정 전 포즈로 돌아가지 않게 얹어 둔다. */
   private pending: { node: number; q: THREE.Quaternion } | null = null;
   /** 서버 결과가 아직 반영하지 못한 손목 위치 보정(월드 축, 미터): 결과가 올 때까지 손목을 그만큼 옮겨 보여 준다. */
+  /** 서버 결과가 아직 반영하지 못한 손가락 구부림: 관절마다 hinge 축 둘레로 더 돌려 보여 준다(관절 한계는 근사). */
+  private pendingFingers: { node: number; axis: THREE.Vector3; degrees: number; limits: [number, number] }[] = [];
   private pendingShift: { node: number; d: THREE.Vector3 } | null = null;
   private dragWorld = new THREE.Vector3();
   private gizmo: TransformControls | null = null;
@@ -774,9 +776,35 @@ export class Hand3D {
     }
     this.driven.clear();
     for (const { rotations, mapping, arm } of items) this.applyPose(rotations, mapping, arm);
+    this.applyPendingFingers();
     this.applyPendingShift();
     this.refreshGeometry();
     if (this.gizmo && !this.dragging) this.revealWrist(0.8);
+  }
+
+  setPendingFingers(turns: { node: number; axis: Vec3; degrees: number; limits: [number, number] }[]) {
+    this.pendingFingers = turns.map((t) => ({ node: t.node, axis: new THREE.Vector3(...t.axis).normalize(), degrees: t.degrees, limits: t.limits }));
+  }
+
+  /** fingerfix.py 와 같은 방식: 부모 기준 hinge 축으로 (현재 회전의 앞에) 돌리되, 휴식 자세 대비 굽힘이 관절 범위를 넘지 않게 한다. */
+  private applyPendingFingers() {
+    for (const t of this.pendingFingers) {
+      const o = this.objs.get(t.node);
+      const rest = this.rest.get(t.node);
+      if (!o || !rest) continue;
+      const dq = o.quaternion.clone().multiply(rest.clone().invert());
+      const w = Math.max(-1, Math.min(1, dq.w));
+      const angle = 2 * Math.acos(Math.abs(w));
+      const sin = Math.sqrt(Math.max(1 - w * w, 0));
+      const sign = w < 0 ? -1 : 1;
+      const now = sin > 1e-9 ? (angle * (new THREE.Vector3(dq.x, dq.y, dq.z).multiplyScalar(sign / sin).dot(t.axis)) * 180) / Math.PI : 0;
+      const lo = Math.min(t.limits[0], now);
+      const hi = Math.max(t.limits[1], now);
+      const extra = Math.min(Math.max(now + t.degrees, lo), hi) - now;
+      if (Math.abs(extra) < 1e-9) continue;
+      o.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(t.axis, (extra * Math.PI) / 180));
+      this.driven.add(t.node);
+    }
   }
 
   /** 아직 서버가 반영하지 못한 위치 보정만큼 손목(과 그 아래 손)을 옮긴다. 팔은 결과가 오면 따라온다. */

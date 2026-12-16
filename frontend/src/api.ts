@@ -216,6 +216,8 @@ export interface AxesResult {
   interpolated: number;
   /** 서버가 실제로 받아들인 요청 설정(손 보정 항목이 없으면 그 항목을 모르는 예전 서버). */
   settings?: Record<string, unknown>;
+  /** 손가락 관절마다의 hinge(부모 뼈 기준 축·몫·한계): 서버 결과를 기다리지 않고 구부림을 미리 보여 주는 데 쓴다. */
+  finger_hinges?: Record<string, FingerHinge>;
   mapping?: Record<string, number>;
   /** 양손 모드: 손별 결과(오른손/왼손). 검출되지 않은 손은 없다 */
   both?: boolean;
@@ -224,6 +226,12 @@ export interface AxesResult {
   composite?: { animation: number; insert: number; end: number; duration: number; tracks: CompositeTrack[] };
 }
 
+export interface FingerHinge {
+  finger: "thumb" | "index" | "middle" | "ring" | "pinky";
+  axis: [number, number, number];
+  share: number;
+  limits: [number, number];
+}
 export class ApiError extends Error {
   status: number;
   detail: unknown;

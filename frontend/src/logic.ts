@@ -718,3 +718,47 @@ export function projectSummary(s: { side?: unknown; both?: unknown; start?: unkn
   const range = typeof s.start === "number" && typeof s.end === "number" ? `${s.start}–${s.end}` : "구간 미지정";
   return `${hand} · ${range} · 팔 추적 ${s.arm?.enabled ? "켬" : "끔"}`;
 }
+
+/** 서버의 손가락 제한 경고("… 제한되었습니다: 검지 137개, 소지 123개 관절 회전")에서 손가락별 제한 횟수를 읽는다(마디×출력 표본 횟수). */
+export function parseFingerLimits(warnings: readonly string[] | undefined): FingerCurls {
+  const out: FingerCurls = {};
+  for (const w of warnings ?? []) {
+    if (!w.includes("손가락 관절 가동 범위")) continue;
+    for (const f of FINGER_NAMES) {
+      const m = new RegExp(`${FINGER_KO[f]} ([0-9]+)개`).exec(w);
+      if (m) out[f] = Number(m[1]);
+    }
+  }
+  return out;
+}
+
+export interface FingerTurn {
+  role: string;
+  axis: [number, number, number];
+  /** 이전 결과에 이미 들어 있는 값에서 더 돌려야 하는 각도(도): 손가락 값 차이 × 관절 몫. */
+  degrees: number;
+  limits: [number, number];
+}
+
+/**
+ * 손가락 구부림 미리보기: 화면의 결과에 이미 들어 있는 값(applied)과 지금 원하는 값(want)의 차이만큼만 각 관절을 더 돌린다.
+ * want/applied 는 손가락별 합계("전체" 포함). 차이가 없는 손가락은 건드리지 않는다.
+ */
+export function fingerPreviewTurns(
+  hinges: Record<string, { finger: Finger; axis: [number, number, number]; share: number; limits: [number, number] }> | undefined,
+  want: Record<Finger, number>,
+  applied: Record<Finger, number>,
+): FingerTurn[] {
+  const out: FingerTurn[] = [];
+  for (const [role, h] of Object.entries(hinges ?? {})) {
+    const d = (want[h.finger] ?? 0) - (applied[h.finger] ?? 0);
+    if (Math.abs(d) < 1e-9) continue;
+    out.push({ role, axis: h.axis, degrees: d * h.share, limits: h.limits });
+  }
+  return out;
+}
+
+/** 다섯 손가락의 합계(개별 + 전체). */
+export function fingerTotals(curls: FingerCurls | null | undefined, all: number): Record<Finger, number> {
+  return Object.fromEntries(FINGER_NAMES.map((f) => [f, effectiveCurl(curls, all, f)])) as Record<Finger, number>;
+}

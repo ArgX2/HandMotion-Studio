@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import type { ArmResult, AxesResult, Capabilities, ExportReport, FbxPreset, Fps, GapPolicy, Issue, JobInfo, RawFrame, RigInfo, Side, VideoMeta } from "./api";
-import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn, pendingTurn, turnEuler, type Quat4, type Vec3 } from "./hand3d";
+import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn, pendingTurn, type Quat4, type Vec3 } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
+import { HandPanel } from "./HandPanel";
 import type { Swaps } from "./logic";
 import {
   ARM_ESTIMATE_NOTE,
@@ -44,6 +45,9 @@ import {
   droppedByHand,
   poseNotice,
   migrateLegacyCorrections,
+  parseFingerLimits,
+  fingerPreviewTurns,
+  fingerTotals,
   projectSettings,
   projectSummary,
   reachCovered,
@@ -52,6 +56,7 @@ import {
   FINGER_NAMES,
   effectiveCurl,
   type FingerCurls,
+  type Finger,
   unsupportedCorrectionFields,
   ignoredCorrectionFields,
   type HandCorrections,
@@ -307,6 +312,7 @@ export function App() {
   const [reachNote, setReachNote] = useState<{ asked: Vec3; applied: Vec3 } | null>(null);
   /** 지금 화면의 계산 결과에 들어 있는 위치 보정(아직 못 따라온 만큼을 임시로 보여 주는 데 쓴다). */
   const [axesShift, setAxesShift] = useState<Vec3 | null>(null);
+  const [axesCurls, setAxesCurls] = useState<Record<Finger, number>>(() => fingerTotals({}, 0));
   /** 서버에 연결하지 못해 결과 계산이 실패했을 때 몇 번째 재시도인지. 서버를 다시 시작하는 동안 3D 결과(와 보정)가 사라진 채 남지 않게 한다. */
   const [axesRetry, setAxesRetry] = useState(0);
   const [fov, setFov] = useState(FOV_DEFAULT);
@@ -384,6 +390,7 @@ export function App() {
     setTrackError(null);
     setTrimWindow(null);
     setVideo(v);
+    if (window.innerWidth <= 1400) setShowInput(false); // 좁은 창에서는 가져온 뒤 입력 서랍을 닫아 3D 를 넓게 쓴다
     setRawAll(null);
     setJob(null);
     setAxes(null);
@@ -788,6 +795,7 @@ export function App() {
         setAxes(a);
         setAxesOffset((body.wrist_offset as Quat4 | undefined) ?? null);
         setAxesShift((body.wrist_shift as Vec3 | undefined) ?? null);
+        setAxesCurls(fingerTotals(body.finger_curls, body.finger_curl ?? 0));
         setAxesError(null);
         setAxesPending(false);
       } catch (e) {
@@ -891,9 +899,26 @@ export function App() {
     : "이동하려면 팔 추적을 켜세요(아래 버튼, 또는 편집 패널 ‘팔·어깨 구조’).";
   const posWhy: string | null = rotWhy ?? (armOn ? null : translateWhy);
   /** 서버가 알려 준 제한 경고(손목 가동 범위·손가락 이름·팔 도달 범위)를 그대로 보여 준다. */
-  const limitNotes = (shown?.warnings ?? []).filter((w) => /가동 범위|도달 범위|손가락 관절/.test(w));
   const [touched, setTouched] = useState(false);
   const [lastEdit, setLastEdit] = useState<string | null>(null);
+  const fingerLimits = parseFingerLimits(shown?.warnings);
+  const wristLimit = (shown?.warnings ?? []).find((w) => w.includes("손목 가동 범위")) ?? null;
+  const reachLimit = wantShift && armOn ? (shown?.warnings ?? []).find((w) => w.includes("도달 범위")) ?? null : null;
+  const [rightTab, setRightTab] = useState<"correction" | "settings">("settings");
+  const tabAutoDone = useRef(false);
+  // 분석 결과가 처음 나오면 보정 탭을 앞에 보여 준다(그 뒤에는 사용자가 고른 탭을 유지한다).
+  useEffect(() => { if (shown && !tabAutoDone.current) { tabAutoDone.current = true; setRightTab("correction"); } }, [shown]);
+  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
+  // 요청 상태: 값을 바꾼 뒤 결과가 올 때까지의 시각(패널에 "계산 중 · N초 경과"를 보인다).
+  const busyCorrection = (axesPending || shiftPreview !== undefined) && (touched || correctionCount > 0);
+  const [pendingSince, setPendingSince] = useState<number | null>(null);
+  useEffect(() => { setPendingSince((prev) => (busyCorrection ? prev ?? Date.now() : null)); }, [busyCorrection]);
+  // 손가락 구부림 미리보기: 화면의 결과(axes)에 들어 있는 값과 지금 원하는 값의 차이만큼 관절을 먼저 돌린다.
+  const fingerTurns = (shown && shown === axes && !corrWhy)
+    ? fingerPreviewTurns(axes?.finger_hinges, fingerTotals(s.fingerCurls, s.fingerCurl ?? 0), axesCurls)
+        .flatMap((t) => (effMapping[t.role] != null ? [{ node: effMapping[t.role], axis: t.axis, degrees: t.degrees, limits: t.limits }] : []))
+    : [];
+  const fingerTurnKey = fingerTurns.map((t) => `${t.node}:${t.degrees.toFixed(3)}`).join();
   useEffect(() => { if (!axesPending && shiftPreview === undefined) setTouched(false); }, [axesPending, shiftPreview]);
   // 이동 핸들을 켜는 순간 서버가 이 클립의 팔 계산 준비(손 자세 계산·기준 계산)를 미리 해 두게 한다. 첫 이동의 대기가 그만큼 줄어든다.
   const prewarmed = useRef("");
@@ -934,12 +959,13 @@ export function App() {
     void rigReady.current.then(() => {
       viewer.current?.setPendingWristTurn(effMapping.wrist ?? null, pendingRot);
       viewer.current?.setPendingWristShift(effMapping.wrist ?? null, pendingMove);
+      viewer.current?.setPendingFingers(fingerTurns);
       if (comp) viewer.current?.setComposite(comp.animation, compTime, comp.tracks);
       else if (poseInfo.has) viewer.current?.setPoses(poseList);
       else viewer.current?.resetPose();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, pendingMoveKey, effMapping.wrist]);
+  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, pendingMoveKey, fingerTurnKey, effMapping.wrist]);
 
   // ---------- 재생 ----------
   useEffect(() => {
@@ -1453,171 +1479,48 @@ export function App() {
             <strong>게임용 내보내기</strong>
             <span className="muted" data-testid="export-readiness" role="status">{ueExportHint}</span>
           </div>
-          <a href="#hand-correction" className="jump" data-testid="jump-correction" onClick={(e) => { e.preventDefault(); document.getElementById("hand-correction")?.scrollIntoView({ block: "start" }); }}>손 보정으로 이동</a>
+          <a href="#hand-correction" className="jump" data-testid="jump-correction" onClick={(e) => { e.preventDefault(); setShowInspector(true); setRightTab("correction"); document.getElementById("hand-correction")?.scrollIntoView({ block: "start" }); }}>손 보정</a>
           <button onClick={showOutput}>출력 설정</button>
           <button className="primary" onClick={() => exportMotion("fbx", "ue5")} disabled={!caps || fbxBlocked || !!busy || glbBlockers.length > 0}>UE5 FBX 저장</button>
         </div>
-        <div className="toolbar">
-          <button type="button" aria-pressed={only3d} className={only3d ? "on" : ""} onClick={() => setOnly3d((value) => !value)}>{only3d ? "영상과 3D 나란히" : "3D 크게 보기"}</button>
-          <label><input type="checkbox" checked={layers.video} disabled={only3d} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
-          <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
-          <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
-          {!!meshInfo?.meshes && <label>메시 투명도 {Math.round((1 - layers.meshOpacity) * 100)}%
-            <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} />
-          </label>}
-          <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
-          <span className="sep" />
+        <div className="toolbar view-bar">
+          <button type="button" aria-pressed={only3d} className={only3d ? "on" : ""} title="원본 영상 창을 접고 3D 를 넓게 봅니다" onClick={() => setOnly3d((value) => !value)}>{only3d ? "영상 창 보기" : "영상 창 접기"}</button>
           <div className="seg">
             <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
             <button className={fixedCam ? "on" : ""} title="눈 높이에서 몸 정면을 봅니다. 이미 머리 시점이면 시점을 처음으로 되돌립니다. 마우스를 쓰면 자유 카메라로 바뀝니다." onClick={() => { setFixedCam(true); viewer.current?.setCameraMode(true, true); }}>머리 시점</button>
           </div>
-          <label title="머리 시점의 수평 시야각(화면 가로 기준)">시야각 {fov}°
-            <input type="range" min={FOV_MIN} max={FOV_MAX} step={1} value={fov} onChange={(e) => setFov(+e.target.value)} />
-          </label>
-          <span className="sep" />
           <div className="seg" title="3D 카메라 범위">
             <button className={focus === "all" ? "on" : ""} onClick={() => setFocus("all")}>양손·양팔 전체</button>
             <button className={focus === "hand" ? "on" : ""} onClick={() => setFocus("hand")}>추적 손 확대</button>
             <button onClick={() => viewer.current?.fitView()} title="카메라를 모델 크기에 맞춰 되돌립니다">모델에 맞춤</button>
           </div>
-          <span className="sep" />
           <div className="seg" title="같은 시점에서 비교">
             <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정본</button>
             <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!ready}>원본(무보정)</button>
           </div>
-        </div>
-        <section className="hand-correction" id="hand-correction" data-testid="hand-correction" aria-label="손 보정">
-          <div className="toolbar hc-head">
-            <b>손 보정</b>
-            <span className="muted" data-testid="correction-target" title="보정은 선택한 한 손에, 영상의 전체 구간에 같은 값으로 더해집니다">
-              대상: {s.both ? "양손(보정 없음)" : s.side === "Right" ? "오른손" : "왼손"} · 선택 구간 전체
-            </span>
-            {staleServer.length > 0 && (
-              <span className="warn" role="alert" data-testid="stale-server" title={`서버가 모르는 항목: ${staleServer.join(", ")}`}>
-                ⚠ 서버 버전 불일치 · 손 보정 잠김. 서버는 코드를 자동으로 다시 불러오지 않습니다: 서버를 완전히 종료하고 start.cmd 를 다시 실행하세요.
-                <button type="button" className="mini" onClick={() => { schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}>다시 확인</button>
-              </span>
-            )}
-            {compare === "raw" && (
-              <span className="warn" role="status" data-testid="raw-readonly">원본(무보정) 보기 중에는 편집할 수 없습니다. <button type="button" className="mini" onClick={() => setCompare("corrected")}>보정본에서 편집</button></span>
-            )}
-            <span className="sep" />
-            <button type="button" disabled={!canUndo} onClick={() => { undo(); setLastEdit(null); }} title="Ctrl+Z">{lastEdit ? `${lastEdit} 취소` : "실행 취소"}</button>
-            <button type="button" disabled={!canRedo} onClick={redo} title="Shift+Ctrl+Z">다시 실행</button>
-            {(!!s.wristOffset || !!s.wristShift || !!s.fingerCurl || hasCurls) && (
-              <button type="button" title="이 영상에 저장된 손목 회전·위치·손가락 보정을 모두 지웁니다(실행 취소로 되돌릴 수 있습니다). 팔·필터 같은 편집 설정은 그대로입니다." onClick={() => { commitShift(null); update({ wristOffset: null, fingerCurl: 0, fingerCurls: {} }); setLastEdit("보정 삭제"); }}>이 영상의 보정 모두 삭제</button>
-            )}
-            {(axesPending || shiftPreview !== undefined) && (touched || !!s.wristOffset || !!wantShift || !!s.fingerCurl || hasCurls) && <span className="muted" role="status" data-testid="correction-pending">보정 반영 중…</span>}
-            {storeOk
-              ? <span className="muted" title="이 브라우저에 영상별로 저장되어 다시 열어도 그대로 반영됩니다">이 브라우저에 영상별로 저장</span>
-              : <span className="warn" role="status" title="브라우저가 저장을 거부했습니다(저장 공간 부족·시크릿 모드 등)">⚠ 이번 세션에서만 유지됩니다. 프로젝트 저장을 권장합니다</span>}
-          </div>
-          <div className="hc-groups">
-            <fieldset className="hc-group" aria-describedby="why-handles">
-              <legend>3D 조작 핸들</legend>
-              <div className="hc-row">
-              <label title="3D 화면의 손목에 조작 핸들을 표시합니다. 돌리거나 옮긴 만큼이 추적된 모션 위에 클립 전체 보정으로 더해집니다. 회전은 사람 손목이 꺾일 수 있는 범위까지만 적용됩니다.">
-                <input type="checkbox" checked={gizmoOn} disabled={!!rotWhy} onChange={(e) => setGizmoOn(e.target.checked)} /> 3D 조작 핸들 표시
-              </label>
-              <div className="seg" role="group" aria-label="핸들 종류">
-                <button type="button" aria-pressed={gizmoOn && gizmoModeNow === "rotate"} className={gizmoOn && gizmoModeNow === "rotate" ? "on" : ""} disabled={!!rotWhy} onClick={() => { setGizmoMode("rotate"); setGizmoOn(true); }}>회전</button>
-                <button type="button" aria-pressed={gizmoOn && gizmoModeNow === "translate"} className={gizmoOn && gizmoModeNow === "translate" ? "on" : ""} disabled={!!posWhy} title={posWhy ?? "손목 위치를 옮깁니다(팔이 따라옵니다)"} onClick={() => { setGizmoMode("translate"); setGizmoOn(true); }}>이동</button>
-              </div>
-              <span className="muted why" id="why-handles" data-testid="translate-why">
-                {rotWhy ? `핸들: ${rotWhy}` : posWhy ? `이동 핸들: ${posWhy}` : ""}
-                {!rotWhy && posWhy && !armOn && !s.composite && armCapable && !staleServer.length && (
-                  <> <button type="button" className="mini" onClick={() => update({ arm: { ...s.arm, enabled: true } })}>팔 추적 켜기</button></>
-                )}
-              </span>
-              </div>
-            </fieldset>
-            <fieldset className="hc-group" aria-describedby="why-rot">
-              <legend data-testid="wrist-offset" title="월드 축 기준 X·Y·Z 회전(도). 숫자를 입력하고 Enter를 누르면 적용됩니다.">손목 회전(°)</legend>
-              <div className="hc-row">
-              {(["X", "Y", "Z"] as const).map((axis, i) => {
-                const euler = turnEuler(s.wristOffset);
-                const commit = (el: HTMLInputElement) => {
-                  const v = el.valueAsNumber;
-                  if (!Number.isFinite(v)) { el.value = euler[i].toFixed(1); return; }
-                  const next: [number, number, number] = [...euler];
-                  next[i] = Math.max(-180, Math.min(180, v));
-                  setTouched(true); setLastEdit("손목 회전");
-                  update({ wristOffset: eulerTurn(next) });
-                };
-                return (
-                  <label key={axis} className="axis-input">{axis}
-                    <input type="number" step={1} min={-180} max={180} disabled={!!rotWhy} key={euler.map((v) => v.toFixed(1)).join()} defaultValue={euler[i].toFixed(1)} aria-label={`손목 보정 ${axis}축 각도(도)`}
-                      style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />°
-                  </label>
-                );
-              })}
-              {!!s.wristOffset && <button type="button" className="mini" onClick={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}>회전 초기화</button>}
-              <span className="muted why" id="why-rot">{rotWhy ?? ""}</span>
-              </div>
-            </fieldset>
-            <fieldset className="hc-group" aria-describedby="why-pos">
-              <legend data-testid="wrist-shift" title="월드 축 기준 손목 위치 이동(cm, ±100). 팔 IK 의 손목 목표에 더해지며 팔이 닿는 범위까지만 따라갑니다. 숫자를 입력하고 Enter를 누르면 적용됩니다.">손목 위치(cm)</legend>
-              <div className="hc-row">
-              {(["X", "Y", "Z"] as const).map((axis, i) => {
-                const cm = (wantShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
-                const commit = (el: HTMLInputElement) => {
-                  const v = el.valueAsNumber;
-                  if (!Number.isFinite(v)) { el.value = cm[i].toFixed(1); return; }
-                  const next: Vec3 = [cm[0] / 100, cm[1] / 100, cm[2] / 100];
-                  next[i] = Math.max(-100, Math.min(100, v)) / 100; // ±1m: 서버 한계와 같다(clampShift)
-                  setTouched(true); setLastEdit("손목 이동");
-                  commitShift(next.every((x) => x === 0) ? null : next);
-                };
-                return (
-                  <label key={axis} className="axis-input">{axis}
-                    <input type="number" step={0.5} min={-100} max={100} disabled={!!posWhy} key={cm.map((v) => v.toFixed(1)).join()} defaultValue={cm[i].toFixed(1)} aria-label={`손목 위치 ${axis}축 이동(cm)`}
-                      style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />
-                  </label>
-                );
-              })}
-              {!!(s.wristShift || shiftPreview) && <button type="button" className="mini" onClick={() => { setLastEdit("손목 이동"); commitShift(null); }}>위치 초기화</button>}
-              <span className="muted why" id="why-pos">{posWhy ?? ""}</span>
-              {reachNote && (
-                <span className="warn" role="status" data-testid="reach-note" title={`요청한 값(cm): ${reachNote.asked.map((v) => (v * 100).toFixed(1)).join(", ")} → 적용된 값(cm): ${reachNote.applied.map((v) => (v * 100).toFixed(1)).join(", ")}`}>
-                  ⚠ 팔이 닿는 한계라 {reachNote.applied.map((v, i) => (Math.abs(v - reachNote.asked[i]) > 0.0005 ? `${"XYZ"[i]} ${(v * 100).toFixed(1)}cm(요청 ${(reachNote.asked[i] * 100).toFixed(1)}cm)` : null)).filter(Boolean).join(", ")}에서 멈췄습니다
-                </span>
-              )}
-              </div>
-            </fieldset>
-          </div>
-          {limitNotes.length > 0 && (
-            <ul className="hc-limits" data-testid="limit-notes" aria-label="보정이 제한된 부분">
-              {limitNotes.map((w) => <li key={w} className="warn">⚠ {w}</li>)}
-            </ul>
-          )}
-        </section>
-        <div className="toolbar finger-correction" data-testid="finger-correction" role="group" aria-label="손가락 보정" aria-describedby="why-finger">
-          <b>손가락 보정</b>
-          {FINGER_NAMES.map((f) => {
-            const own = s.fingerCurls?.[f] ?? 0;
-            const total = effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f);
-            const sign = (v: number) => (v > 0 ? "+" : "") + v;
-            return (
-              <label key={f} className={own || s.fingerCurl ? "finger on" : "finger"} data-finger={f}
-                title={`${FINGER_KO[f]}의 모든 관절을 함께 구부립니다(+) 또는 폅니다(−). 관절마다 사람 손가락이 구부러질 수 있는 범위까지만 적용됩니다.${s.fingerCurl ? ` "전체" ${sign(s.fingerCurl)}°가 더해져 실제로는 ${sign(total)}°입니다.` : ""}`}>
-                <span className="finger-name">{FINGER_KO[f]} <b>{sign(own)}°</b>{!!s.fingerCurl && own !== total && <span className="muted"> (적용 {sign(total)}°)</span>}</span>
-                <input type="range" min={-90} max={90} step={1} value={own} disabled={!!fingerWhy} aria-label={`${FINGER_KO[f]} 구부림 보정(도)`}
-                  onChange={(e) => { const v = +e.target.value; const next = { ...s.fingerCurls }; if (v) next[f] = v; else delete next[f]; setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurls: next }, "curl-" + f); }} />
-                {own !== 0 && <button type="button" className="mini" aria-label={`${FINGER_KO[f]} 보정 초기화`} title={`${FINGER_KO[f]} 보정을 0으로`} onClick={() => { const next = { ...s.fingerCurls }; delete next[f]; setLastEdit("손가락 보정"); update({ fingerCurls: next }); }}>×</button>}
-              </label>
-            );
-          })}
-          <span className="sep" />
-          <label className={s.fingerCurl ? "finger on all" : "finger all"} title="다섯 손가락 모두에 같은 값을 더합니다. 손가락별 값은 그대로 두고 그 위에 더해지므로, 0으로 돌리면 손가락별 값만 남습니다.">
-            <span className="finger-name">전체 <b>{s.fingerCurl > 0 ? "+" : ""}{s.fingerCurl}°</b></span>
-            <input type="range" min={-90} max={90} step={1} value={s.fingerCurl ?? 0} disabled={!!fingerWhy} aria-label="손가락 전체 구부림 보정(도)" onChange={(e) => { setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurl: +e.target.value }, "curl"); }} />
-            {!!s.fingerCurl && <button type="button" className="mini" aria-label="전체 보정 초기화" onClick={() => update({ fingerCurl: 0 })}>×</button>}
+          <details className="viewopts">
+            <summary>보기 옵션</summary>
+            <div className="viewopts-body">
+              <label><input type="checkbox" checked={layers.video} disabled={only3d} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
+              <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
+              <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
+              {!!meshInfo?.meshes && <label>메시 투명도 {Math.round((1 - layers.meshOpacity) * 100)}%
+            <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} />
+          </label>}
+              <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
+              <label title="머리 시점의 수평 시야각(화면 가로 기준)">시야각 {fov}°
+            <input type="range" min={FOV_MIN} max={FOV_MAX} step={1} value={fov} onChange={(e) => setFov(+e.target.value)} />
           </label>
-          {(hasCurls || !!s.fingerCurl) && <button type="button" onClick={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {} }); }}>손가락 모두 초기화</button>}
-          {(hasCurls || !!s.fingerCurl) && <span className="muted" data-testid="finger-summary">{[...FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).map((f) => FINGER_KO[f])].join("·")} 보정 중</span>}
-          <span className="muted why" id="why-finger">{fingerWhy ?? ""}</span>
+            </div>
+          </details>
         </div>
         <div className={only3d ? "stage only-3d" : "stage"}>
+          <div className="pane three-pane">
+            <div ref={host3d} className="host3d" />
+            {meshHint && <span className="badge bad low">{meshHint}</span>}
+            {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
+            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : poseInfo.has ? "준비 자세" : "분석 후 3D 결과가 표시됩니다"}</span>}
+          </div>
           <div className="pane video-pane">
             {video ? (
               <div className="vwrap" style={{ aspectRatio: `${video.width}/${video.height}` }}>
@@ -1628,12 +1531,6 @@ export function App() {
               <div className="empty">원본 영상이 여기에 표시됩니다</div>
             )}
             {previewUnavailable && <span className="badge info">이 브라우저에서 원본 영상을 재생할 수 없습니다. 3D 재생과 출력은 계속 사용할 수 있습니다.</span>}
-          </div>
-          <div className="pane three-pane">
-            <div ref={host3d} className="host3d" />
-            {meshHint && <span className="badge bad low">{meshHint}</span>}
-            {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
-            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : poseInfo.has ? "준비 자세" : "분석 후 3D 결과가 표시됩니다"}</span>}
           </div>
         </div>
         <div className="transport">
@@ -1656,20 +1553,19 @@ export function App() {
           <button onClick={() => update({ start: frame, end: Math.max(frame, s.end) })} disabled={!video}>시작 지정 (I)</button>
           <button onClick={() => update({ end: frame, start: Math.min(frame, s.start) })} disabled={!video}>끝 지정 (O)</button>
         </div>
-        <div className="tlwrap">
+        <div className="tlwrap" title="Space 재생 · ← / → 한 프레임 · Shift + ← / → 열 프레임 · I / O 구간 지정 · L 반복">
           {video ? (
             <Timeline count={video.times.length} start={s.start} end={s.end} frame={frame} status={status} statusStart={s.start} view={trimWindow} onSeek={seek} onRange={(a, b) => update({ start: a, end: b }, "drag")} />
           ) : (
             <div className="empty small">타임라인</div>
           )}
-          {video && <p className="shortcut-guide muted">Space 재생 · ← / → 한 프레임 · Shift + ← / → 열 프레임 · I / O 구간 지정 · L 반복</p>}
-          {stats && (
-            <span className="summary" data-testid="summary" aria-label="선택 구간 검출 요약">
-              검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
-              {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
-            </span>
-          )}
           <div className="legend">
+            {stats && (
+              <span className="summary" data-testid="summary" aria-label="선택 구간 검출 요약">
+                검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
+                {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
+              </span>
+            )}
             {[
               ["#2fb59b", "검출", "영상에서 손이 검출된 프레임"],
               ["#e0b43c", "보간", "잠깐 안 보인 구간을 앞뒤 검출로 이어 계산"],
@@ -1688,6 +1584,36 @@ export function App() {
       </main>
 
       <aside className="right" id="inspector-panel" aria-label="편집 및 출력" hidden={!showInspector}>
+        <div className="tabs" role="tablist" aria-label="편집 패널">
+          <button type="button" role="tab" id="tab-correction" aria-selected={rightTab === "correction"} aria-controls="panel-correction" tabIndex={rightTab === "correction" ? 0 : -1} className={rightTab === "correction" ? "on" : ""}
+            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { setRightTab("settings"); document.getElementById("tab-settings")?.focus(); } }}>
+            손 보정{correctionCount > 0 && <span className="count" aria-label={`보정 중인 항목 ${correctionCount}개`}>{correctionCount}</span>}
+          </button>
+          <button type="button" role="tab" id="tab-settings" aria-selected={rightTab === "settings"} aria-controls="panel-settings" tabIndex={rightTab === "settings" ? 0 : -1} className={rightTab === "settings" ? "on" : ""}
+            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { setRightTab("correction"); document.getElementById("tab-correction")?.focus(); } }}>
+            분석 · 설정
+          </button>
+        </div>
+        <div role="tabpanel" id="panel-correction" aria-labelledby="tab-correction" hidden={rightTab !== "correction"}>
+          <HandPanel
+            wristOffset={s.wristOffset ?? null} wantShift={wantShift} fingerCurl={s.fingerCurl ?? 0} fingerCurls={s.fingerCurls ?? {}} side={s.side} both={s.both}
+            gizmoOn={gizmoOn} gizmoMode={gizmoModeNow} setGizmoOn={setGizmoOn} setGizmoMode={setGizmoMode}
+            rotWhy={rotWhy} posWhy={posWhy} fingerWhy={fingerWhy} canEnableArm={!armOn && armCapable && !s.composite && !staleServer.length} enableArm={() => update({ arm: { ...s.arm, enabled: true } })}
+            staleServer={staleServer} recheckServer={() => { schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
+            readOnlyRaw={compare === "raw"} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
+            fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError}
+            lastEdit={lastEdit} canUndo={canUndo} canRedo={canRedo} undo={() => { undo(); setLastEdit(null); }} redo={redo}
+            onRotate={(euler) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: eulerTurn(euler) }); }}
+            onShift={(next) => { setTouched(true); setLastEdit("손목 이동"); commitShift(next); }}
+            onFinger={(f, v, coalesce) => { const next = { ...s.fingerCurls }; if (v) next[f] = v; else delete next[f]; setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurls: next }, coalesce ? "curl-" + f : ""); }}
+            onAllFingers={(v, coalesce) => { setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurl: v }, coalesce ? "curl" : ""); }}
+            resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
+            resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
+            resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {} }); }}
+            resetAll={() => { commitShift(null); update({ wristOffset: null, fingerCurl: 0, fingerCurls: {} }); setLastEdit("보정 삭제"); }}
+          />
+        </div>
+        <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>
         <section>
           <h3>분석 결과 · 신뢰도</h3>
           {stats ? (
@@ -1994,6 +1920,7 @@ export function App() {
           )}
           <p className="muted">저장 위치: 브라우저 다운로드 폴더(같은 이름은 브라우저가 번호를 붙임). 원본 영상과 모델은 수정하지 않습니다.</p>
         </section>
+        </div>
       </aside>
     </div>
   );

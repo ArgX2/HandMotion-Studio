@@ -123,6 +123,25 @@ def build(r, m, side, degrees):
     return fix if fix.joints else None
 
 
+def hinges(r, m, side):
+    """Hinge of every finger joint, for clients that preview a curl before the server answers.
+
+    {role: {"finger", "axis" (in the parent bone's frame: premultiply the local rotation by a turn
+    about it), "share" (part of the finger's value this joint takes), "limits" ([low, high] degrees
+    of flexion from the rig's rest pose)}}. Independent of the curl values.
+    """
+    fix = FingerFix(r, m, side, {f: 1.0 for f in FINGERS})
+    return {
+        role: {
+            "finger": finger,
+            "axis": [float(v) for v in axis],
+            "share": float(share),
+            "limits": [float(limits[0]), float(limits[1])],
+        }
+        for role, (_, axis, share, limits, finger) in fix.joints.items()
+    }
+
+
 def describe(held):
     """held: finger -> number of joint rotations whose correction hit a limit."""
     held = {f: n for f, n in held.items() if n}
