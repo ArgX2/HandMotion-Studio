@@ -45,6 +45,9 @@ import {
   poseNotice,
   parseWristOffsets,
   parseHandCorrections,
+  mergeHandCorrections,
+  unsupportedCorrectionFields,
+  ignoredCorrectionFields,
   type HandCorrections,
   DEFAULT_GAP_LIMIT_MS,
 } from "./logic";
@@ -269,6 +272,10 @@ export function App() {
   const [gizmoMode, setGizmoMode] = useState<"rotate" | "translate">("rotate");
   /** 지금 화면에 보이는 계산 결과(axes)에 들어 있는 손목 보정. 아직 못 따라온 만큼을 화면에 임시로 얹는 데 쓴다. */
   const [axesOffset, setAxesOffset] = useState<Quat4 | null>(null);
+  /** 실행 중인 서버가 모르는 손 보정 항목(예전 코드로 떠 있는 서버 프로세스). 있으면 보정은 화면에서 잠깐 보이다가 되돌아간다. */
+  const [staleServer, setStaleServer] = useState<string[]>([]);
+  /** 서버에 연결하지 못해 결과 계산이 실패했을 때 몇 번째 재시도인지. 서버를 다시 시작하는 동안 3D 결과(와 보정)가 사라진 채 남지 않게 한다. */
+  const [axesRetry, setAxesRetry] = useState(0);
   const [fov, setFov] = useState(FOV_DEFAULT);
   const [only3d, setOnly3d] = useState(false);
   const [showInput, setShowInput] = useState(true);
@@ -487,6 +494,11 @@ export function App() {
     api.listProjects().then(setProjects).catch(() => undefined);
     api.getCapabilities().then(setCaps).catch(() => undefined);
     api.getBuild().then(setBuild).catch(() => undefined);
+    // 서버를 다시 시작했는지 확인하려고 창으로 돌아올 때마다 한 번 더 본다.
+    const check = () => void api.getOpenApi().then((doc) => doc && setStaleServer(unsupportedCorrectionFields(doc)));
+    check();
+    window.addEventListener("focus", check);
+    return () => window.removeEventListener("focus", check);
   }, [adoptRig]);
 
   const openRig = async (file: File) => {
@@ -668,11 +680,14 @@ export function App() {
     }
     setAxesPending(true);
     let live = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const id = setTimeout(async () => {
       try {
         const body = clipBody(s.smoothing, s.gap)!;
         const a = await api.computeAxes(body);
         if (!live) return;
+        const ignored = ignoredCorrectionFields(body as unknown as Record<string, unknown>, a.settings);
+        if (ignored.length) setStaleServer((prev) => [...new Set([...prev, ...ignored])]);
         setAxes(a);
         setAxesOffset((body.wrist_offset as Quat4 | undefined) ?? null);
         setAxesError(null);
@@ -684,14 +699,17 @@ export function App() {
           setAxes(null);
           setAxesError(errText(e));
           setAxesPending(false);
+          // 연결 자체가 안 될 때(서버 재시작 중)는 서버가 돌아오는 대로 같은 설정으로 다시 계산한다.
+          if (e instanceof api.ApiError && e.status === 0) retry = setTimeout(() => setAxesRetry((n) => n + 1), 2000);
         }
       }
     }, 300);
     return () => {
       live = false;
       clearTimeout(id);
+      clearTimeout(retry);
     };
-  }, [ready, clipBody, s.smoothing, s.gap, s.outliers, s.denoise, s.gapLimit]);
+  }, [ready, clipBody, s.smoothing, s.gap, s.outliers, s.denoise, s.gapLimit, axesRetry]);
 
   const shown = compare === "raw" && rawAxes ? rawAxes : axes;
   useEffect(() => {
@@ -744,10 +762,12 @@ export function App() {
   const comp = compare === "corrected" && !s.both ? axes?.composite : undefined;
   const compTime = comp && shown ? comp.insert + (shown.frames[axesIndex]?.time ?? 0) : 0;
   // 손목 회전 기즈모: 추적 결과가 있고 손목이 출력에 포함될 때만, 기존 애니메이션 합성 중에는 쓰지 않는다.
-  const gizmoWrist = gizmoOn && !!shown && !comp && selected.includes("wrist") && !s.both ? (effMapping.wrist ?? null) : null;
+  const gizmoWrist = gizmoOn && !!shown && !comp && selected.includes("wrist") && !s.both && !staleServer.length ? (effMapping.wrist ?? null) : null;
+  // 팔 추적이 꺼지면 이동 기즈모는 쓸 수 없으므로(버튼도 비활성) 회전으로 돌아간다. 이동 모드가 남아 있으면 옮겨도 아무 일도 일어나지 않는다.
+  const gizmoModeNow = gizmoMode === "translate" && !armOn ? "rotate" : gizmoMode;
   useEffect(() => {
-    void rigReady.current.then(() => viewer.current?.setWristGizmo(gizmoWrist, gizmoMode));
-  }, [gizmoWrist, gizmoMode, rig]);
+    void rigReady.current.then(() => viewer.current?.setWristGizmo(gizmoWrist, gizmoModeNow));
+  }, [gizmoWrist, gizmoModeNow, rig]);
   // 서버 계산이 끝나기 전에도 방금 돌린 손목 보정이 화면에서 되돌아가지 않게, 결과에 아직 없는 만큼을 얹어 둔다.
   const pendingRot = shown && shown === axes ? pendingTurn(s.wristOffset ?? null, axesOffset) : null;
   const pendingKey = pendingRot ? pendingRot.map((v) => v.toFixed(6)).join() : "";
@@ -991,7 +1011,8 @@ export function App() {
     busyGuard("프로젝트 불러오는 중…", async () => {
       const p = (await api.loadProject(pid!)) as ReturnType<typeof projectState>;
       const v = await api.getVideo(p.video!);
-      adoptVideo(v, { ...DEFAULTS, ...p.settings });
+      // 보정 없이(또는 보정 기능 이전에) 저장한 프로젝트가 이 브라우저에 기억해 둔 영상별 보정을 지우지 않게 한다.
+      adoptVideo(v, { ...DEFAULTS, ...p.settings, ...mergeHandCorrections(p.settings, loadHandCorrections()[v.id]) });
       const r = await api.getRig(p.rig ?? "standard");
       const m = p.mapping ?? r.mapping;
       setMode(p.mode ?? "standard");
@@ -1059,7 +1080,7 @@ export function App() {
         <button onClick={undo} disabled={!canUndo}>실행 취소</button>
         <button onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
-          onClick={() => video && reset({ ...DEFAULTS, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) })}
+          onClick={() => video && reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) })}
           disabled={!video}
         >
           설정 초기화
@@ -1290,12 +1311,17 @@ export function App() {
         </div>
         <div className="toolbar" data-testid="hand-correction">
           <b>손 보정</b>
+          {staleServer.length > 0 && (
+            <span className="warn" role="alert" data-testid="stale-server" title={`서버가 모르는 항목: ${staleServer.join(", ")}`}>
+              ⚠ 실행 중인 서버가 손 보정을 지원하지 않는 예전 코드입니다(서버는 코드를 자동으로 다시 불러오지 않습니다). 서버를 완전히 종료하고 start.cmd 를 다시 실행하세요. 그전에는 보정이 잠깐 보였다가 되돌아갑니다.
+            </span>
+          )}
           <label title="3D 화면의 손목에 기즈모를 표시합니다. 돌리거나 옮긴 만큼이 추적된 모션 위에 클립 전체 보정으로 더해집니다. 회전은 사람 손목이 꺾일 수 있는 범위까지만 적용됩니다.">
-            <input type="checkbox" checked={gizmoOn} disabled={!shown || !!comp || s.both || !selected.includes("wrist")} onChange={(e) => setGizmoOn(e.target.checked)} /> 기즈모
+            <input type="checkbox" checked={gizmoOn} disabled={!shown || !!comp || s.both || !selected.includes("wrist") || !!staleServer.length} onChange={(e) => setGizmoOn(e.target.checked)} /> 기즈모
           </label>
           <div className="seg" title="기즈모 종류">
-            <button type="button" className={gizmoMode === "rotate" ? "on" : ""} onClick={() => setGizmoMode("rotate")}>회전</button>
-            <button type="button" className={gizmoMode === "translate" ? "on" : ""} disabled={!armOn} title={armOn ? "손목 위치를 옮깁니다(팔이 따라옵니다)" : "위치 보정은 팔 추적을 켜야 반영됩니다"} onClick={() => setGizmoMode("translate")}>이동</button>
+            <button type="button" className={gizmoModeNow === "rotate" ? "on" : ""} onClick={() => setGizmoMode("rotate")}>회전</button>
+            <button type="button" className={gizmoModeNow === "translate" ? "on" : ""} disabled={!armOn || !!staleServer.length} title={armOn ? "손목 위치를 옮깁니다(팔이 따라옵니다)" : "위치 보정은 팔 추적을 켜야 반영됩니다"} onClick={() => setGizmoMode("translate")}>이동</button>
           </div>
           <span className="sep" />
           <span className="muted" data-testid="wrist-offset" title="월드 축 기준 X·Y·Z 회전(도). 숫자를 입력하고 Enter를 누르면 적용됩니다.">손목 회전</span>
@@ -1310,7 +1336,7 @@ export function App() {
             };
             return (
               <label key={axis} className="axis-input">{axis}
-                <input type="number" step={1} min={-180} max={180} key={euler.map((v) => v.toFixed(1)).join()} defaultValue={euler[i].toFixed(1)} aria-label={`손목 보정 ${axis}축 각도(도)`}
+                <input type="number" step={1} min={-180} max={180} disabled={!!staleServer.length} key={euler.map((v) => v.toFixed(1)).join()} defaultValue={euler[i].toFixed(1)} aria-label={`손목 보정 ${axis}축 각도(도)`}
                   style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />°
               </label>
             );
@@ -1328,14 +1354,14 @@ export function App() {
             };
             return (
               <label key={axis} className="axis-input">{axis}
-                <input type="number" step={0.5} min={-100} max={100} disabled={!armOn} key={cm.map((v) => v.toFixed(1)).join()} defaultValue={cm[i].toFixed(1)} aria-label={`손목 위치 ${axis}축 이동(cm)`}
+                <input type="number" step={0.5} min={-100} max={100} disabled={!armOn || !!staleServer.length} key={cm.map((v) => v.toFixed(1)).join()} defaultValue={cm[i].toFixed(1)} aria-label={`손목 위치 ${axis}축 이동(cm)`}
                   style={{ width: "4.5em" }} onBlur={(e) => commit(e.currentTarget)} onKeyDown={(e) => { if (e.key === "Enter") commit(e.currentTarget); }} />cm
               </label>
             );
           })}
           <span className="sep" />
           <label title="모든 손가락 관절을 한꺼번에 더 구부리거나(+) 폅니다(−). 관절마다 사람 손가락이 구부러질 수 있는 범위까지만 적용됩니다.">손가락 구부림 {s.fingerCurl > 0 ? "+" : ""}{s.fingerCurl}°
-            <input type="range" min={-90} max={90} step={1} value={s.fingerCurl ?? 0} disabled={!shown || !!comp || s.both} aria-label="손가락 구부림 보정(도)" onChange={(e) => update({ fingerCurl: +e.target.value }, "curl")} />
+            <input type="range" min={-90} max={90} step={1} value={s.fingerCurl ?? 0} disabled={!shown || !!comp || s.both || !!staleServer.length} aria-label="손가락 구부림 보정(도)" onChange={(e) => update({ fingerCurl: +e.target.value }, "curl")} />
           </label>
           <span className="sep" />
           {(!!s.wristOffset || !!s.wristShift || !!s.fingerCurl) && <button type="button" onClick={() => update({ wristOffset: null, wristShift: null, fingerCurl: 0 })}>보정 모두 초기화</button>}

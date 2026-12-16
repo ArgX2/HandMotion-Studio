@@ -595,3 +595,33 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
     return {};
   }
 }
+
+/**
+ * 프로젝트를 불러올 때의 손 보정. 프로젝트에 값이 있으면 그것을, 없으면(보정 기능이 생기기 전에 저장했거나 보정 없이 저장한 프로젝트)
+ * 이 브라우저에 영상별로 기억해 둔 값을 쓴다. 비어 있다고 해서 기억해 둔 값을 지우면 보정이 "자꾸 풀린다".
+ */
+export function mergeHandCorrections(
+  saved: { wristOffset?: unknown; wristShift?: unknown; fingerCurl?: unknown } | null | undefined,
+  stored: HandCorrections | null | undefined,
+): { wristOffset: HandCorrections["rot"]; wristShift: HandCorrections["shift"]; fingerCurl: number } {
+  const s = parseHandCorrections(JSON.stringify({ v: { rot: saved?.wristOffset, shift: saved?.wristShift, curl: saved?.fingerCurl } })).v;
+  return { wristOffset: s?.rot ?? stored?.rot ?? null, wristShift: s?.shift ?? stored?.shift ?? null, fingerCurl: s?.curl || stored?.curl || 0 };
+}
+
+/** 서버가 알아야 손 보정이 적용되는 요청 항목. */
+export const CORRECTION_FIELDS = ["wrist_offset", "wrist_shift", "finger_curl"] as const;
+
+/** `/openapi.json` 의 Clip 스키마에서 서버가 모르는 보정 항목. 스키마를 읽지 못하면 판단하지 않는다(빈 목록). */
+export function unsupportedCorrectionFields(openapi: unknown): string[] {
+  const props = (openapi as { components?: { schemas?: { Clip?: { properties?: Record<string, unknown> } } } } | null)?.components?.schemas?.Clip?.properties;
+  if (!props || typeof props !== "object") return [];
+  return CORRECTION_FIELDS.filter((f) => !(f in props));
+}
+
+/**
+ * 보정을 보냈는데 서버 응답의 settings 에 그 항목이 없으면, 서버가 항목을 몰라 무시한 것이다(예전 코드로 떠 있는 서버 프로세스).
+ * 새 서버는 값이 없어도 항목 자체는 항상 돌려준다.
+ */
+export function ignoredCorrectionFields(sent: Record<string, unknown>, settings: Record<string, unknown> | null | undefined): string[] {
+  return CORRECTION_FIELDS.filter((f) => sent[f] != null && !(settings && f in settings));
+}
