@@ -802,10 +802,10 @@ export function App() {
   const capTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewGate = useRef(makeGate());
   const previewCtrl = useRef<AbortController | null>(null);
-  const [exact, setExact] = useState<{ pose: NonNullable<Parameters<Hand3D["setExactPose"]>[0]>; frame: number } | null>(null);
+  const [exact, setExact] = useState<{ pose: NonNullable<Parameters<Hand3D["setExactPose"]>[0]>; frame: number; key: number[] | null } | null>(null);
   const frameIdxRef = useRef(0);
   const wristNodeRef = useRef<number | undefined>(undefined);
-  const requestPreview = useCallback((over: { offset?: Quat4 | null; shift?: Vec3 | null }) => {
+  const requestPreview = useCallback((over: { offset?: Quat4 | null; shift?: Vec3 | null }, key: number[] | null = null) => {
     const body = reachBody.current();
     if (!body || !armOnRef.current) return;
     const idx = frameIdxRef.current;
@@ -828,8 +828,8 @@ export function App() {
         ...(a.translation_node != null && a.frames[0].t ? { translation: { node: a.translation_node, t: a.frames[0].t } } : {}),
         ...(res.wrist && wristNodeRef.current != null ? { wrist: { node: wristNodeRef.current, q: res.wrist } } : {}),
       };
-      setExact({ pose, frame: res.frame ?? idx });
-      viewer.current?.setExactPose(pose);
+      setExact({ pose, frame: res.frame ?? idx, key });
+      viewer.current?.setExactPose(pose, key);
     }).catch((e: unknown) => {
       if (ctrl.signal.aborted || !previewGate.current.valid(token)) return;
       setPreviewFailure(e instanceof api.ApiError && e.status === 404 ? "서버에 /api/arm_preview 가 없습니다(예전 서버)" : errText(e));
@@ -847,10 +847,10 @@ export function App() {
     };
     viewer.current.onWristDragEnd = () => { dragActive.current = false; viewer.current?.setMoveCap(null); };
     viewer.current.onDragPreview = (info) => {
-      if (info.kind === "rotate") requestPreview({ offset: composeTurn(info.q, offsetRef.current) });
+      if (info.kind === "rotate") requestPreview({ offset: composeTurn(info.q, offsetRef.current) }, [...info.q]);
       else {
         const total = addShift(shiftRef.current, info.delta);
-        requestPreview({ shift: total });
+        requestPreview({ shift: total }, [...info.delta]);
         // 잠깐 멈추면 서버에 이 방향의 실제 도달 이동을 물어, 그 안으로 미리보기를 더 정확히 제한한다.
         if (capTimer.current) clearTimeout(capTimer.current);
         capTimer.current = setTimeout(() => {
@@ -1197,7 +1197,7 @@ export function App() {
   useEffect(() => {
     void rigReady.current.then(() => {
       viewer.current?.setPendingWristTurn(effMapping.wrist ?? null, pendingRot);
-      viewer.current?.setExactPose(exactForView);
+      viewer.current?.setExactPose(exactForView, exact?.key ?? null);
       viewer.current?.setPendingWristShift(effMapping.wrist ?? null, pendingMove);
       viewer.current?.setMoveLimits(reachBounds.current?.min ?? null, reachBounds.current?.max ?? null, wantShift);
       viewer.current?.setPendingFingers(fingerTurns);

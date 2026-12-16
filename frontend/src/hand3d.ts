@@ -253,6 +253,7 @@ export class Hand3D {
   /** 끄는 동안 값이 바뀔 때(최대 약 80ms 간격) 호출된다: 회전은 월드 회전 q, 이동은 지금 보이는 총 이동. */
   onDragPreview: (info: { kind: "rotate"; q: Quat4 } | { kind: "translate"; delta: Vec3 }) => void = () => {};
   private dragPreviewAt = 0;
+  private lastDragInfo: { kind: "rotate"; q: Quat4 } | { kind: "translate"; delta: Vec3 } | null = null;
   private dragPreviewTimer: ReturnType<typeof setTimeout> | null = null;
   private emitDragPreview(info: { kind: "rotate"; q: Quat4 } | { kind: "translate"; delta: Vec3 }) {
     const fire = () => { this.dragPreviewAt = performance.now(); this.dragPreviewTimer = null; this.onDragPreview(info); };
@@ -261,9 +262,37 @@ export class Hand3D {
     if (wait === 0) fire(); else this.dragPreviewTimer = setTimeout(fire, wait);
   }
 
-  setExactPose(p: { nodes: { node: number; q: number[] }[]; translation?: { node: number; t: number[] }; wrist?: { node: number; q: number[] } } | null) {
+  /** 이 정확한 자세가 어떤 끌기 입력(이동: 총 이동 d, 회전: 월드 회전 q)에 대한 것인지. 지금 입력과 다르면 차이만큼을 위에 얹어 최신 입력을 따른다. */
+  private exactKey: number[] | null = null;
+  /** 마지막 끌기 입력(놓은 뒤에도 정확한 자세가 새로 올 때까지 유지). */
+  private follow: { mode: "translate" | "rotate"; cur: number[] } | null = null;
+  setExactPose(p: { nodes: { node: number; q: number[] }[]; translation?: { node: number; t: number[] }; wrist?: { node: number; q: number[] } } | null, key: number[] | null = null) {
     this.exact = p;
+    this.exactKey = p ? key : null;
+    if (!p) this.follow = null;
     if (this.dragging && p) { this.applyExact(); this.refreshGeometry(); }
+  }
+
+  /** 끄는 중 정확한 자세(옛 입력 기준)를 적용한 뒤, 지금 입력과의 차이를 손목에 얹는다. */
+  private applyExactFollowing(wrist: THREE.Object3D, mode: "translate" | "rotate", cur: number[]) {
+    this.applyExact();
+    const k = this.exactKey;
+    if (!k || !wrist.parent) return;
+    if (mode === "translate") {
+      const r = new THREE.Vector3(cur[0] - k[0], cur[1] - k[1], cur[2] - k[2]);
+      if (r.length() < 1e-6) return;
+      wrist.updateWorldMatrix(true, false);
+      const p = wrist.getWorldPosition(new THREE.Vector3()).add(r);
+      wrist.position.copy(wrist.parent.worldToLocal(p));
+    } else {
+      const qk = new THREE.Quaternion(k[0], k[1], k[2], k[3]);
+      const qc = new THREE.Quaternion(cur[0], cur[1], cur[2], cur[3]);
+      const r = qc.multiply(qk.invert());
+      if (Math.abs(r.w) > 1 - 1e-9) return;
+      const pw = wrist.parent.getWorldQuaternion(new THREE.Quaternion());
+      wrist.quaternion.premultiply(pw.clone().invert().multiply(r).multiply(pw));
+    }
+    wrist.updateMatrixWorld(true);
   }
 
   private applyExact() {
@@ -847,8 +876,12 @@ export class Hand3D {
     this.driven.clear();
     for (const { rotations, mapping, arm } of items) this.applyPose(rotations, mapping, arm);
     this.applyPendingFingers();
-    if (this.exact) this.applyExact();
-    else this.applyPendingShift();
+    if (this.exact) {
+      // 놓은 뒤 새 정확한 자세가 오기 전에는 옛 입력 기준의 자세에 지금 값과의 차이를 얹어 마지막 위치를 유지한다.
+      const w = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
+      const f = this.follow;
+      if (f && w) this.applyExactFollowing(w, f.mode, f.cur); else this.applyExact();
+    } else this.applyPendingShift();
     this.refreshGeometry();
     if (this.gizmo && !this.dragging) this.revealWrist(0.8);
   }
@@ -979,6 +1012,7 @@ export class Hand3D {
       const wrist = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
       if (on && wrist) {
         this.dragging = true;
+        this.follow = null;
         this.onWristDragStart();
         const fo = this.forearmOf(wrist);
         this.dragFore = fo ? { obj: fo, local: fo.quaternion.clone() } : null;
@@ -990,6 +1024,9 @@ export class Hand3D {
       } else if (!on && this.dragging) {
         this.dragging = false;
         if (this.dragPreviewTimer) { clearTimeout(this.dragPreviewTimer); this.dragPreviewTimer = null; }
+        // 놓는 순간의 마지막 입력으로 정확한 자세를 한 번 더 요청한다(확정 계산이 오기 전까지 이 자세를 보인다).
+        if (this.lastDragInfo) this.onDragPreview(this.lastDragInfo);
+        this.lastDragInfo = null;
         this.onWristDragEnd();
         const q = this.gizmoProxy.quaternion;
         this.dragBase = null;
@@ -1024,12 +1061,14 @@ export class Hand3D {
         wrist.parent.updateWorldMatrix(true, false);
         if (this.gizmoWrist != null) this.armDriven.add(this.gizmoWrist);
         // 서버가 같은 이동으로 계산한 팔 자세가 오면 그것이 우선한다(팔꿈치까지 따라온다). 그 전에는 손목만 옮겨 보인다.
-        if (this.exact) this.applyExact();
+        if (this.exact) this.applyExactFollowing(wrist, "translate", [d.x, d.y, d.z]);
         else {
           wrist.position.copy(wrist.parent.worldToLocal(target));
           wrist.updateMatrixWorld(true);
         }
-        this.emitDragPreview({ kind: "translate", delta: [d.x, d.y, d.z] });
+        this.lastDragInfo = { kind: "translate", delta: [d.x, d.y, d.z] };
+        this.follow = { mode: "translate", cur: [d.x, d.y, d.z] };
+        this.emitDragPreview(this.lastDragInfo);
         this.refreshGeometry();
         return;
       }
@@ -1042,8 +1081,10 @@ export class Hand3D {
         wrist.quaternion.copy(base.local);
         this.applyShared(wrist, this.dragFore.obj, q.clone());
       } else wrist.quaternion.copy(base.parent.clone().invert().multiply(q).multiply(base.parent).multiply(base.local));
-      if (this.exact) this.applyExact();
-      this.emitDragPreview({ kind: "rotate", q: [q.x, q.y, q.z, q.w] });
+      if (this.exact) this.applyExactFollowing(wrist, "rotate", [q.x, q.y, q.z, q.w]);
+      this.lastDragInfo = { kind: "rotate", q: [q.x, q.y, q.z, q.w] };
+      this.follow = { mode: "rotate", cur: [q.x, q.y, q.z, q.w] };
+      this.emitDragPreview(this.lastDragInfo);
       this.refreshGeometry();
     });
     this.gizmo = g;
