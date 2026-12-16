@@ -115,6 +115,17 @@ npm.cmd --prefix frontend test     # 화면 테스트
 - [API](API.md)
 - [개발 현황](docs/HANDOFF.md)
 
+## 크레딧
+
+- 손 추적: [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (Google, Apache-2.0)
+- 보조 손 검출: [RTMDet-hand](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) (OpenMMLab, Apache-2.0)
+- 3D 화면: [three.js](https://threejs.org/) (MIT) · [React](https://react.dev/) (MIT)
+- 서버·계산: [FastAPI](https://fastapi.tiangolo.com/) (MIT) · [NumPy](https://numpy.org/) · [SciPy](https://scipy.org/) · [OpenCV](https://opencv.org/) · [PyAV](https://pyav.basswoodai.com/)
+- 떨림 완화: [1€ Filter](https://gery.casiez.net/1euro/) (Casiez, Roussel, Vogel, CHI 2012)
+- 파일 변환: [Blender](https://www.blender.org/) (별도 설치)
+
+전체 목록과 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 보세요.
+
 ## 라이선스 관련
 
 내장 마네킹 `assets/manny.glb`(UE5 `SKM_Manny_Simple`)는 © Epic Games이며 Unreal Engine EULA가 적용됩니다. 직접 만든 `.data/mannequin.glb`가 있으면 그 파일을 대신 씁니다.
