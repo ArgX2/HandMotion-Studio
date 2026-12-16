@@ -51,7 +51,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title="HandMotion Studio", version="0.1.0", docs_url=None, redoc_url=None, lifespan=lifespan)
 origins = [
     f"http://{host}:{port}"
     for host in ("localhost", "127.0.0.1")
