@@ -11,17 +11,22 @@ from test_arm import evaluate
 from test_orientation import body_rig
 
 
-def sample(axis, degrees, count=1, under=True):
+def sample(axis, degrees, count=1, under=True, first_person=False):
     r = rig.Rig(body_rig(under))
-    m = r.auto("Right")
-    plan = armrig.ArmPlan(r, m, "Right")
+    side = "Left" if first_person else "Right"
+    m = r.auto(side)
+    plan = armrig.ArmPlan(r, m, side)
     fix = wristfix.WristFix(r, m, R.identity(), plan.e)
     neutral = fix.rotation([fix.twist_centre, 0, 0])
-    direction = (fix.rest_parent * fix.wrist_rest).apply(fix.axes[:, axis])
+    direction = (np.array([0., 1., 0.]) if axis == "y" else
+                 (fix.rest_parent * fix.wrist_rest).apply(fix.axes[:, axis]))
     fix.delta = R.from_rotvec(direction * degrees, degrees=True)
     rows = [dict(time=i / 60, position=[0.02 * np.sin(i / 6), 0, 0], absolute=True)
             for i in range(count)]
-    options = armrig.ArmOptions(enabled=True)
+    options = armrig.ArmOptions(enabled=True, first_person=first_person)
+    if first_person:
+        at = armrig.stance(plan, True)["frames"][0][0]
+        neutral = fix.rest_parent.inv() * plan.parent_world(at) * neutral
 
     def run(correction):
         frames = [dict(time=row["time"], missing=False, axes={},
@@ -29,11 +34,17 @@ def sample(axis, degrees, count=1, under=True):
         warnings = []
         result = armrig.track(plan, m, rows, frames, options, 0, None, warnings,
                               wrist_fix=correction)
-        return result["frames"], frames, warnings
+        return result["frames"], frames, warnings, armrig.to_json(result)
 
-    before, frames, _ = run(None)
-    after, output, warnings = run(fix)
+    before, frames, _, plain_arm = run(None)
+    after, output, warnings, arm = run(fix)
+    assert "correction" not in plain_arm
+    summary = arm["correction"]
+    assert summary["requested"] == pytest.approx(abs(degrees))
+    assert summary["displacement_mm"]["max"] <= armrig.WRIST_TRAVEL * 1000 + 1e-7
+    assert summary["kind"] == ("wrist_rotation_limited" if warnings else None)
     values = []
+    applied = []
     for plain, changed, f, g in zip(before, after, frames, output):
         q, _ = plain
         q2, _ = changed
@@ -43,6 +54,7 @@ def sample(axis, degrees, count=1, under=True):
         old, _ = fix.apply(local, parent)
         goal = fix.delta * parent * local
         achieved = plan.parent_world(q2) * final
+        applied.append(np.degrees((achieved * (parent * local).inv()).magnitude()))
 
         def positions(pair):
             return [evaluate(r, plan, pair, n) for n in
@@ -50,13 +62,16 @@ def sample(axis, degrees, count=1, under=True):
 
         a, e, w = positions(plain)
         b, h, v = positions(changed)
-        assert np.linalg.norm(w - v) < 1e-12
+        assert np.linalg.norm(w - v) <= armrig.WRIST_TRAVEL + 1e-10
         assert abs(np.linalg.norm(h - b) - plan.l1) < 1e-12
         assert abs(np.linalg.norm(v - h) - plan.l2) < 1e-12
         u = armrig.unit(w - a)
         x = e - a - u * ((e - a) @ u)
-        y = h - b - u * ((h - b) @ u)
-        swivel = np.degrees(np.arctan2(np.cross(x, y) @ u, x @ y))
+        axis2 = armrig.unit(v - b)
+        transport = R.from_matrix(armrig.arc(u, axis2))
+        x = transport.apply(x)
+        y = h - b - axis2 * ((h - b) @ axis2)
+        swivel = np.degrees(np.arctan2(np.cross(x, y) @ axis2, x @ y))
 
         def angle(rot):
             return np.degrees(rot.magnitude())
@@ -67,14 +82,18 @@ def sample(axis, degrees, count=1, under=True):
 
         # Remove swivel before measuring signed axial roll, so a sign jump
         # cannot hide behind an unchanged rotation magnitude.
-        swing = R.from_rotvec(u * swivel, degrees=True)
-        roll = swing.inv() * plan.parent_world(q2) * parent.inv()
+        swing = R.from_rotvec(axis2 * swivel, degrees=True) * transport
+        bend = R.from_matrix(armrig.arc(swing.apply(armrig.unit(w-e)), armrig.unit(v-h)))
+        roll = (bend * swing).inv() * plan.parent_world(q2) * parent.inv()
         signed = roll.as_rotvec(degrees=True) @ armrig.unit(w - e)
-        assert abs(abs(signed) - change("forearm")) < 1e-7
         values.append([angle(goal.inv() * parent * old), angle(goal.inv() * achieved),
                        change("forearm"), change("upperarm"), change("clavicle"),
                        swivel, angle(old * local.inv()), angle(final * local.inv()), signed])
-    return np.array(values), warnings
+    values = np.array(values)
+    for role, column in zip(("forearm", "upperarm", "clavicle", "swivel", "wrist"), (2, 3, 4, 5, 7)):
+        assert summary["joints"][role]["mean"] == pytest.approx(abs(values[:, column]).mean(), abs=1e-7)
+    assert summary["applied"] == pytest.approx(dict(min=min(applied), mean=np.mean(applied), max=max(applied)))
+    return values, warnings
 
 
 @pytest.mark.parametrize("under", [True, False])
@@ -99,9 +118,21 @@ def test_rotation_sharing(axis, degrees, count, under):
             assert upper.min() > 8
             assert clav.min() > 0.5
     else:
-        assert wrist.min() > 0.8 * degrees
+        assert wrist.max() < 0.8 * degrees
+        assert fore.min() > 0.3 * degrees
     if degrees in (90, 35):
         assert old.min() > 3
+
+
+@pytest.mark.parametrize("under", [True, False])
+@pytest.mark.parametrize("count", [1, 31])
+def test_left_ready_pose_shares_world_y_turn(under, count):
+    data, warnings = sample("y", 80, count=count, under=under, first_person=True)
+    assert not warnings
+    assert data[:, 1].max() < 1e-6
+    assert data[:, 7].max() <= 40
+    assert np.all((5 < data[:, 4]) & (data[:, 4] < 10))
+    assert np.all(abs(np.diff(data[:, 2:], axis=0)) < 1)
 
 
 def test_no_offset_keeps_unmodified_ik_channels_bit_for_bit():

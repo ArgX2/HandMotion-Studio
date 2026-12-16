@@ -223,11 +223,14 @@ def test_corrections_are_not_applied_in_both_hands_mode(client, side):
 
     plain_both = axes(dict(base, both=True))
     corrected_both = axes(dict(asked, both=True))
+    assert corrected_both["arm"] == plain_both["arm"]
+    assert "correction" not in corrected_both["arm"]
     for a, b in zip(plain_both["frames"], corrected_both["frames"]):
         assert a["rotations"] == b["rotations"]
     assert any("양손 모드" in w for w in corrected_both["warnings"])
     # the same request for one hand does change the pose
     one = axes(asked)
+    assert one["arm"]["correction"]["requested"] == pytest.approx(30)
     assert any(a["rotations"] != b["rotations"] for a, b in zip(axes(base)["frames"], one["frames"]))
 
 

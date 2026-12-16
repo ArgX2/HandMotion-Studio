@@ -79,6 +79,17 @@ def scenario(api):
     return data, clip
 
 
+def test_composite_ignores_manual_turn_even_when_arm_is_requested(client):
+    _, clip = scenario(client)
+    clip.update(arm={"enabled": True}, selected=["wrist"])
+    plain = client.post("/api/axes", json=clip)
+    clip["wrist_offset"] = R.from_euler("y", 80, degrees=True).as_quat().tolist()
+    corrected = client.post("/api/axes", json=clip)
+    assert plain.is_success and corrected.is_success
+    assert "arm" not in corrected.json()
+    assert plain.json()["frames"] == corrected.json()["frames"]
+
+
 def test_T10(client):
     data, clip = scenario(client)
     preview = client.post("/api/axes", json=clip).json()

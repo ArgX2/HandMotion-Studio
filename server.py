@@ -921,7 +921,7 @@ REACH_LOCK = threading.Lock()
 def reach_of_shift(clip: Clip):
     """The wrist position correction the arm can actually follow (see reach.py).
 
-    Returns the requested shift cut to the arm's reach per axis. Without arm tracking, with two
+    Scales the requested vector along its original ray. Without arm tracking, with two
     hands or a composite nothing limits it: the request comes back unchanged.
     """
     request = list(clip.wrist_shift or [0.0, 0.0, 0.0])
