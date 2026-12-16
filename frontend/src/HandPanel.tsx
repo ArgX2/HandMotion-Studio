@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { FINGER_KO, FINGER_NAMES, effectiveCurl, type Finger, type FingerCurls } from "./logic";
 import { turnEuler, type Quat4, type Vec3 } from "./hand3d";
+import type { ArmCorrection } from "./api";
 
 /** 손 보정 패널(우측 탭). 화면 배치만 맡고, 값 저장·서버 요청은 App 이 넘겨 준 함수가 한다. */
 export interface HandPanelProps {
@@ -29,6 +30,10 @@ export interface HandPanelProps {
   backToCorrected: () => void;
   storeOk: boolean;
   reachNote: { asked: Vec3; applied: Vec3 } | null;
+  /** 서버가 알려 준 "요청한 회전이 실제로 어떻게 나뉘어 적용되었나". 회전 보정이 없거나 팔 추적이 꺼져 있으면 null. */
+  correction: ArmCorrection | null;
+  /** 카메라 구도·좌우 반전 설정으로 이동. */
+  jumpToCameraSettings: () => void;
   /** 도달 확인 요청이 실패했을 때(조용히 승인하지 않고 보여 준다). */
   reachError: { next: Vec3; message: string } | null;
   retryReach: () => void;
@@ -132,6 +137,38 @@ function NumField({ value, onCommit, label, disabled, min, max, step = 1, width 
         onChange={(e) => { dirty.current = true; setText(e.target.value); }} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {unit && <span className="unit">{unit}</span>}
     </span>
+  );
+}
+
+const JOINT_KO: [keyof ArmCorrection["joints"], string][] = [["wrist", "손목"], ["forearm", "전완"], ["upperarm", "상완"], ["clavicle", "쇄골"], ["swivel", "스위블"]];
+const deg = (v: number) => `${v >= 10 ? Math.round(v) : v.toFixed(1)}°`;
+
+/** 요청한 손목 회전이 얼마나 적용되었고 손목·전완·상완·쇄골·스위블이 어떻게 나눠 맡았는지(서버 요약, 평균 각도). */
+function RotationShare({ c, jump }: { c: ArmCorrection; jump: () => void }) {
+  const top = Math.max(30, ...JOINT_KO.map(([k]) => c.joints[k].mean));
+  return (
+    <div className="hp-share" data-testid="rotation-share" role="group" aria-label="손목 회전이 나뉘어 적용된 결과">
+      <div className="hp-share-head">
+        요청 <b>{deg(c.requested)}</b> → 적용 <b>{deg(c.applied.mean)}</b>
+        <span className="muted" title="전체 표본의 평균과 범위입니다. 적용 = 손의 월드 방향이 원래보다 얼마나 돌아갔는가"> (평균, {deg(c.applied.min)}~{deg(c.applied.max)})</span>
+      </div>
+      <div className="hp-bars" title="관절마다 보정이 없을 때와 비교한 로컬 회전량(평균). 서로 다른 축의 회전이라 더해도 요청 각도가 되지는 않습니다.">
+        {JOINT_KO.map(([k, name]) => (
+          <div key={k} className="hp-bar" data-joint={k}>
+            <span className="bn">{name}</span>
+            <span className="bt"><i style={{ width: `${Math.min(100, (c.joints[k].mean / top) * 100)}%` }} /></span>
+            <span className="bv">{deg(c.joints[k].mean)}</span>
+          </div>
+        ))}
+      </div>
+      {c.displacement_mm.max >= 1 && <div className="muted hp-share-foot">손목 위치가 팔 보조로 평균 {Math.round(c.displacement_mm.mean)}mm(최대 {Math.round(c.displacement_mm.max)}mm) 움직였습니다.</div>}
+      {c.kind === "wrist_rotation_limited" && (
+        <div className="warn" role="status" data-testid="rotation-limited">
+          ⚠ 손목이 사람 가동 범위에서 멈춘 표본이 {c.limited}개 있어 요청만큼 돌지 못했습니다. 손등이 거꾸로 보이거나 방향이 어긋나면 수동 회전보다 <b>카메라 구도·좌우 반전</b> 설정이 맞는지 먼저 확인하세요.{" "}
+          <button type="button" className="mini" onClick={jump}>카메라 구도 설정으로 이동</button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -272,6 +309,7 @@ export function HandPanel(p: HandPanelProps) {
         </div>
       </fieldset>
 
+      {p.correction && <RotationShare c={p.correction} jump={p.jumpToCameraSettings} />}
       <div className="hp-foot">
         {p.storeOk
           ? <span className="muted" title="이 브라우저에 영상별로 저장되어 다시 열어도 그대로 반영됩니다">이 브라우저에 영상별로 저장</span>

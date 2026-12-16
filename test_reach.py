@@ -142,3 +142,25 @@ def fresh_reach_cache():
     server.REACH_CACHE.clear()
     yield
     server.REACH_CACHE.clear()
+
+
+def test_arm_preview_matches_the_full_result_for_that_sample(client):
+    """/api/arm_preview is the same solver for one sample, so the editor can show the real arm share during a drag."""
+    from scipy.spatial.transform import Rotation as R
+
+    q = R.from_euler("xyz", [34, -32, 65], degrees=True).as_quat().tolist()
+    body = clip(client, wrist_offset=q, wrist_shift=[0.02, 0.0, 0.0])
+    full = client.post("/api/axes", json=body).json()
+    for i in (0, 3, 7):
+        pre = client.post("/api/arm_preview", json=dict(body, frame=i)).json()
+        assert pre["frame"] == i and pre["arm"] is not None
+        local = lambda arm, j: {n["role"]: R.from_quat(arm["frames"][j]["q"][k]) for k, n in enumerate(arm["nodes"])}  # noqa: E731
+        a, b = local(pre["arm"], 0), local(full["arm"], i)
+        for role in a:
+            assert (a[role] * b[role].inv()).magnitude() < np.radians(1.0), (i, role)
+        w = R.from_quat(pre["wrist"]) * R.from_quat(full["frames"][i]["rotations"]["wrist"]).inv()
+        assert w.magnitude() < np.radians(1.0)
+
+
+def test_arm_preview_without_arm_tracking_is_empty(client):
+    assert client.post("/api/arm_preview", json=dict(clip(client, arm=OFF), frame=0)).json() == {"arm": None}

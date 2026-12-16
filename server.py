@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import logging
@@ -920,6 +921,64 @@ REACH_CACHE_SIZE = 4
 REACH_LOCK = threading.Lock()
 
 
+def reach_context(clip):
+    """The cached clip setup (hand poses, plan, filtered frames) shared by /api/reach and /api/arm_preview. None without arm roles.
+    Call with REACH_LOCK held."""
+    key = clip.model_dump_json(
+        exclude={"wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "composite", "frame"}
+    )
+    ctx = REACH_CACHE.pop(key, None)
+    if ctx is None:
+        r = load_rig(clip.rig)[0]
+        m, rows, warnings = poses(clip, r, clip.side)
+        result = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)
+        try:
+            plan = arm_plan(clip, r, m, clip.side)
+        except AppError as e:
+            if e.issue.code != "ARM_ROLES_MISSING":
+                raise
+            return None
+        ctx = reach.Context(
+            plan, m, rows, result["frames"], clip.arm, clip.smoothing, clip.gap,
+            camera.camera_tilt(clip.roll, clip.pitch),
+        )
+        ctx.rig = r
+    REACH_CACHE[key] = ctx  # most recent last
+    while len(REACH_CACHE) > REACH_CACHE_SIZE:
+        REACH_CACHE.pop(next(iter(REACH_CACHE)))
+    return ctx
+
+
+class PreviewClip(Clip):
+    frame: int = Field(default=0, ge=0)  # output sample whose arm pose is wanted
+
+
+@app.post("/api/arm_preview")
+def arm_preview(clip: PreviewClip):
+    """Arm and wrist pose of ONE output sample with the clip's corrections, quickly (about 0.1 s once the clip setup is cached).
+
+    Same solver as /api/axes for that sample, so the editor can show the real shoulder/elbow/wrist share while a handle is
+    still being dragged, before the full recalculation (about 2 s) answers. Without arm tracking: {"arm": null}.
+    """
+    if not clip.arm.enabled or clip.both or clip.composite:
+        return {"arm": None}
+    with REACH_LOCK:
+        ctx = reach_context(clip)
+        if ctx is None:
+            return {"arm": None}
+        plan, m, rows, options, smoothing, gap, tilt = ctx.args
+        i = min(clip.frame, len(ctx.frames) - 1)
+        frames = copy.deepcopy([ctx.frames[i]])
+        fix = wristfix.build(ctx.rig, m, clip.wrist_offset, plan.e) if clip.wrist_offset is not None else None
+        shift = np.asarray(clip.wrist_shift, float) if clip.wrist_shift is not None and any(clip.wrist_shift) else None
+        arm = armrig.track(plan, m, rows, frames, options, smoothing, gap, [], tilt, fix, shift)
+    return {
+        "frame": i,
+        "arm": armrig.to_json(arm),
+        "wrist": (frames[0].get("rotations") or {}).get("wrist"),
+    }
+
+
 @app.post("/api/reach")
 def reach_of_shift(clip: Clip):
     """The wrist position correction the arm can actually follow (see reach.py).
@@ -931,28 +990,10 @@ def reach_of_shift(clip: Clip):
     plain = {"wrist_shift": request, "requested": request, "limited": False, "arm": False}
     if not any(request) or not clip.arm.enabled or clip.both or clip.composite:
         return plain
-    key = clip.model_dump_json(
-        exclude={"wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "composite"}
-    )
     with REACH_LOCK:
-        ctx = REACH_CACHE.pop(key, None)
+        ctx = reach_context(clip)
         if ctx is None:
-            r = load_rig(clip.rig)[0]
-            m, rows, warnings = poses(clip, r, clip.side)
-            result = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)
-            try:
-                plan = arm_plan(clip, r, m, clip.side)
-            except AppError as e:
-                if e.issue.code != "ARM_ROLES_MISSING":
-                    raise
-                return plain
-            ctx = reach.Context(
-                plan, m, rows, result["frames"], clip.arm, clip.smoothing, clip.gap,
-                camera.camera_tilt(clip.roll, clip.pitch),
-            )
-        REACH_CACHE[key] = ctx  # most recent last
-        while len(REACH_CACHE) > REACH_CACHE_SIZE:
-            REACH_CACHE.pop(next(iter(REACH_CACHE)))
+            return plain
         applied, limited = ctx.clamp(request)
     return {
         "wrist_shift": applied.tolist(),
