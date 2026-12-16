@@ -1122,8 +1122,20 @@ def health():
 
 
 dist = ROOT / "frontend" / "dist"
+class Frontend(StaticFiles):
+    """The built editor. The page itself must be re-checked on every load: without a
+    Cache-Control header the browser may keep serving an old index.html (and with it an old
+    bundle) for a long time after a rebuild. The hashed files under /assets never change."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if (dist / "index.html").is_file():
-    app.mount("/", StaticFiles(directory=dist, html=True))
+    app.mount("/", Frontend(directory=dist, html=True))
 else:
 
     @app.get("/")

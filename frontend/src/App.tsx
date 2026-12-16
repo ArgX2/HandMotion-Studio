@@ -1368,6 +1368,7 @@ export function App() {
           {axesPending && (!!s.wristOffset || !!s.wristShift || !!s.fingerCurl) && <span className="muted" role="status">보정 반영 중…</span>}
           {!!s.wristShift && !armOn && <span className="warn">⚠ 위치 보정은 팔 추적을 켜야 반영됩니다</span>}
           {!!shown?.warnings?.some((w) => w.includes("가동 범위")) && <span className="warn" title="사람이 꺾을 수 있는 범위를 넘는 부분은 제한하고 적용했습니다">⚠ 일부는 가동 범위로 제한</span>}
+          {!!s.wristShift && armOn && !!shown?.warnings?.some((w) => w.includes("도달 범위")) && <span className="warn" role="status" title="팔이 닿는 범위를 넘는 위치는 닿는 곳까지만 이동합니다">⚠ 손목 위치가 팔 도달 범위로 제한됨</span>}
           <span className="muted" title="이 영상에 저장되어 다시 열어도 그대로 반영됩니다">영상별로 기억</span>
         </div>
         <div className={only3d ? "stage only-3d" : "stage"}>
