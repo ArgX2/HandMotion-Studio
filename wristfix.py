@@ -45,6 +45,12 @@ SWIVEL_LIMIT = 24.0
 ROLL_LIMIT = 85.0
 SWIVEL_SPEED = 120.0  # degrees / second
 ROLL_SPEED = 240.0
+# With weighted helpers the forearm can carry more of a manual turn without
+# concentrating it at the elbow. These do not change the anatomical windows.
+SKIN_ROLL_SHARE = 0.80
+SKIN_SWIVEL_SHARE = 0.30
+SKIN_SWIVEL_LIMIT = 30.0
+WRIST_TWIST_TARGET = 25.0
 
 
 def unit(v):
@@ -153,7 +159,7 @@ class WristFix:
         rel = R.from_rotvec([flexion, 0, deviation]) * R.from_rotvec([0, twist, 0])
         return self.wrist_rest * R.from_matrix(self.axes @ rel.as_matrix() @ self.axes.T)
 
-    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn):
+    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False):
         """Choose a bounded elbow swivel and forearm roll, then solve the wrist.
 
         Evaluate the possible bends together in the anatomical wrist basis.
@@ -172,15 +178,21 @@ class WristFix:
 
         turn = self.delta.as_rotvec(degrees=True)
         twist = turn @ fore_axis
-        assist = np.sign(twist) * max(abs(twist) - SWIVEL_START, 0) * SWIVEL_SHARE
+        swivel_share = SKIN_SWIVEL_SHARE if distribute else SWIVEL_SHARE
+        assist = np.sign(twist) * max(abs(twist) - SWIVEL_START, 0) * swivel_share
         # The component of swivel perpendicular to the forearm bends the hand.
         bend = reach_axis - fore_axis * (reach_axis @ fore_axis)
-        preferred = np.clip(assist + 0.4 * (turn @ bend), -SWIVEL_LIMIT, SWIVEL_LIMIT)
-        swivel = np.r_[np.arange(-SWIVEL_LIMIT, SWIVEL_LIMIT + 1), preferred]
+        limit = SKIN_SWIVEL_LIMIT if distribute else SWIVEL_LIMIT
+        preferred = np.clip(assist + 0.4 * (turn @ bend), -limit, limit)
+        swivel = np.r_[np.arange(-limit, limit + 1), preferred]
         if previous is not None:
             last, roll0, accepted = previous
             step = SWIVEL_SPEED * dt
             swivel = np.clip(swivel, last - step, last + step)
+            if distribute:
+                # Rate limiting usually leaves only a handful of distinct
+                # candidates. Retain their original order for tie-breaking.
+                swivel = swivel[np.sort(np.unique(swivel, return_index=True)[1])]
 
         world = parent * self.wrist_rest * R.from_matrix(self.axes)
         goal = self.delta * parent * rot * R.from_matrix(self.axes)
@@ -203,7 +215,8 @@ class WristFix:
         centre = 0 if previous is None else roll0
         optimal = centre + (optimal - centre + 180) % 360 - 180
         swing_weight = min(1, np.linalg.norm(np.cross(turn, fore_axis)) / 55)
-        share = ROLL_SHARE + (1 - ROLL_SHARE) * swing_weight
+        fraction = SKIN_ROLL_SHARE if distribute else ROLL_SHARE
+        share = fraction + (1 - fraction) * swing_weight
         desired = share * optimal
         # If pronation is exhausted, do not roll the forearm past the
         # accepted turn and force the wrist to counter-rotate it.
@@ -213,6 +226,12 @@ class WristFix:
         # Try smaller rolls as well: a roll can turn flexion into a more
         # restricted deviation. Include zero to preserve feasible hand poses.
         roll = desired[:, None] * np.linspace(0, 1, 9)
+        if distribute:
+            extra = np.clip(total, lo[0], hi[0]) - base[0]
+            # Test the boundary as well as the usual roll candidates so
+            # discretization cannot push an attainable turn past the target.
+            boundary = np.clip(desired, extra - WRIST_TWIST_TARGET, extra + WRIST_TWIST_TARGET)
+            roll = np.column_stack((roll, np.clip(boundary, -ROLL_LIMIT, ROLL_LIMIT)))
         if previous is not None:
             step = ROLL_SPEED * dt
             roll = np.clip(roll, roll0 - step, roll0 + step)
@@ -231,6 +250,11 @@ class WristFix:
         if previous is not None:
             cost += 0.0002 * (swivel[:, None] - last)**2
         feasible = excess <= 1e-16
+        if distribute:
+            over = np.maximum(abs(extra[:, None] - roll) - WRIST_TWIST_TARGET, 0)
+            cost += 0.02 * over**2
+            if np.any(feasible & (over < 1e-8)):
+                feasible &= over < 1e-8
         if feasible.any():
             cost[~feasible] = np.inf
         i, j = np.unravel_index(np.argmin(cost), cost.shape)

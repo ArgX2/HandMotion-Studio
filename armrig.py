@@ -44,6 +44,7 @@ ROLE_OF_BRANCH = "handroot"
 
 class ArmOptions(BaseModel):
     enabled: bool = False
+    twist_bones: bool = True
     correct_from_wrist: bool = False
     first_person: bool = False
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
@@ -129,6 +130,45 @@ class BendHistory:
     """Per continuous run, in world space."""
     time: float = 0.0
     pole: np.ndarray | None = None
+
+
+class TwistSegment:
+    """Off-chain skin helpers along one straight rest-pose segment."""
+
+    def __init__(self, r, start, end, protected):
+        self.end = end
+        self.helpers = {}
+        self.previous = None
+        origin = r.world[start][:3, 3]
+        segment = r.world[end][:3, 3] - origin
+        axis = unit(segment)
+        self.axis = rigmod.orientation(r.world[start]).T @ axis
+        self.end_axis = rigmod.orientation(r.world[end]).T @ axis
+        self.end_rest = R.from_matrix(rigmod.orientation(r.local[end]))
+        for node in r.nodes[start].get("children", []):
+            if node in protected or "twist" not in r.nodes[node].get("name", "").lower():
+                continue
+            fraction = (r.world[node][:3, 3] - origin) @ segment / (segment @ segment)
+            if 0 < fraction < 1:
+                rest = R.from_matrix(rigmod.orientation(r.local[node]))
+                self.helpers[node] = (fraction, rest)
+
+    def apply(self, q, end_rotation):
+        # Rest-relative endpoint motion in its own rest axes. Project the
+        # quaternion vector onto the bone, leaving swing at the end joint.
+        rel = (self.end_rest.inv() * end_rotation).as_quat()
+        along = rel[:3] @ self.end_axis
+        previous = self.previous if self.previous is not None else 0.0
+        angle = previous
+        if math.hypot(along, rel[3]) > 1e-8:
+            raw = 2 * math.atan2(along, rel[3])
+            # Unwrap BEFORE multiplying by t; otherwise 179 -> -179 produces
+            # a spurious 120 degree jump at a one-third helper.
+            angle += math.remainder(raw - previous, math.tau)
+        self.previous = angle
+        for node, (fraction, rest) in self.helpers.items():
+            roll = R.from_rotvec(self.axis * (fraction * angle))
+            q[node] = (roll * rest).as_quat()
 
 
 class ArmPlan:
@@ -391,6 +431,16 @@ class ArmPlan:
         out = [self.ids[k] for k in self.order]
         return out + ([self.branch] if self.branch is not None else [])
 
+    def twist_segments(self, mapping):
+        # Never animate an ancestor of a driven node as a skin-only helper.
+        protected = {n for end in self.nodes() + list(mapping.values()) for n in self.r.chain(end)}
+        fore = self.ids["forearm"]
+        segments = [
+            TwistSegment(self.r, self.ids["upperarm"], fore, protected),
+            TwistSegment(self.r, fore, self.wrist, protected),
+        ]
+        return [s for s in segments if s.helpers]
+
     def roles(self):
         return self.order + ([ROLE_OF_BRANCH] if self.branch is not None else [])
 
@@ -641,7 +691,7 @@ class ArmPlan:
         fore = R.from_matrix(arc(transport.apply(f), unit(v * length - new_upper))) * transport
         return socket, tip, upper, fore, offset
 
-    def share_correction(self, fix, pose, rotation, parent, previous, dt):
+    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False):
         a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
         delta = pose["delta"]
         fore = self.ids["forearm"]
@@ -656,7 +706,7 @@ class ArmPlan:
         )
         local, held, swing, move, state = fix.share(
             rotation, parent, unit(tip - socket), unit(t - e),
-            None if previous is None else previous[:3], dt, fore_turn,
+            None if previous is None else previous[:3], dt, fore_turn, distribute,
         )
         if "clavicle" in self.order and self.share:
             n = self.ids["clavicle"]
@@ -679,6 +729,9 @@ class ArmPlan:
         pose["applied"] = np.degrees((move * parent * local * (parent * rotation).inv()).magnitude())
         pose["travel"] = np.linalg.norm(tip - t) * 1000
         if self.branch == self.wrist:
+            # The combined channel also contains the forearm's world swing.
+            # Skin helpers need the local wrist motion before that fold.
+            pose["virtual_wrist"] = local
             local = self.parent_world(q).inv() * move * parent * local
         return q, tr, local, held, (*state, offset)
 
@@ -814,11 +867,19 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     history = BendHistory()
     rest_q, rest_t = plan.rest()
     nodes = plan.nodes()
+    roles = plan.roles()
+    segments = []
+    has_wrist = any("wrist" in (f.get("rotations") or {}) for f in frames)
+    if options.twist_bones and wrist_fix is not None and has_wrist:
+        segments = plan.twist_segments(m)
+        for segment in segments:
+            for node, (_, rest) in segment.helpers.items():
+                nodes.append(node)
+                roles.append(f"twist_{node}")
+                rest_q[node] = rest.as_quat()
     # A detached hand may start at the wrist itself. Its position can still
     # come from IK, but the wrist rotation must be emitted in just one track.
-    combine_wrist = plan.branch == plan.wrist and any(
-        "wrist" in (f.get("rotations") or {}) for f in frames
-    )
+    combine_wrist = plan.branch == plan.wrist and has_wrist
     out = []
     last = None
     limited = 0
@@ -846,6 +907,9 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         if frame_["missing"] or not np.isfinite(p).all():
             history = BendHistory()
             previous_share = None
+            if gap != "hold":
+                for segment in segments:
+                    segment.previous = None
             if gap == "hold":
                 item = last
             elif gap == "rest":
@@ -901,6 +965,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 before, wrist_before = q, rotation
                 q, tr, rotation, held, previous_share = plan.share_correction(
                     wrist_fix, pose, rotation, parent, previous_share, max(0, t - previous_time),
+                    distribute=bool(segments),
                 )
                 previous_time = t
                 fix_held += held
@@ -923,6 +988,12 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             frame_["rotations"]["wrist"] = q_wrist.tolist()
             frame_["axes"]["wrist"] = rotation.as_matrix().T.tolist()
             last_wrist = q_wrist
+        for segment in segments:
+            if segment.end == plan.wrist:
+                end = pose.get("virtual_wrist", rotation) if pose else rotation
+            else:
+                end = R.from_quat(q[segment.end])
+            segment.apply(q, end if end is not None else segment.end_rest)
         limited += was
         max_gap = max(max_gap, float(np.linalg.norm(tip - target)))
         last = (q, tr)
@@ -956,7 +1027,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         **({"correction": correction_summary(wrist_fix, corrections, fix_held)} if corrections else {}),
         "nodes": [
             {"node": n, "role": r}
-            for n, r in zip(nodes, plan.roles())
+            for n, r in zip(nodes, roles)
             if not (combine_wrist and n == plan.wrist)
         ],
         "translation_node": plan.branch,
