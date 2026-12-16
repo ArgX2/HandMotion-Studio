@@ -5,6 +5,8 @@ import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import { HandPanel } from "./HandPanel";
+import { SphereControl } from "./SphereControl";
+import { SPHERE_KEY, clampSphereMm, parseSphereSizes } from "./sizes";
 import type { Swaps } from "./logic";
 import {
   ARM_ESTIMATE_NOTE,
@@ -292,7 +294,15 @@ export function App() {
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [speed, setSpeed] = useState(1);
-  const [layers, setLayers] = useState({ video: true, joints: true, mesh: true, grid: true, meshOpacity: 1 });
+  const [layers, setLayers] = useState(() => {
+    // 관절 구 크기는 영상·프로젝트와 무관한 표시 설정이라 브라우저에도 기억한다(깨진 값은 자동 크기).
+    let sizes = parseSphereSizes(null);
+    try { sizes = parseSphereSizes(localStorage.getItem(SPHERE_KEY)); } catch { /* 저장소가 막힘 */ }
+    return { video: true, joints: true, mesh: true, grid: true, meshOpacity: 1, sphereFingerMm: sizes.finger as number | null, sphereOtherMm: sizes.other as number | null };
+  });
+  useEffect(() => {
+    try { localStorage.setItem(SPHERE_KEY, JSON.stringify({ finger: layers.sphereFingerMm, other: layers.sphereOtherMm })); } catch { /* 이번 세션에서만 유지 */ }
+  }, [layers.sphereFingerMm, layers.sphereOtherMm]);
   const [fixedCam, setFixedCam] = useState(true);
   const [gizmoOn, setGizmoOn] = useState(false);
   const [gizmoMode, setGizmoMode] = useState<"rotate" | "translate">("rotate");
@@ -816,8 +826,12 @@ export function App() {
     if (video) setStoreOk(storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0, curls: s.fingerCurls ?? {} }));
   }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls]);
   useEffect(
-    () => viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity }),
-    [layers.mesh, layers.joints, layers.grid, layers.meshOpacity, rig],
+    () => {
+      viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity, sphereFingerMm: layers.sphereFingerMm, sphereOtherMm: layers.sphereOtherMm });
+      const a = viewer.current?.sphereInfo().autoMm;
+      if (a != null) setAutoSphereMm(a);
+    },
+    [meshInfo, layers.mesh, layers.joints, layers.grid, layers.meshOpacity, layers.sphereFingerMm, layers.sphereOtherMm, rig],
   );
   useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
   useEffect(() => viewer.current?.setFov(fov), [fov]);
@@ -1003,6 +1017,10 @@ export function App() {
   const fingerLimits = parseFingerLimits(shown?.warnings);
   const wristLimit = (shown?.warnings ?? []).find((w) => w.includes("손목 가동 범위")) ?? null;
   const reachLimit = wantShift && armOn ? (shown?.warnings ?? []).find((w) => w.includes("도달 범위")) ?? null : null;
+  // 지금 모델에서 실제로 쓰이는 구 크기(mm): 모델·메시·값이 바뀔 때 뷰어에서 읽는다.
+  // 자동 크기만 뷰어(모델 크기·메시)에서 읽고, 사용자가 정한 값은 화면 상태에서 바로 쓴다(뷰어 갱신을 기다리면 한 박자 늦는다).
+  const [autoSphereMm, setAutoSphereMm] = useState(0);
+  const sphereInfo = { autoMm: autoSphereMm, fingerMm: layers.sphereFingerMm ?? autoSphereMm, otherMm: layers.sphereOtherMm ?? autoSphereMm };
   const [rightTab, setRightTab] = useState<"correction" | "settings">("settings");
   const tabAutoDone = useRef(false);
   // 분석 결과가 처음 나오면 보정 탭을 앞에 보여 준다(그 뒤에는 사용자가 고른 탭을 유지한다).
@@ -1379,7 +1397,11 @@ export function App() {
       }
       setMapping(m);
       if (p.ui) {
-        setLayers({ ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1 });
+        const pl = p.ui.layers as typeof p.ui.layers & { sphereFingerMm?: unknown; sphereOtherMm?: unknown };
+        // 프로젝트에 값이 있으면 쓰고(범위 밖이면 맞춘다), 없으면 이 브라우저의 값을 유지한다.
+        setLayers((cur) => ({ ...cur, ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1,
+          sphereFingerMm: pl.sphereFingerMm !== undefined ? clampSphereMm(pl.sphereFingerMm) : cur.sphereFingerMm,
+          sphereOtherMm: pl.sphereOtherMm !== undefined ? clampSphereMm(pl.sphereOtherMm) : cur.sphereOtherMm }));
         setFixedCam(p.ui.fixedCam);
         setFov(p.ui.fov ?? FOV_DEFAULT);
         setOnly3d(p.ui.only3d ?? false);
@@ -1662,6 +1684,10 @@ export function App() {
             <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} />
           </label>}
               <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
+              <SphereControl id="sphere-finger" label="손가락 관절 구" value={layers.sphereFingerMm} effectiveMm={sphereInfo.fingerMm} autoMm={sphereInfo.autoMm}
+                disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereFingerMm: mm })} />
+              <SphereControl id="sphere-other" label="팔·몸통 관절 구" value={layers.sphereOtherMm} effectiveMm={sphereInfo.otherMm} autoMm={sphereInfo.autoMm}
+                disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereOtherMm: mm })} />
               <label title="머리 시점의 수평 시야각(화면 가로 기준)">시야각 {fov}°
             <input type="range" min={FOV_MIN} max={FOV_MAX} step={1} value={fov} onChange={(e) => setFov(+e.target.value)} />
           </label>

@@ -150,6 +150,11 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 .hp-bar .bt i { display: block; height: 100%; background: var(--accent); }
 .hp-bar .bv { text-align: right; font-variant-numeric: tabular-nums; }
 .hp-share-foot { font-size: 11px; }
+.sphere-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; border-top: 1px dashed var(--line); padding-top: 6px; }
+.sphere-ctl > label { font-weight: 600; flex-basis: 100%; }
+.sphere-ctl .numfield { width: 5.2em; }
+.sphere-ctl input[type=range] { flex: 1; min-width: 80px; }
+.sphere-ctl .muted { flex-basis: 100%; font-size: 11px; }
 
 @media (max-width: 1100px) {
   header { padding: 4px 10px; gap: 6px; }

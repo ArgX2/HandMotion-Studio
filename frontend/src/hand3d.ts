@@ -4,6 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 import { clampShift, fingerPreviewExtra } from "./logic";
+import { metersPerUnit, mmToWorld, worldToMm } from "./sizes";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
 const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
@@ -164,6 +165,9 @@ export interface Layers3D {
   joints: boolean;
   grid?: boolean;
   meshOpacity?: number;
+  /** 관절 구 반지름(mm). null/없음이면 자동 크기. 손가락 관절과 그 밖(팔·몸통)을 따로 둔다. */
+  sphereFingerMm?: number | null;
+  sphereOtherMm?: number | null;
 }
 
 /** GLB 리그를 그리고 역할별 로컬 회전(XYZW)을 적용하는 Three.js 뷰어. */
@@ -727,6 +731,7 @@ export class Hand3D {
     if (this.bones) this.bones.visible = l.joints;
     if (this.knuckles) this.knuckles.visible = l.joints;
     this.overlayStyle();
+    this.refreshGeometry();
   }
 
   /** 스킨 메시가 보이면 관절 표시를 옅고 작게 해서 메시가 가려지지 않게 한다. */
@@ -1301,6 +1306,34 @@ export class Hand3D {
     return a.distanceTo(b) <= this.radius * 0.62;
   }
 
+  private isFingerNode(id: number) {
+    const role = this.roleOf.get(id);
+    return !!role && /^(thumb|index|middle|ring|pinky)d$/.test(role);
+  }
+
+  private autoSphereWorld() {
+    return this.radius * (this.layers.mesh && this.meshInfo.skinned > 0 ? 0.012 : 0.03);
+  }
+
+  /** 구의 월드 반지름: 사용자가 정한 mm 가 있으면 이 모델의 월드 단위로 환산한 값, 없으면 모델 크기 기준 자동값. */
+  private sphereWorldRadius(finger: boolean) {
+    const mm = finger ? this.layers.sphereFingerMm : this.layers.sphereOtherMm;
+    return mm != null ? mmToWorld(mm, metersPerUnit(this.radius)) : this.autoSphereWorld();
+  }
+
+  /** 지금 모델에서 실제로 쓰이는 구 반지름(mm)과 자동값(mm). */
+  sphereInfo() {
+    const mpu = metersPerUnit(this.radius);
+    const auto = worldToMm(this.autoSphereWorld(), mpu);
+    return {
+      autoMm: auto,
+      fingerMm: worldToMm(this.sphereWorldRadius(true), mpu),
+      otherMm: worldToMm(this.sphereWorldRadius(false), mpu),
+      /** 화면 시험용: 첫 구의 현재 인스턴스 스케일(월드). */
+      firstScale: this.knuckles ? (() => { const m = new THREE.Matrix4(); this.knuckles!.getMatrixAt(0, m); return new THREE.Vector3().setFromMatrixScale(m).x; })() : 0,
+    };
+  }
+
   /** 뼈를 음영이 있는 입체 원뿔과 구로 그려 깊이와 비틀림이 보이게 한다. */
   private refreshSolids(world: Map<number, THREE.Vector3>, color: (id: number) => number[]) {
     const links = this.nodes.filter(
@@ -1349,7 +1382,7 @@ export class Hand3D {
     this.nodes.forEach((n, i) => {
       const p = world.get(n.id);
       dummy.position.copy(p ?? new THREE.Vector3());
-      const r = this.radius * (this.layers.mesh && this.meshInfo.skinned > 0 ? 0.012 : 0.03);
+      const r = this.sphereWorldRadius(this.isFingerNode(n.id));
       dummy.scale.setScalar(p ? r : 0);
       dummy.quaternion.identity();
       dummy.updateMatrix();
