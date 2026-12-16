@@ -126,3 +126,77 @@ def test_all_three_corrections_work_together(client, side):
     assert np.allclose(out.at(0, "wrist") - plain.at(0, "wrist"), [0.03, 0, 0], atol=0.006)
     assert bend(out, 0, "index", 2) > bend(plain, 0, "index", 2) + 10
     assert angle(out.palm(0, side)[1], plain.palm(0, side)[1]) > 5
+
+
+FINGER_NAMES = ["thumb", "index", "middle", "ring", "pinky"]
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("finger", FINGER_NAMES)
+def test_one_finger_curl_moves_only_that_finger(client, side, finger):
+    plain = render(client, hands(side, 0.3), side, view="third_person", arm=OFF)
+    out = render(client, hands(side, 0.3), side, view="third_person", arm=OFF, finger_curls={finger: 40})
+    for other in FINGER_NAMES:
+        for k in (1, 2, 3):
+            role = f"{other}{k}"
+            same = np.allclose(plain.at(0, role), out.at(0, role), atol=1e-9)
+            # joints after a bent joint move with it; only the other fingers must stay put
+            assert same == (other != finger or k == 1), role
+    assert bend(out, 0, finger, 2) > bend(plain, 0, finger, 2) + 10
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("finger", FINGER_NAMES)
+def test_each_joint_of_a_finger_takes_its_share(side, finger):
+    import rig
+    from test_orientation import body_rig
+
+    r = rig.Rig(body_rig())
+    m = r.auto(side)
+    fix = ff.build(r, m, side, ff.per_finger(0, {finger: 20}))
+    assert {role for role in fix.joints} == {f"{finger}{k}" for k in (1, 2, 3)}
+    k = ff.THUMB_SHARE if finger == "thumb" else 1.0
+    for joint in (1, 2, 3):
+        rest = R.from_matrix(rig.orientation(r.local[m[f"{finger}{joint}"]]))
+        out, held = fix.apply(f"{finger}{joint}", rest)
+        turned = np.degrees((out * rest.inv()).magnitude())
+        assert turned == pytest.approx(20 * ff.SHARE[joint] * k, abs=1e-6), (joint, turned)
+        assert not held
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("finger", FINGER_NAMES[1:])  # the thumb hinge is not in the bend plane measured here
+def test_joint_bend_gain_in_rendered_pose(client, side, finger):
+    plain = render(client, hands(side, 0.2), side, view="third_person", arm=OFF)
+    out = render(client, hands(side, 0.2), side, view="third_person", arm=OFF, finger_curls={finger: 20})
+    assert bend(out, 0, finger, 2) - bend(plain, 0, finger, 2) == pytest.approx(20, abs=2.5)
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_all_finger_value_adds_to_each_fingers_own(client, side):
+    both = render(client, hands(side, 0.2), side, view="third_person", arm=OFF, finger_curl=10, finger_curls={"index": 20})
+    one = render(client, hands(side, 0.2), side, view="third_person", arm=OFF, finger_curls={"index": 30, "middle": 10, "ring": 10, "pinky": 10, "thumb": 10})
+    for name in both.pos[0]:
+        assert np.allclose(both.pos[0][name], one.pos[0][name], atol=1e-9), name
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_finger_limit_warning_names_the_finger(client, side):
+    out = render(client, hands(side, 0.2), side, view="third_person", arm=OFF, finger_curls={"ring": 90})
+    text = " ".join(out.report["warnings"])
+    assert "약지" in text and "검지" not in text
+    lo, hi = ff.LIMITS["finger"][2]
+    assert bend(out, 0, "ring", 2) <= hi + 3
+
+
+@pytest.mark.parametrize("bad", [{"index": 91}, {"index": -91}, {"toe": 10}, {"index": "x"}, [1, 2], {"index": None}])
+def test_finger_curls_invalid_is_rejected(client, bad):
+    with pytest.raises(AssertionError):
+        render(client, hands("Right"), "Right", view="third_person", arm=OFF, finger_curls=bad)
+
+
+def test_finger_curls_nan_is_rejected():
+    # JSON has no NaN; the model must refuse one that slips in as a Python float
+    import server
+    with pytest.raises(Exception):
+        server.Clip.model_validate({"video": "x", "rig": "standard", "finger_curls": {"index": float("nan")}})

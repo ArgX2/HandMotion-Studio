@@ -221,6 +221,9 @@ export class Hand3D {
   private dragFrom = new THREE.Vector3();
   /** 서버 결과가 아직 반영하지 못한 손목 보정: 새 결과가 올 때까지 화면이 보정 전 포즈로 돌아가지 않게 얹어 둔다. */
   private pending: { node: number; q: THREE.Quaternion } | null = null;
+  /** 서버 결과가 아직 반영하지 못한 손목 위치 보정(월드 축, 미터): 결과가 올 때까지 손목을 그만큼 옮겨 보여 준다. */
+  private pendingShift: { node: number; d: THREE.Vector3 } | null = null;
+  private dragWorld = new THREE.Vector3();
   private gizmo: TransformControls | null = null;
   private gizmoProxy = new THREE.Object3D();
   private gizmoWrist: number | null = null;
@@ -767,7 +770,24 @@ export class Hand3D {
     }
     this.driven.clear();
     for (const { rotations, mapping, arm } of items) this.applyPose(rotations, mapping, arm);
+    this.applyPendingShift();
     this.refreshGeometry();
+  }
+
+  /** 아직 서버가 반영하지 못한 위치 보정만큼 손목(과 그 아래 손)을 옮긴다. 팔은 결과가 오면 따라온다. */
+  private applyPendingShift() {
+    const p = this.pendingShift;
+    const o = p ? this.objs.get(p.node) : undefined;
+    if (!p || !o?.parent) return;
+    this.armDriven.add(p.node); // 다음 갱신에서 원래 위치로 돌려놓는다
+    o.parent.updateWorldMatrix(true, false);
+    const w = o.getWorldPosition(new THREE.Vector3()).add(p.d);
+    o.position.copy(o.parent.worldToLocal(w));
+    o.updateMatrixWorld(true);
+  }
+
+  setPendingWristShift(node: number | null, delta: Vec3 | null) {
+    this.pendingShift = node != null && delta && delta.some((v) => Math.abs(v) > 1e-9) ? { node, d: new THREE.Vector3(...delta) } : null;
   }
 
   private driven = new Set<number>();
@@ -799,6 +819,8 @@ export class Hand3D {
         this.dragging = true;
         this.onWristDragStart();
         this.dragFrom.copy(this.gizmoProxy.position);
+        wrist.updateWorldMatrix(true, false);
+        wrist.getWorldPosition(this.dragWorld);
         this.dragBase = { local: wrist.quaternion.clone(), parent: wrist.parent ? wrist.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion() };
       } else if (!on && this.dragging) {
         this.dragging = false;
@@ -814,6 +836,16 @@ export class Hand3D {
     g.addEventListener("objectChange", () => {
       const wrist = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
       const base = this.dragBase;
+      if (wrist && base && this.gizmoMode === "translate" && wrist.parent) {
+        // 끄는 동안에도 손목이 기즈모를 따라 움직이는 것이 보이게 한다(확정은 놓을 때 서버가 계산).
+        const target = this.dragWorld.clone().add(this.gizmoProxy.position).sub(this.dragFrom);
+        wrist.parent.updateWorldMatrix(true, false);
+        if (this.gizmoWrist != null) this.armDriven.add(this.gizmoWrist);
+        wrist.position.copy(wrist.parent.worldToLocal(target));
+        wrist.updateMatrixWorld(true);
+        this.refreshGeometry();
+        return;
+      }
       if (!wrist || !base || this.gizmoMode !== "rotate") return;
       // 월드 회전 q 를 부모 기준 로컬 회전으로 바꿔 지금 보이는 손목에 바로 보여 준다(한계는 확정 후 서버가 적용).
       const q = this.gizmoProxy.quaternion;

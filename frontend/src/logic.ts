@@ -568,13 +568,35 @@ export function parseWristOffsets(raw: string | null): Record<string, [number, n
   }
 }
 
+export const FINGER_NAMES = ["thumb", "index", "middle", "ring", "pinky"] as const;
+export type Finger = (typeof FINGER_NAMES)[number];
+/** 손가락별 구부림(도, ±90). 0 인 손가락은 넣지 않는다. */
+export type FingerCurls = Partial<Record<Finger, number>>;
+
 export interface HandCorrections {
   rot: [number, number, number, number] | null;
   shift: [number, number, number] | null;
+  /** 모든 손가락에 함께 더하는 값("전체"). 예전에 저장한 단일 구부림 값도 여기로 이어진다. */
   curl: number;
+  /** 손가락별 값. 하나도 없으면 생략. */
+  curls?: FingerCurls;
 }
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** 손가락별 구부림을 읽는다. 모르는 손가락 이름·유한하지 않은 값·0 은 버리고 ±90도로 제한한다. */
+export function parseFingerCurls(v: unknown): FingerCurls {
+  const out: FingerCurls = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const f of FINGER_NAMES) {
+    const x = (v as Record<string, unknown>)[f];
+    if (finite(x) && x !== 0) out[f] = Math.max(-90, Math.min(90, x));
+  }
+  return out;
+}
+
+/** 손가락 하나가 실제로 받는 구부림: 그 손가락 값 + "전체" 값. */
+export const effectiveCurl = (curls: FingerCurls | null | undefined, all: number, f: Finger): number => (curls?.[f] ?? 0) + all;
 
 /** 영상별 손 보정(손목 회전·위치, 손가락 구부림)을 읽는다. 깨진 항목은 버리고 나머지는 살린다. */
 export function parseHandCorrections(raw: string | null): Record<string, HandCorrections> {
@@ -584,11 +606,12 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
     const out: Record<string, HandCorrections> = {};
     for (const [id, v] of Object.entries(data as Record<string, unknown>)) {
       if (!v || typeof v !== "object") continue;
-      const { rot, shift, curl } = v as Record<string, unknown>;
+      const { rot, shift, curl, curls } = v as Record<string, unknown>;
       const r = Array.isArray(rot) && rot.length === 4 && rot.every(finite) && rot.some((x) => x !== 0) ? (rot as HandCorrections["rot"]) : null;
       const s = Array.isArray(shift) && shift.length === 3 && shift.every(finite) && shift.some((x) => x !== 0) ? (shift as HandCorrections["shift"]) : null;
       const c = finite(curl) ? Math.max(-90, Math.min(90, curl)) : 0;
-      if (r || s || c) out[id] = { rot: r, shift: s, curl: c };
+      const cs = parseFingerCurls(curls);
+      if (r || s || c || Object.keys(cs).length) out[id] = { rot: r, shift: s, curl: c, ...(Object.keys(cs).length ? { curls: cs } : {}) };
     }
     return out;
   } catch {
@@ -601,15 +624,22 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
  * 이 브라우저에 영상별로 기억해 둔 값을 쓴다. 비어 있다고 해서 기억해 둔 값을 지우면 보정이 "자꾸 풀린다".
  */
 export function mergeHandCorrections(
-  saved: { wristOffset?: unknown; wristShift?: unknown; fingerCurl?: unknown } | null | undefined,
+  saved: { wristOffset?: unknown; wristShift?: unknown; fingerCurl?: unknown; fingerCurls?: unknown } | null | undefined,
   stored: HandCorrections | null | undefined,
-): { wristOffset: HandCorrections["rot"]; wristShift: HandCorrections["shift"]; fingerCurl: number } {
-  const s = parseHandCorrections(JSON.stringify({ v: { rot: saved?.wristOffset, shift: saved?.wristShift, curl: saved?.fingerCurl } })).v;
-  return { wristOffset: s?.rot ?? stored?.rot ?? null, wristShift: s?.shift ?? stored?.shift ?? null, fingerCurl: s?.curl || stored?.curl || 0 };
+): { wristOffset: HandCorrections["rot"]; wristShift: HandCorrections["shift"]; fingerCurl: number; fingerCurls: FingerCurls } {
+  const s = parseHandCorrections(
+    JSON.stringify({ v: { rot: saved?.wristOffset, shift: saved?.wristShift, curl: saved?.fingerCurl, curls: saved?.fingerCurls } }),
+  ).v;
+  return {
+    wristOffset: s?.rot ?? stored?.rot ?? null,
+    wristShift: s?.shift ?? stored?.shift ?? null,
+    fingerCurl: s?.curl || stored?.curl || 0,
+    fingerCurls: s?.curls ?? stored?.curls ?? {},
+  };
 }
 
 /** 서버가 알아야 손 보정이 적용되는 요청 항목. */
-export const CORRECTION_FIELDS = ["wrist_offset", "wrist_shift", "finger_curl"] as const;
+export const CORRECTION_FIELDS = ["wrist_offset", "wrist_shift", "finger_curl", "finger_curls"] as const;
 
 /** `/openapi.json` 의 Clip 스키마에서 서버가 모르는 보정 항목. 스키마를 읽지 못하면 판단하지 않는다(빈 목록). */
 export function unsupportedCorrectionFields(openapi: unknown): string[] {
