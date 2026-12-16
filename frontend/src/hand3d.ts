@@ -4,7 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 import { clampShift, fingerPreviewExtra } from "./logic";
-import { metersPerUnit, mmToWorld, worldToMm } from "./sizes";
+import { isFingerRole, metersPerUnit, mmToWorld, worldToMm } from "./sizes";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
 const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
@@ -1340,7 +1340,7 @@ export class Hand3D {
 
   private isFingerNode(id: number) {
     const role = this.roleOf.get(id);
-    return !!role && /^(thumb|index|middle|ring|pinky)d$/.test(role);
+    return isFingerRole(role);
   }
 
   private autoSphereWorld() {

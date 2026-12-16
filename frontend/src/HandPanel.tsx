@@ -161,7 +161,7 @@ function RotationShare({ c, jump, stale, frame }: { c: ArmCorrection; jump: () =
       <summary className="hp-share-head">
         요청 <b>{deg(c.requested)}</b> → 적용 <b>{deg(c.applied.mean)}</b>
         <span className="muted" title="전체 표본의 평균과 범위입니다. 적용 = 손의 월드 방향이 원래보다 얼마나 돌아갔는가"> (평균, {deg(c.applied.min)}~{deg(c.applied.max)})</span>
-        {c.direction_error && <span className="muted" title="목표 방향과 실제 손 방향의 차이(평균)"> · 방향 오차 {deg(c.direction_error.mean)}</span>}
+        {c.direction_error_deg && <span className="muted" title="목표 방향과 실제 손 방향의 차이(평균)"> · 방향 오차 {deg(c.direction_error_deg.mean)}</span>}
         {stale && <span className="badge-limit" data-testid="stale-share" title="이 숫자는 직전에 확정된 요청의 결과입니다. 새 요청을 계산 중입니다.">이전 결과</span>}
       </summary>
       <div className="hp-bars" title="관절마다 보정이 없을 때와 비교한 로컬 회전량(평균). 서로 다른 축의 회전이라 더해도 요청 각도가 되지는 않습니다.">

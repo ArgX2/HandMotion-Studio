@@ -1,5 +1,9 @@
 /** 3D 화면의 관절 구(sphere) 크기: 사람이 이해하는 mm(반지름)와 모델의 월드 단위 사이의 환산과 안전 범위. */
 
+/** 손가락 관절의 역할 이름: thumb1, index3, pinky2 처럼 손가락 이름 + 마디 번호(1~3). 손목·팔은 해당 없음. */
+export const FINGER_ROLE = /^(thumb|index|middle|ring|pinky)[1-3]$/;
+export const isFingerRole = (role: string | null | undefined): boolean => !!role && FINGER_ROLE.test(role);
+
 export const SPHERE_MIN_MM = 1;
 export const SPHERE_MAX_MM = 60;
 

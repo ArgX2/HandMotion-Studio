@@ -386,6 +386,7 @@ export function App() {
   const times = useMemo(() => video?.times ?? [], [video]);
   const frame = video ? frameAt(times, time) : 0;
   const effMapping = useMemo(() => applyExclusions(mapping, excluded), [mapping, excluded]);
+  const latestMapping = useRef<{ mapping: Record<string, number>; selected: string[]; other: Record<string, number> }>({ mapping: {}, selected: [], other: {} });
   const otherSide: Side = s.side === "Right" ? "Left" : "Right";
   const effOther = useMemo(() => (s.both ? applyExclusions(otherMap, excluded) : {}), [otherMap, excluded, s.both]);
   const selected = useMemo(() => s.selected.filter((r) => !excluded.includes(r)), [s.selected, excluded]);
@@ -693,10 +694,17 @@ export function App() {
     if (!viewerReady || !rig) return;
     rigReady.current = viewer.current!
       .load(rig.url, rig.nodes, effMapping)
-      .then(() => setMeshInfo({ ...viewer.current!.meshInfo }))
+      .then(() => {
+        setMeshInfo({ ...viewer.current!.meshInfo });
+        // load() 는 시작할 때 받은 매핑(예: 오른손)으로 역할 표를 채우고 끝난다. 그 사이 화면이 이미 왼손 매핑을 넘겼다면
+        // 옛 값이 이기므로(손가락 구 크기가 다른 손 기준이 된다), 끝나는 즉시 가장 최근 매핑을 다시 넣는다.
+        const now = latestMapping.current;
+        viewer.current?.setMapping(now.mapping, now.selected, now.other);
+      })
       .catch((e) => setRigError("3D 모델을 불러오지 못했습니다: " + errText(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rig, viewerReady]);
+  latestMapping.current = { mapping: effMapping, selected, other: effOther };
   useEffect(() => {
     viewer.current?.setMapping(effMapping, selected, effOther);
   }, [effMapping, effOther, selected, rig]);
