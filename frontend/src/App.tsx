@@ -711,6 +711,10 @@ export function App() {
     setReachError(null);
     setDragLimit(false);
     viewer.current?.setMoveLimits(null, null, null);
+    previewGate.current.invalidate();
+    previewCtrl.current?.abort();
+    setExact(null);
+    viewer.current?.setExactPose(null);
   }, []);
   const undo = () => { cancelShiftWork(); undoRaw(); };
   const redo = () => { cancelShiftWork(); redoRaw(); };
@@ -759,17 +763,55 @@ export function App() {
       setReachError({ next, message: errText(e) });
     });
   }, [update]);
+  // 서버가 이 표본 하나를 같은 풀이로 계산한 팔·손목 자세(약 0.1초): 끄는 동안과 놓은 뒤 전체 계산이 올 때까지 쓴다.
+  const dragActive = useRef(false);
+  const previewGate = useRef(makeGate());
+  const previewCtrl = useRef<AbortController | null>(null);
+  const [exact, setExact] = useState<{ pose: NonNullable<Parameters<Hand3D["setExactPose"]>[0]>; frame: number } | null>(null);
+  const frameIdxRef = useRef(0);
+  const wristNodeRef = useRef<number | undefined>(undefined);
+  const requestPreview = useCallback((over: { offset?: Quat4 | null; shift?: Vec3 | null }) => {
+    const body = reachBody.current();
+    if (!body || !armOnRef.current) return;
+    const idx = frameIdxRef.current;
+    const token = previewGate.current.next();
+    previewCtrl.current?.abort();
+    const ctrl = new AbortController();
+    previewCtrl.current = ctrl;
+    const clip: api.Clip & { frame: number } = { ...body, frame: idx };
+    if (over.offset !== undefined) { if (over.offset) clip.wrist_offset = over.offset; else delete clip.wrist_offset; }
+    if (over.shift !== undefined) { if (over.shift) clip.wrist_shift = over.shift; else delete clip.wrist_shift; }
+    api.computeArmPreview(clip, ctrl.signal).then((res) => {
+      if (!previewGate.current.valid(token) || ctxOf(reachBody.current()) !== ctxOf(body) || !res.arm) return;
+      const a = res.arm;
+      const pose = {
+        nodes: a.nodes.map((n, i) => ({ node: n.node, q: a.frames[0].q[i] })),
+        ...(a.translation_node != null && a.frames[0].t ? { translation: { node: a.translation_node, t: a.frames[0].t } } : {}),
+        ...(res.wrist && wristNodeRef.current != null ? { wrist: { node: wristNodeRef.current, q: res.wrist } } : {}),
+      };
+      setExact({ pose, frame: res.frame ?? idx });
+      viewer.current?.setExactPose(pose);
+    }).catch(() => undefined);
+  }, []);
   useEffect(() => {
     if (!viewer.current) return;
+    viewer.current.onWristDragEnd = () => { dragActive.current = false; };
+    viewer.current.onDragPreview = (info) => {
+      if (info.kind === "rotate") requestPreview({ offset: composeTurn(info.q, offsetRef.current) });
+      else requestPreview({ shift: addShift(shiftRef.current, info.delta) });
+    };
     viewer.current.onWristTurn = (turn) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: composeTurn(turn, offsetRef.current) }); };
     viewer.current.onMoveLimit = (hit) => setDragLimit(hit);
     viewer.current.onViewChange = () => setViewTick((t) => t + 1);
     viewer.current.onWristShift = (d) => { setTouched(true); setLastEdit("손목 이동"); commitShift(addShift(shiftRef.current, d)); };
     viewer.current.onWristDragStart = () => { // 재생 중에 돌리면 프레임이 바뀌며 돌린 모양이 사라지므로 멈춘다
+      dragActive.current = true;
+      setExact(null);
+      viewer.current?.setExactPose(null);
       videoEl.current?.pause();
       setPlaying(false);
     };
-  }, [viewerReady, update, commitShift]);
+  }, [viewerReady, update, commitShift, requestPreview]);
   useEffect(() => {
     if (video) setStoreOk(storeHandCorrections(video.id, { rot: s.wristOffset ?? null, shift: s.wristShift ?? null, curl: s.fingerCurl ?? 0, curls: s.fingerCurls ?? {} }));
   }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls]);
@@ -1051,9 +1093,24 @@ export function App() {
         ? (axesShift.map((v) => -v) as Vec3)
         : null;
   const pendingMoveKey = pendingMove ? pendingMove.map((v) => v.toFixed(4)).join() : "";
+  // 서버 결과(axes)가 지금 원하는 회전·이동을 아직 담지 못했을 때만, 이 표본에 대한 정확한 미리보기를 쓴다.
+  const sameVec = (a: readonly number[] | null | undefined, b: readonly number[] | null | undefined) =>
+    (a ?? []).length === (b ?? []).length && (a ?? []).every((v, i) => Math.abs(v - (b as readonly number[])[i]) < 1e-9);
+  const corrApplied = sameVec(s.wristOffset, axesOffset) && sameVec(wantShift, axesShift);
+  const curFrameIdx = axes ? Math.max(0, Math.min(axesIndex, axes.count - 1)) : 0;
+  frameIdxRef.current = curFrameIdx;
+  wristNodeRef.current = effMapping.wrist;
+  const exactForView = exact && shown === axes && armOn && exact.frame === curFrameIdx && (dragActive.current || !corrApplied) ? exact.pose : null;
+  const exactKey = exactForView ? `${exact!.frame}:${exact!.pose.nodes[0]?.q.join(",")}:${exact!.pose.wrist?.q.join(",") ?? ""}` : "";
+  // 놓은 뒤: 확정된 값(도달 한계로 줄었을 수도 있다)에 대한 정확한 자세를 다시 받아 둔다.
+  useEffect(() => {
+    if (!armOn || !axes || shown !== axes || corrApplied || dragActive.current || (!s.wristOffset && !wantShift && !axesOffset && !axesShift)) return;
+    requestPreview({ offset: s.wristOffset ?? null, shift: wantShift ?? null });
+  }, [armOn, axes, shown, corrApplied, s.wristOffset, wantShift, curFrameIdx, requestPreview]);
   useEffect(() => {
     void rigReady.current.then(() => {
       viewer.current?.setPendingWristTurn(effMapping.wrist ?? null, pendingRot);
+      viewer.current?.setExactPose(exactForView);
       viewer.current?.setPendingWristShift(effMapping.wrist ?? null, pendingMove);
       viewer.current?.setMoveLimits(reachBounds.current?.min ?? null, reachBounds.current?.max ?? null, wantShift);
       viewer.current?.setPendingFingers(fingerTurns);
@@ -1062,7 +1119,7 @@ export function App() {
       else viewer.current?.resetPose();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, pendingMoveKey, fingerTurnKey, effMapping.wrist]);
+  }, [poseInfo, poseList, rig, comp, compTime, pendingKey, pendingMoveKey, fingerTurnKey, exactKey, effMapping.wrist]);
 
   // ---------- 재생 ----------
   useEffect(() => {
@@ -1374,8 +1431,8 @@ export function App() {
         </span>
         <button type="button" aria-controls="input-panel" aria-expanded={showInput} onClick={() => setShowInput((v) => !v)}>가져오기</button>
         <button type="button" aria-controls="inspector-panel" aria-expanded={showInspector} onClick={() => setShowInspector((v) => !v)}>편집 패널</button>
-        <button onClick={undo} disabled={!canUndo}>실행 취소</button>
-        <button onClick={redo} disabled={!canRedo}>다시 실행</button>
+        <button className="hdr-undo" onClick={undo} disabled={!canUndo}>실행 취소</button>
+        <button className="hdr-undo" onClick={redo} disabled={!canRedo}>다시 실행</button>
         <button
           onClick={() => video && (cancelShiftWork(), reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) }))}
           disabled={!video}
@@ -1458,7 +1515,7 @@ export function App() {
               </label>
               <label><input type="checkbox" checked={s.anyHand || s.both} disabled={s.both} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
               <label>카메라 구도{" "}
-                <select value={s.view ?? "first_person"} onChange={(e) => update({ view: e.target.value as Settings["view"] })} aria-label="카메라 구도">
+                <select id="camera-view" value={s.view ?? "first_person"} onChange={(e) => update({ view: e.target.value as Settings["view"] })} aria-label="카메라 구도">
                   <option value="first_person">1인칭 (카메라가 캐릭터 시선)</option>
                   <option value="third_person">3인칭 (카메라가 캐릭터를 마주 봄)</option>
                 </select>
@@ -1697,6 +1754,8 @@ export function App() {
             gizmoOn={gizmoOn} gizmoMode={gizmoModeNow} setGizmoOn={setGizmoOn} setGizmoMode={setGizmoMode}
             rotWhy={rotWhy} posWhy={posWhy} fingerWhy={fingerWhy} canEnableArm={!armOn && armCapable && !s.composite && !staleServer.length} enableArm={() => update({ arm: { ...s.arm, enabled: true } })}
             staleServer={staleServer} recheckServer={() => { cancelShiftWork(); schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
+            correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
+            jumpToCameraSettings={() => { setShowInput(true); setTimeout(() => { const el = document.getElementById("camera-view"); el?.scrollIntoView({ block: "center" }); el?.focus(); }, 60); }}
             readOnlyRaw={compare === "raw"} readOnlyLock={corrWhy} reachError={reachError} retryReach={() => { if (reachError) commitShift(reachError.next); }} dragLimit={dragLimit} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
             fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError}
             lastEdit={lastEdit} canUndo={canUndo} canRedo={canRedo} undo={() => { undo(); setLastEdit(null); }} redo={redo}

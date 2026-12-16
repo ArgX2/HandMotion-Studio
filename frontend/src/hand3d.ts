@@ -218,6 +218,8 @@ export class Hand3D {
   onWristTurn: (turn: Quat4) => void = () => {};
   /** 기즈모 드래그가 시작될 때(재생 중이면 멈추게 하려고) 호출된다. */
   onWristDragStart: () => void = () => {};
+  /** 기즈모 드래그가 끝났을 때(놓았을 때) 호출된다. */
+  onWristDragEnd: () => void = () => {};
   /** 이동 기즈모로 옮긴 만큼(월드 축, 미터)이 확정될 때 호출된다. */
   onWristShift: (delta: Vec3) => void = () => {};
   private gizmoMode: "rotate" | "translate" = "rotate";
@@ -240,6 +242,41 @@ export class Hand3D {
   /** 끄는 중 도달 한계에 닿았는지가 바뀔 때 호출된다. */
   onMoveLimit: (hit: boolean) => void = () => {};
   private moveHit = false;
+  /** 서버가 계산해 준 이 표본의 실제 팔·손목 자세. 있으면 근사(전완 몫·손목 이동)보다 우선한다. */
+  private exact: { nodes: { node: number; q: number[] }[]; translation?: { node: number; t: number[] }; wrist?: { node: number; q: number[] } } | null = null;
+  /** 끄는 동안 값이 바뀔 때(최대 약 80ms 간격) 호출된다: 회전은 월드 회전 q, 이동은 지금 보이는 총 이동. */
+  onDragPreview: (info: { kind: "rotate"; q: Quat4 } | { kind: "translate"; delta: Vec3 }) => void = () => {};
+  private dragPreviewAt = 0;
+  private dragPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  private emitDragPreview(info: { kind: "rotate"; q: Quat4 } | { kind: "translate"; delta: Vec3 }) {
+    const fire = () => { this.dragPreviewAt = performance.now(); this.dragPreviewTimer = null; this.onDragPreview(info); };
+    if (this.dragPreviewTimer) clearTimeout(this.dragPreviewTimer);
+    const wait = Math.max(0, 80 - (performance.now() - this.dragPreviewAt));
+    if (wait === 0) fire(); else this.dragPreviewTimer = setTimeout(fire, wait);
+  }
+
+  setExactPose(p: { nodes: { node: number; q: number[] }[]; translation?: { node: number; t: number[] }; wrist?: { node: number; q: number[] } } | null) {
+    this.exact = p;
+    if (this.dragging && p) { this.applyExact(); this.refreshGeometry(); }
+  }
+
+  private applyExact() {
+    const e = this.exact;
+    if (!e) return;
+    for (const n of e.nodes) {
+      const o = this.objs.get(n.node);
+      if (o && n.q.length === 4) { o.quaternion.set(n.q[0], n.q[1], n.q[2], n.q[3]); this.armDriven.add(n.node); }
+    }
+    if (e.translation) {
+      const o = this.objs.get(e.translation.node);
+      if (o) { o.position.set(e.translation.t[0], e.translation.t[1], e.translation.t[2]); this.armDriven.add(e.translation.node); }
+    }
+    if (e.wrist) {
+      const o = this.objs.get(e.wrist.node);
+      if (o) { o.quaternion.set(e.wrist.q[0], e.wrist.q[1], e.wrist.q[2], e.wrist.q[3]); this.driven.add(e.wrist.node); }
+    }
+    this.root?.updateMatrixWorld(true);
+  }
   /** 카메라가 움직였을 때(사용자가 돌리거나 옮길 때, 손목 맞춤으로 옮길 때) 호출된다. */
   onViewChange: () => void = () => {};
   private viewChanged = () => this.onViewChange();
@@ -796,7 +833,8 @@ export class Hand3D {
     this.driven.clear();
     for (const { rotations, mapping, arm } of items) this.applyPose(rotations, mapping, arm);
     this.applyPendingFingers();
-    this.applyPendingShift();
+    if (this.exact) this.applyExact();
+    else this.applyPendingShift();
     this.refreshGeometry();
     if (this.gizmo && !this.dragging) this.revealWrist(0.8);
   }
@@ -918,6 +956,8 @@ export class Hand3D {
         this.dragBase = { local: wrist.quaternion.clone(), parent: wrist.parent ? wrist.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion() };
       } else if (!on && this.dragging) {
         this.dragging = false;
+        if (this.dragPreviewTimer) { clearTimeout(this.dragPreviewTimer); this.dragPreviewTimer = null; }
+        this.onWristDragEnd();
         const q = this.gizmoProxy.quaternion;
         this.dragBase = null;
         this.dragFore = null;
@@ -950,8 +990,13 @@ export class Hand3D {
         this.dashLine.visible = hit;
         wrist.parent.updateWorldMatrix(true, false);
         if (this.gizmoWrist != null) this.armDriven.add(this.gizmoWrist);
-        wrist.position.copy(wrist.parent.worldToLocal(target));
-        wrist.updateMatrixWorld(true);
+        // 서버가 같은 이동으로 계산한 팔 자세가 오면 그것이 우선한다(팔꿈치까지 따라온다). 그 전에는 손목만 옮겨 보인다.
+        if (this.exact) this.applyExact();
+        else {
+          wrist.position.copy(wrist.parent.worldToLocal(target));
+          wrist.updateMatrixWorld(true);
+        }
+        this.emitDragPreview({ kind: "translate", delta: [d.x, d.y, d.z] });
         this.refreshGeometry();
         return;
       }
@@ -964,6 +1009,8 @@ export class Hand3D {
         wrist.quaternion.copy(base.local);
         this.applyShared(wrist, this.dragFore.obj, q.clone());
       } else wrist.quaternion.copy(base.parent.clone().invert().multiply(q).multiply(base.parent).multiply(base.local));
+      if (this.exact) this.applyExact();
+      this.emitDragPreview({ kind: "rotate", q: [q.x, q.y, q.z, q.w] });
       this.refreshGeometry();
     });
     this.gizmo = g;
@@ -1103,7 +1150,7 @@ export class Hand3D {
         if (o && q.length === 4) {
           o.quaternion.set(q[0], q[1], q[2], q[3]);
           this.driven.add(mapping[role]);
-          if (role === "wrist" && this.pending?.node === mapping[role]) {
+          if (role === "wrist" && this.pending?.node === mapping[role] && !this.exact) {
             const fore = arm?.frame ? arm.info.nodes.find((n) => n.role === "forearm")?.node : undefined;
             this.applyPendingTurn(o, fore != null ? this.objs.get(fore) : undefined);
           }

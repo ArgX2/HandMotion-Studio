@@ -142,12 +142,24 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 .hp-all { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
 .hp-all .all-track { flex: 1; min-width: 0; }
 .hp-actions button { padding: 4px 8px; }
+.hp-share { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; background: #fafcfc; }
+.hp-share-head { font-size: 12px; }
+.hp-bars { display: flex; flex-direction: column; gap: 2px; }
+.hp-bar { display: grid; grid-template-columns: 44px 1fr 40px; gap: 6px; align-items: center; font-size: 11px; }
+.hp-bar .bt { height: 8px; background: #e3ebee; border-radius: 4px; overflow: hidden; }
+.hp-bar .bt i { display: block; height: 100%; background: var(--accent); }
+.hp-bar .bv { text-align: right; font-variant-numeric: tabular-nums; }
+.hp-share-foot { font-size: 11px; }
 
 @media (max-width: 1100px) {
   header { padding: 4px 10px; gap: 6px; }
   header .logo + .muted { display: none; }
+  header .hdr-undo { display: none; } /* 손 보정 패널과 Ctrl+Z 에 같은 기능이 있다 */
   header button, header input { padding: 3px 8px; }
-  .transport { gap: 6px; }
+  .transport { gap: 4px; }
+  .view-bar { gap: 4px; }
+  .view-bar .seg button, .view-bar > button, .viewopts summary { padding: 3px 5px; font-size: 12px; }
+  .workbar { padding: 2px 8px; }
   .transport button, .transport select { padding: 3px 8px; }
 }
 @media (max-width: 1400px) {

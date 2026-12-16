@@ -182,7 +182,18 @@ export interface ArmFrame {
   q: number[][];
   t: number[] | null;
 }
+export interface Stats { min: number; mean: number; max: number }
+/** 손목 회전 보정이 관절에 어떻게 나뉘어 적용되었는지(서버 요약). 각도는 부호 없는 도. */
+export interface ArmCorrection {
+  requested: number;
+  applied: Stats;
+  displacement_mm: Stats;
+  joints: Record<"wrist" | "forearm" | "upperarm" | "clavicle" | "swivel", Stats>;
+  limited: number;
+  kind: "wrist_rotation_limited" | null;
+}
 export interface ArmResult {
+  correction?: ArmCorrection;
   nodes: { node: number; role: string }[];
   translation_node: number | null;
   frames: (ArmFrame | null)[];
@@ -347,6 +358,14 @@ export interface ReachResult {
 /** signal: 새 요청이 나가면 앞의 요청을 취소해 브라우저가 낡은 응답을 기다리지 않게 한다. */
 export const computeReach = async (clip: Clip, signal?: AbortSignal): Promise<ReachResult> =>
   (await request("/reach", { ...json(clip), signal })).json();
+/** 표본 하나의 팔·손목 자세(약 0.1초). 핸들을 끄는 동안 서버와 같은 분담을 미리 보여 주는 데 쓴다. */
+export interface ArmPreview {
+  frame?: number;
+  arm: { nodes: { node: number; role: string }[]; translation_node: number | null; frames: { q: number[][]; t: number[] | null }[] } | null;
+  wrist?: number[] | null;
+}
+export const computeArmPreview = async (clip: Clip & { frame: number }, signal?: AbortSignal): Promise<ArmPreview> =>
+  (await request("/arm_preview", { ...json(clip), signal })).json();
 export const computeAxes = async (clip: Clip, signal?: AbortSignal): Promise<AxesResult> =>
   (await request("/axes", { ...json(clip), signal })).json();
 export interface BuiltFile {
