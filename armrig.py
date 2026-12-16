@@ -12,6 +12,7 @@ below the forearm (``hand_under_arm``: it just follows) or lives in a separate b
 track so it stays glued to the wrist the IK reached.
 """
 
+import contextvars
 import math
 import re
 from dataclasses import dataclass
@@ -887,6 +888,10 @@ class TrackState:
     cancel: object = None  # callable returning True to abandon a preview that a newer request replaced
 
 
+# Set by the server for a request whose client may give up: every track() call inside it stops.
+ABANDONED = contextvars.ContextVar("abandoned", default=None)
+
+
 class Cancelled(Exception):
     """Raised inside track() when TrackState.cancel() says the result is no longer wanted."""
 
@@ -978,7 +983,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     frame_time = lambda n: float(np.interp(n, numbers, times)) + min(n - numbers[0], 0) / 30 + max(n - numbers[-1], 0) / 30
     spans = [(frame_time(x.start), frame_time(x.end), x.deg) for x in options.elbow_ranges if x.end >= x.start]
     for frame_ in frames:
-        if state.cancel is not None and state.cancel():
+        abandoned = state.cancel or ABANDONED.get()
+        if abandoned is not None and abandoned():
             raise Cancelled
         if state.sample_stats is not None:
             state.sample_stats.append((False, None, False))

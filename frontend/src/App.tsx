@@ -1585,7 +1585,7 @@ export function App() {
     }, 2000);
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autosaveKey]);
+  }, [autosaveKey, offline]); // 연결이 돌아오면 실패한 저장을 다시 한다
 
   const videoErr = videoError ? explainVideoError(videoError) : null;
   const outSamples = video ? sampleCount(duration, s.fps) : 0;

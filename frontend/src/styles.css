@@ -81,9 +81,9 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 .last-export { overflow-wrap: anywhere; }
 
 /* 3D 화면이 주인공: 영상은 3D 위의 작은 창이고, 보정은 오른쪽 탭 패널이다. */
-.workbar { flex-wrap: nowrap; padding: 4px 8px; }
+.workbar { flex-wrap: wrap; padding: 4px 8px; }
 .workbar .muted { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40ch; }
-.output-state { flex-direction: row; align-items: baseline; gap: 8px; min-width: 0; }
+.output-state { flex-direction: row; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
 .view-bar { gap: 6px; }
 .view-bar .seg button, .view-bar > button { padding: 3px 8px; }
 .viewopts { position: relative; }

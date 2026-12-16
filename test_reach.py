@@ -296,3 +296,16 @@ def test_elbow_range_changes_only_its_frames(client):
 
     assert change(body["start"], body["end"])[0] > 0.05
     assert max(change(body["end"] + 100, body["end"] + 200)) < 1e-9  # far away: no effect
+
+
+def test_an_abandoned_result_request_stops_solving(client):
+    import server
+
+    body = clip(client)
+    token = armrig.ABANDONED.set(lambda: True)
+    try:
+        with pytest.raises(armrig.Cancelled):
+            server.axes(server.Clip(**body))
+    finally:
+        armrig.ABANDONED.reset(token)
+    assert client.post("/api/axes", json=body).status_code == 200

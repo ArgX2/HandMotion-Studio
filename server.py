@@ -1167,6 +1167,18 @@ def solve_reach(clip, cancelled):
 
 
 @app.post("/api/axes")
+async def solve_axes(clip: Clip, request: Request):
+    # A moved slider replaces the request; left running, the old ones slow the new one down.
+    def work(cancelled):
+        token = armrig.ABANDONED.set(cancelled)
+        try:
+            return axes(clip)
+        finally:
+            armrig.ABANDONED.reset(token)
+
+    return await while_connected(request, work)
+
+
 def axes(clip: Clip):
     r, doc, blob = load_rig(clip.rig)
     if clip.both:
