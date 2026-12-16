@@ -1138,7 +1138,7 @@ export function App() {
   const tabAutoDone = useRef(false);
   // 분석 결과가 처음 나오면 보정 탭을 앞에 보여 준다(그 뒤에는 사용자가 고른 탭을 유지한다).
   useEffect(() => { if (shown && !tabAutoDone.current) { tabAutoDone.current = true; setRightTab("correction"); } }, [shown]);
-  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
+  const correctionCount = (s.wristOffset ? 1 : 0) + (wantShift ? 1 : 0) + (s.arm.elbow ? 1 : 0) + FINGER_NAMES.filter((f) => effectiveCurl(s.fingerCurls, s.fingerCurl ?? 0, f) !== 0).length;
   // 요청 상태: 값을 바꾼 뒤 결과가 올 때까지의 시각(패널에 "계산 중 · N초 경과"를 보인다).
   const busyCorrection = (axesPending || shiftPreview !== undefined) && (touched || correctionCount > 0);
   const [pendingSince, setPendingSince] = useState<number | null>(null);
@@ -1554,6 +1554,8 @@ export function App() {
         `프로젝트 "${pid}" 를 복원했습니다: ${projectSummary(loaded)}. ${p.tracked ? "영상 재분석 없이 저장된 추적 캐시를 사용합니다." : "추적 결과는 저장되어 있지 않으니 ‘구간 분석’을 다시 실행하세요."}${flat ? " (clip.json 형식)" : ""}`,
       );
     });
+  // 저장할 내용 전체를 비교한다: 시점·화각·속도처럼 설정 밖의 값만 바꿔도 자동 저장한다.
+  const autosaveKey = video ? JSON.stringify(projectState()) : "";
   useEffect(() => {
     if (!video) return;
     const id = setTimeout(() => {
@@ -1561,7 +1563,7 @@ export function App() {
     }, 2000);
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s, mapping, locked, excluded, mode, video]);
+  }, [autosaveKey]);
 
   const videoErr = videoError ? explainVideoError(videoError) : null;
   const outSamples = video ? sampleCount(duration, s.fps) : 0;
@@ -1948,7 +1950,7 @@ export function App() {
             resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
             resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
             resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {} }); }}
-            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {} }); setLastEdit("보정 삭제"); }}
+            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, arm: { ...s.arm, elbow: 0 } }); setLastEdit("보정 삭제"); }}
           />
         </div>
         <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>

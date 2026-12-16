@@ -626,8 +626,8 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
 }
 
 /**
- * 프로젝트를 불러올 때의 손 보정. 프로젝트에 값이 있으면 그것을, 없으면(보정 기능이 생기기 전에 저장했거나 보정 없이 저장한 프로젝트)
- * 이 브라우저에 영상별로 기억해 둔 값을 쓴다. 비어 있다고 해서 기억해 둔 값을 지우면 보정이 "자꾸 풀린다".
+ * 프로젝트를 불러올 때의 손 보정. 프로젝트에 항목이 있으면 0·null·빈 객체까지 그대로 쓴다(그 프로젝트는 "보정 없음"이다).
+ * 항목 자체가 없는 예전 프로젝트만 이 브라우저에 영상별로 기억해 둔 값을 가져온다. 섞으면 같은 영상의 다른 프로젝트 보정이 끼어든다.
  */
 export function mergeHandCorrections(
   saved: { wristOffset?: unknown; wristShift?: unknown; fingerCurl?: unknown; fingerCurls?: unknown } | null | undefined,
@@ -637,10 +637,10 @@ export function mergeHandCorrections(
     JSON.stringify({ v: { rot: saved?.wristOffset, shift: saved?.wristShift, curl: saved?.fingerCurl, curls: saved?.fingerCurls } }),
   ).v;
   return {
-    wristOffset: s?.rot ?? stored?.rot ?? null,
-    wristShift: s?.shift ?? stored?.shift ?? null,
-    fingerCurl: s?.curl || stored?.curl || 0,
-    fingerCurls: s?.curls ?? stored?.curls ?? {},
+    wristOffset: saved?.wristOffset !== undefined ? s?.rot ?? null : stored?.rot ?? null,
+    wristShift: saved?.wristShift !== undefined ? s?.shift ?? null : stored?.shift ?? null,
+    fingerCurl: saved?.fingerCurl !== undefined ? s?.curl ?? 0 : stored?.curl ?? 0,
+    fingerCurls: saved?.fingerCurls !== undefined ? s?.curls ?? {} : stored?.curls ?? {},
   };
 }
 

@@ -210,7 +210,7 @@ export function HandPanel(p: HandPanelProps) {
   const cm = (p.wantShift ?? [0, 0, 0]).map((v) => v * 100) as Vec3;
   const hasCurls = Object.keys(p.fingerCurls).length > 0;
   const anyFinger = hasCurls || !!p.fingerCurl;
-  const anyCorrection = !!p.wristOffset || !!p.wantShift || anyFinger;
+  const anyCorrection = !!p.wristOffset || !!p.wantShift || anyFinger || !!p.elbow;
   const limitedFingers = FINGER_NAMES.filter((f) => (p.fingerLimits[f] ?? 0) > 0);
 
   return (
@@ -385,7 +385,7 @@ export function HandPanel(p: HandPanelProps) {
         <button type="button" disabled={!p.canUndo} onClick={p.undo} title="Ctrl+Z">{p.lastEdit ? `${p.lastEdit} 취소` : "실행 취소"}</button>
         <button type="button" disabled={!p.canRedo} onClick={p.redo} title="Shift+Ctrl+Z">다시 실행</button>
         <button type="button" disabled={!anyFinger || !!p.fingerWhy} onClick={p.resetFingers} title="손가락 개별·전체 값을 모두 0으로">손가락 초기화</button>
-        <button type="button" disabled={!anyCorrection || !!p.readOnlyLock} title="이 영상에 저장된 손목 회전·위치·손가락 보정을 모두 지웁니다(실행 취소로 되돌릴 수 있습니다). 팔·필터 같은 편집 설정은 그대로입니다." onClick={p.resetAll}>이 영상의 보정 모두 삭제</button>
+        <button type="button" disabled={!anyCorrection || !!p.readOnlyLock} title="이 영상에 저장된 손목 회전·위치·팔꿈치 방향·손가락 보정을 모두 지웁니다(실행 취소로 되돌릴 수 있습니다). 팔 추적·필터 같은 편집 설정은 그대로입니다." onClick={p.resetAll}>이 영상의 보정 모두 삭제</button>
       </div>
       </div>
     </div>

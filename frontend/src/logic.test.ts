@@ -451,10 +451,14 @@ describe("parseHandCorrections", () => {
 
 describe("mergeHandCorrections", () => {
   const stored = { rot: [0.1, 0, 0, 0.995] as [number, number, number, number], shift: [0, 0.02, 0] as [number, number, number], curl: 20 };
-  it("keeps the remembered values when the project has none (older project, or saved without corrections)", () => {
-    for (const saved of [undefined, {}, { wristOffset: null, wristShift: null, fingerCurl: 0, fingerCurls: {} }]) {
+  it("fills in remembered values only for a project that predates the fields", () => {
+    for (const saved of [undefined, {}]) {
       expect(mergeHandCorrections(saved, stored)).toEqual({ wristOffset: stored.rot, wristShift: stored.shift, fingerCurl: 20, fingerCurls: {} });
     }
+  });
+  it("keeps a project's explicit 'no correction' instead of another project's values", () => {
+    const none = { wristOffset: null, wristShift: null, fingerCurl: 0, fingerCurls: {} };
+    expect(mergeHandCorrections(none, { ...stored, curls: { index: 10 } })).toEqual(none);
   });
   it("prefers the project's own values per field", () => {
     expect(mergeHandCorrections({ wristOffset: [0, 0.2, 0, 0.98], fingerCurl: -10 }, stored)).toEqual({ wristOffset: [0, 0.2, 0, 0.98], wristShift: stored.shift, fingerCurl: -10, fingerCurls: {} });
