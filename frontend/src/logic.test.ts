@@ -4,6 +4,9 @@ import {
   followSingleHand,
   parseWristOffsets,
   parseHandCorrections,
+  mergeHandCorrections,
+  unsupportedCorrectionFields,
+  ignoredCorrectionFields,
   detectedSides,
   analyzeGaps,
   setRangeEdge,
@@ -430,5 +433,39 @@ describe("parseHandCorrections", () => {
   });
   it("저장값이 없거나 JSON이 아니면 빈 객체", () => {
     for (const raw of [null, "", "not json", "[1]", "5"]) expect(parseHandCorrections(raw)).toEqual({});
+  });
+});
+
+describe("mergeHandCorrections", () => {
+  const stored = { rot: [0.1, 0, 0, 0.995] as [number, number, number, number], shift: [0, 0.02, 0] as [number, number, number], curl: 20 };
+  it("keeps the remembered values when the project has none (older project, or saved without corrections)", () => {
+    for (const saved of [undefined, {}, { wristOffset: null, wristShift: null, fingerCurl: 0 }]) {
+      expect(mergeHandCorrections(saved, stored)).toEqual({ wristOffset: stored.rot, wristShift: stored.shift, fingerCurl: 20 });
+    }
+  });
+  it("prefers the project's own values per field", () => {
+    expect(mergeHandCorrections({ wristOffset: [0, 0.2, 0, 0.98], fingerCurl: -10 }, stored)).toEqual({ wristOffset: [0, 0.2, 0, 0.98], wristShift: stored.shift, fingerCurl: -10 });
+  });
+  it("is empty when neither has anything, and ignores damaged values", () => {
+    expect(mergeHandCorrections(undefined, undefined)).toEqual({ wristOffset: null, wristShift: null, fingerCurl: 0 });
+    expect(mergeHandCorrections({ wristOffset: [1, 2], wristShift: "x", fingerCurl: "a" }, null)).toEqual({ wristOffset: null, wristShift: null, fingerCurl: 0 });
+  });
+});
+
+describe("server support for hand corrections", () => {
+  it("finds correction fields missing from the server's Clip schema", () => {
+    const schema = (fields: string[]) => ({ components: { schemas: { Clip: { properties: Object.fromEntries(fields.map((f) => [f, {}])) } } } });
+    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset", "wrist_shift", "finger_curl"]))).toEqual([]);
+    expect(unsupportedCorrectionFields(schema(["video", "wrist_offset"]))).toEqual(["wrist_shift", "finger_curl"]);
+    expect(unsupportedCorrectionFields(schema(["video"]))).toEqual(["wrist_offset", "wrist_shift", "finger_curl"]);
+    expect(unsupportedCorrectionFields(null)).toEqual([]);
+    expect(unsupportedCorrectionFields({ components: {} })).toEqual([]);
+  });
+  it("notices a reply that dropped corrections that were sent", () => {
+    const sent = { wrist_offset: [0.1, 0, 0, 0.99], finger_curl: 10 };
+    expect(ignoredCorrectionFields(sent, { video: "v" })).toEqual(["wrist_offset", "finger_curl"]);
+    expect(ignoredCorrectionFields(sent, { wrist_offset: [0.1, 0, 0, 0.99], wrist_shift: null, finger_curl: 10 })).toEqual([]);
+    expect(ignoredCorrectionFields({}, { video: "v" })).toEqual([]);
+    expect(ignoredCorrectionFields(sent, undefined)).toEqual(["wrist_offset", "finger_curl"]);
   });
 });

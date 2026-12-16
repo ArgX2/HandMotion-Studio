@@ -212,6 +212,8 @@ export interface AxesResult {
   frames: AxesFrame[];
   warnings: string[];
   interpolated: number;
+  /** 서버가 실제로 받아들인 요청 설정(손 보정 항목이 없으면 그 항목을 모르는 예전 서버). */
+  settings?: Record<string, unknown>;
   mapping?: Record<string, number>;
   /** 양손 모드: 손별 결과(오른손/왼손). 검출되지 않은 손은 없다 */
   both?: boolean;
@@ -362,3 +364,13 @@ export const saveProject = async (id: string, state: Record<string, unknown>): P
 export const loadProject = async (id: string): Promise<Record<string, unknown>> =>
   (await request(`/projects/${id}`)).json();
 export const listProjects = async (): Promise<string[]> => (await request("/projects")).json();
+
+/** 실행 중인 서버의 요청 스키마(/openapi.json). 읽지 못하면 null. */
+export const getOpenApi = async (): Promise<unknown> => {
+  try {
+    const res = await fetch("/openapi.json");
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+};
