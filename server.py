@@ -751,6 +751,9 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     m, rows, warnings = poses(clip, r, side)
     rest = rest_of(r, m, clip.selected)
     result = motion.process(rows, clip, rest, warnings)
+    # Keep the existing settings payload byte-identical on uncorrected clips.
+    # The request model still includes this option in the preview cache key.
+    result["settings"]["arm"].pop("twist_bones", None)
     if clip.composite:
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None
