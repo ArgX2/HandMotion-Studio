@@ -14,6 +14,7 @@ track so it stays glued to the wrist the IK reached.
 
 import math
 import re
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -117,6 +118,13 @@ def unit(v):
 
 def reach(l1, l2, angle):
     return math.sqrt(l1 * l1 + l2 * l2 - 2 * l1 * l2 * math.cos(angle))
+
+
+@dataclass
+class BendHistory:
+    """Per continuous run, in world space."""
+    time: float = 0.0
+    pole: np.ndarray | None = None
 
 
 class ArmPlan:
@@ -396,6 +404,9 @@ class ArmPlan:
         *,
         anchor=None,
         pole=None,
+        shoulder_wish=None,
+        history=None,
+        time=0.0,
     ):
         """Local transforms for a wrist target in rig world space.
 
@@ -407,6 +418,8 @@ class ArmPlan:
         delta = {}
         pos = {n: self.pos0[n].copy() for n in self.pos0}
         wish = target - (self.w if anchor is None else anchor)
+        if shoulder_wish is not None:
+            wish = shoulder_wish
         # Shoulder share: clavicle then deltoid lean toward the target.
         want = self.a + wish * self.share
         q_prev = np.eye(3)
@@ -459,7 +472,9 @@ class ArmPlan:
             weight = np.linalg.norm(opposite)
             if weight > 1e-6:
                 lateral = np.dot(opposite, n1)
-                if pole is None:
+                if history is not None:
+                    angle = POLE_ADJUST_LIMIT * 0.18 * lateral
+                elif pole is None:
                     angle = math.atan2(lateral, np.dot(opposite, p1))
                     angle = (
                         np.clip(angle, -POLE_ADJUST_LIMIT, POLE_ADJUST_LIMIT) * weight
@@ -470,6 +485,19 @@ class ArmPlan:
                     angle = POLE_ADJUST_LIMIT * 0.55 * lateral
                 swing_elbow = R.from_rotvec(u1 * angle * correction_strength)
                 p1, n1 = swing_elbow.apply([p1, n1])
+        if history is not None:
+            # Carry the last bend into the current wrist plane. Interpolate
+            # signed twist around the reach axis, even for opposite poles.
+            if history.pole is not None:
+                prev = history.pole - u1 * (history.pole @ u1)
+                if np.linalg.norm(prev) > 1e-8:
+                    twist = math.atan2(prev @ n1, prev @ p1)
+                    extension = np.clip((dist / hi - 0.92) / 0.08, 0, 1)
+                    dt = max(0, time - history.time)
+                    gain = -math.expm1(-dt / (0.085 + 0.20 * extension**2))
+                    remaining = twist - np.clip(twist * gain, -4 * dt, 4 * dt)
+                    p1, n1 = R.from_rotvec(u1 * remaining).apply([p1, n1])
+            history.pole, history.time = p1, time
         along = (self.l1**2 - self.l2**2 + dist**2) / (2 * dist)
         height = math.sqrt(max(self.l1**2 - along**2, 0))
         elbow = a + u1 * along + p1 * height
@@ -534,11 +562,11 @@ def fill(values, times):
     return values
 
 
-def smooth(values, times, amount):
+def smooth(values, times, amount, extra_seconds=0.0):
     """Zero-phase Gaussian smoothing of each continuous run of valid samples."""
     ok = np.isfinite(values).all(axis=1)
     dt = np.median(np.diff(times)) if len(times) > 1 else 1 / 30
-    sigma = (0.045 + 0.15 * amount) / max(dt, 1e-6)
+    sigma = (0.070 + 0.15 * amount + extra_seconds) / max(dt, 1e-6)
     out = values.copy()
     i = 0
     while i < len(values):
@@ -551,6 +579,30 @@ def smooth(values, times, amount):
         out[i:j] = gaussian_filter1d(values[i:j], sigma, axis=0, mode="nearest")
         i = j
     return out
+
+
+def shoulder_motion(plan, positions, times, first_person, shift, smoothing):
+    """Ease in shoulder travel at long reaches or when lifting the hand."""
+    wishes = positions.copy()
+    length = plan.l1 + plan.l2
+    for i, p in enumerate(positions):
+        if not np.isfinite(p).all():
+            continue
+        target, anchor = (plan.first_person_target(p)[:2] if first_person
+                          else (plan.w + p, plan.w))
+        if shift is not None:
+            target = target + shift
+        ray = target - plan.a
+        reach_ratio = np.linalg.norm(ray) / length
+        height = ray @ plan.view_up / length
+        x = np.clip(max((reach_ratio - 0.88) / 0.12, (height - 0.24) / 0.10), 0, 1)
+        wish = target - anchor
+        if first_person:
+            # Reach forward even on lateral paths, without swinging the
+            # clavicle sideways by the full width of the hand movement.
+            wish = 0.2 * wish + ray * max(0, reach_ratio - 0.90) * 0.8
+        wishes[i] = wish * x**2 * (3 - 2 * x)
+    return smooth(wishes, times, smoothing, extra_seconds=0.0825)
 
 
 def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None):
@@ -589,6 +641,11 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         wish = rel * k * options.strength
         positions = fill(wish, times)
         positions = smooth(positions, times, smoothing)
+    shoulders = shoulder_motion(
+        plan, positions, times, options.first_person and options.strength > 0,
+        shift, smoothing,
+    )
+    history = BendHistory()
     rest_q, rest_t = plan.rest()
     nodes = plan.nodes()
     # A detached hand may start at the wrist itself. Its position can still
@@ -608,6 +665,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         i = int(np.searchsorted(times, t + 1e-10, side="right")) - 1
         i = min(max(i, 0), len(times) - 1)
         p = positions[i]
+        shoulder = shoulders[i]
         if (
             i + 1 < len(times)
             and np.isfinite(positions[i + 1]).all()
@@ -615,7 +673,9 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         ):
             f = max(0.0, min(1.0, (t - times[i]) / (times[i + 1] - times[i])))
             p = p * (1 - f) + positions[i + 1] * f
+            shoulder = shoulder * (1 - f) + shoulders[i + 1] * f
         if frame_["missing"] or not np.isfinite(p).all():
+            history = BendHistory()
             if gap == "hold":
                 item = last
             elif gap == "rest":
@@ -634,7 +694,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         direction = None
         if options.correct_from_wrist and options.strength and rotation is not None:
             direction = plan.wrist_parent_rotation @ rotation.apply(plan.palm_axis)
-            if pole is not None:
+            if pole is not None and np.linalg.norm(target - plan.a) > 1e-9:
                 direction = (
                     arc(unit(plan.w - plan.e), unit(target - plan.a)) @ direction
                 )
@@ -646,7 +706,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 )
                 wrist_limited += 1
         q, tr, tip, was = plan.solve(
-            target, direction, options.strength, anchor=anchor, pole=pole
+            target, direction, options.strength, anchor=anchor, pole=pole,
+            shoulder_wish=shoulder, history=history, time=t,
         )
         if rotation is not None:
             parent = plan.parent_world(q)  # once per frame: used by the hold and by the player's correction
