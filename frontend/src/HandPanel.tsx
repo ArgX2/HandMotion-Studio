@@ -42,6 +42,9 @@ export interface HandPanelProps {
   retryApprox: () => void;
   /** 위치를 cm 단위로 조금씩 옮기는 버튼(평면 핸들이 얇아 잡기 어려울 때의 대안). */
   nudge: (axis: 0 | 1 | 2, cm: number) => void;
+  /** 평면 이동 보조(핸들이 안 잡힐 때 손목 둘레 고리를 끌어 고른 평면에서 옮김). */
+  planeAssist: "XY" | "YZ" | "XZ" | null;
+  setPlaneAssist: (p: "XY" | "YZ" | "XZ" | null) => void;
   /** 카메라 구도·좌우 반전 설정으로 이동. */
   jumpToCameraSettings: () => void;
   /** 도달 확인 요청이 실패했을 때(조용히 승인하지 않고 보여 준다). */
@@ -154,7 +157,8 @@ const JOINT_KO: [keyof ArmCorrection["joints"], string][] = [["wrist", "손목"]
 const deg = (v: number) => `${v >= 10 ? Math.round(v) : v.toFixed(1)}°`;
 
 /** 요청한 손목 회전이 얼마나 적용되었고 손목·전완·상완·쇄골·스위블이 어떻게 나눠 맡았는지(서버 요약, 평균 각도). */
-function RotationShare({ c, jump, stale, frame }: { c: ArmCorrection; jump: () => void; stale: boolean; frame: number }) {
+function RotationShare({ c, jump, stale, frame, shifted }: { c: ArmCorrection; jump: () => void; stale: boolean; frame: number; shifted: boolean }) {
+  const dirErr = c.direction_error_deg?.mean ?? null;
   const top = Math.max(30, ...JOINT_KO.map(([k]) => c.joints[k].mean));
   return (
     <details className={`hp-share${stale ? " stale" : ""}`} data-testid="rotation-share" aria-label="손목 회전이 나뉘어 적용된 결과">
@@ -178,7 +182,8 @@ function RotationShare({ c, jump, stale, frame }: { c: ArmCorrection; jump: () =
         <div className="warn" role="status" data-testid="rotation-limited">
           ⚠ 손목이 사람 가동 범위에서 멈춘 표본이 {c.limited}개 있어 요청만큼 돌지 못했습니다. 손등이 거꾸로 보이거나 방향이 어긋나면 수동 회전보다 <b>카메라 구도·좌우 반전</b> 설정이 맞는지 먼저 확인하세요.{" "}
           <button type="button" className="mini" onClick={jump}>카메라 구도 설정으로 이동</button>
-          <span className="muted"> 지금 보는 표본은 {frame}번입니다. 각도를 줄이거나 ‘손목 위치’를 고정하면 덜 어긋납니다.</span>
+          <span className="muted"> 지금 보는 표본은 {frame}번입니다. 각도를 줄이면 덜 어긋납니다.</span>
+          {shifted && dirErr != null && dirErr >= 5 && <span className="muted" data-testid="rotation-shift-hint"> 손목 위치 보정을 함께 쓰면 팔이 손목 이동으로 방향을 맞추는 여유가 줄어 방향 오차(평균 {deg(dirErr)})가 커질 수 있습니다. 위치 보정을 줄이거나 지워 보세요.</span>}
         </div>
       )}
     </details>
@@ -265,7 +270,7 @@ export function HandPanel(p: HandPanelProps) {
           <button type="button" className="mini fixed-h" disabled={!p.wristOffset || !!p.rotWhy} onClick={p.resetRotation} title="손목 회전 보정을 모두 0으로">초기화</button>
         </div>
         <span className="muted why" id="why-rot" hidden={!p.rotWhy}>{p.rotWhy ?? ""}</span>
-        {p.correction && <RotationShare c={p.correction} jump={p.jumpToCameraSettings} frame={p.frameIndex} stale={p.pendingSince != null && Math.abs(p.rotRequestedDeg - p.correction.requested) > 0.5} />}
+        {p.correction && <RotationShare c={p.correction} jump={p.jumpToCameraSettings} frame={p.frameIndex} shifted={!!p.wantShift && p.wantShift.some((v) => Math.abs(v) > 1e-9)} stale={p.pendingSince != null && Math.abs(p.rotRequestedDeg - p.correction.requested) > 0.5} />}
       </fieldset>
 
       <fieldset className="hp-group" aria-describedby="why-pos">
@@ -288,6 +293,13 @@ export function HandPanel(p: HandPanelProps) {
               <button type="button" className="mini" disabled={!!p.posWhy} aria-label={`${ax} 축 −1cm`} onClick={(e) => p.nudge(i as 0 | 1 | 2, e.shiftKey ? -5 : -1)}>{ax}−</button>
               <button type="button" className="mini" disabled={!!p.posWhy} aria-label={`${ax} 축 +1cm`} onClick={(e) => p.nudge(i as 0 | 1 | 2, e.shiftKey ? 5 : 1)}>{ax}+</button>
             </span>
+          ))}
+        </div>
+        <div className="plane-assist" role="group" aria-label="평면에서 끌기(핸들이 잡히지 않을 때)" data-testid="plane-assist">
+          <span className="muted" title="머리 시점처럼 평면 핸들이 화면과 나란해 잡히지 않을 때: 평면을 고르면 손목 둘레에 주황 고리가 생기고, 그 고리 안을 끌면 고른 평면(월드 축)에서 이동합니다.">평면 끌기</span>
+          {(["XY", "YZ", "XZ"] as const).map((pl) => (
+            <button key={pl} type="button" className={"mini" + (p.planeAssist === pl ? " on" : "")} aria-pressed={p.planeAssist === pl} disabled={!!p.posWhy || !(p.gizmoOn && p.gizmoMode === "translate")}
+              title={`손목 둘레의 주황 고리를 끌어 ${pl} 평면에서 옮깁니다(다시 누르면 끔). 이동 핸들이 켜져 있어야 합니다.`} onClick={() => p.setPlaneAssist(p.planeAssist === pl ? null : pl)}>{pl}</button>
           ))}
         </div>
         <span className="muted why" id="why-pos" hidden={!p.posWhy}>{p.posWhy ?? ""}</span>

@@ -158,3 +158,69 @@ describe("위치 보정 한계", () => {
     expect(addShift([-0.95, 0, 0], [-0.2, 0, 0])).toEqual([-1, 0, 0]);
   });
 });
+
+import { Object3D } from "three";
+import { pathLengthWorld } from "./hand3d";
+import { estimateUnit, mmToWorld, metersPerUnit } from "./sizes";
+
+/** 손목→가운뎃손가락 끝마디 사슬(미터 기준 0.09+0.045+0.027): 부모 스케일·단위만 달라진 합성 리그. */
+function rigChain(unit: number, parentScale = 1) {
+  const root = new Object3D();
+  root.scale.setScalar(parentScale);
+  const wrist = new Object3D();
+  root.add(wrist);
+  let o = wrist;
+  for (const len of [0.09, 0.045, 0.027]) {
+    const n = new Object3D();
+    n.position.set(len / unit, 0, 0);
+    o.add(n);
+    o = n;
+  }
+  root.updateMatrixWorld(true);
+  return { wrist, tip: o };
+}
+
+describe("model unit from a synthetic rig", () => {
+  const cases: [string, number, number, number][] = [
+    // 이름, 로컬 단위(1단위=몇 m), 부모 스케일, 기대 mpu
+    ["미터 리그", 1, 1, 1],
+    ["cm 리그", 0.01, 1, 0.01],
+    ["mm 리그", 0.001, 1, 0.001],
+    ["미터 리그에 부모 스케일 100", 1, 100, 0.01],
+    ["cm 리그에 부모 스케일 0.01(월드는 미터)", 0.01, 0.01, 1],
+  ];
+  for (const [name, unit, scale, want] of cases) {
+    it(`${name}: 손 뼈 길이로 단위를 맞춘다`, () => {
+      const { wrist, tip } = rigChain(unit, scale);
+      const len = pathLengthWorld(tip, wrist);
+      const g = estimateUnit(len, 1000); // 반지름 1000(mm 리그 크기)이어도 손 길이가 우선
+      expect(g.mpu).toBe(want);
+      expect(g.source).toBe("hand");
+      expect(g.confident).toBe(true);
+      expect(g.handM! * 100).toBeCloseTo(16.2, 0);
+    });
+  }
+  it("5mm 구는 어느 단위의 리그에서도 손 길이 대비 같은 비율이다", () => {
+    const ratios = cases.map(([, unit, scale]) => {
+      const { wrist, tip } = rigChain(unit, scale);
+      const len = pathLengthWorld(tip, wrist);
+      return mmToWorld(5, estimateUnit(len, 1).mpu) / len;
+    });
+    for (const r of ratios) expect(r).toBeCloseTo(ratios[0], 6);
+  });
+  it("예전 반지름 경계 규칙은 반지름 1000인 mm 리그에서 10배 작게 환산했다(그래서 손 길이를 우선한다)", () => {
+    expect(metersPerUnit(1000)).toBe(0.01);
+    const { wrist, tip } = rigChain(0.001);
+    expect(estimateUnit(pathLengthWorld(tip, wrist), 1000).mpu).toBe(0.001);
+  });
+  it("손 길이가 사람 범위를 벗어나면 믿을 수 없다고 표시하고, 직접 고른 단위가 우선한다", () => {
+    expect(estimateUnit(6.3, 1).confident).toBe(false); // 인치처럼 어중간한 단위
+    expect(estimateUnit(null, 1).confident).toBe(false);
+    expect(estimateUnit(null, 1).source).toBe("radius");
+    const g = estimateUnit(162, 1000, 0.01);
+    expect(g).toMatchObject({ mpu: 0.01, source: "manual", confident: true });
+  });
+  it("이어지지 않은 노드는 NaN", () => {
+    expect(pathLengthWorld(new Object3D(), new Object3D())).toBeNaN();
+  });
+});

@@ -5,8 +5,8 @@ import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
 import { HandPanel } from "./HandPanel";
-import { SphereControl } from "./SphereControl";
-import { SPHERE_KEY, clampSphereMm, parseSphereSizes } from "./sizes";
+import { SphereControl, UnitControl } from "./SphereControl";
+import { SPHERE_KEY, clampSphereMm, parseSphereSizes, parseUnit, type UnitGuess } from "./sizes";
 import type { Swaps } from "./logic";
 import {
   ARM_ESTIMATE_NOTE,
@@ -306,11 +306,11 @@ export function App() {
     // 관절 구 크기는 영상·프로젝트와 무관한 표시 설정이라 브라우저에도 기억한다(깨진 값은 자동 크기).
     let sizes = parseSphereSizes(null);
     try { sizes = parseSphereSizes(localStorage.getItem(SPHERE_KEY)); } catch { /* 저장소가 막힘 */ }
-    return { video: true, joints: true, mesh: true, grid: true, meshOpacity: 1, sphereFingerMm: sizes.finger as number | null, sphereOtherMm: sizes.other as number | null };
+    return { video: true, joints: true, mesh: true, grid: true, meshOpacity: 1, sphereFingerMm: sizes.finger as number | null, sphereOtherMm: sizes.other as number | null, unitMpu: sizes.unit as number | null };
   });
   useEffect(() => {
-    try { localStorage.setItem(SPHERE_KEY, JSON.stringify({ finger: layers.sphereFingerMm, other: layers.sphereOtherMm })); } catch { /* 이번 세션에서만 유지 */ }
-  }, [layers.sphereFingerMm, layers.sphereOtherMm]);
+    try { localStorage.setItem(SPHERE_KEY, JSON.stringify({ finger: layers.sphereFingerMm, other: layers.sphereOtherMm, unit: layers.unitMpu })); } catch { /* 이번 세션에서만 유지 */ }
+  }, [layers.sphereFingerMm, layers.sphereOtherMm, layers.unitMpu]);
   const [fixedCam, setFixedCam] = useState(true);
   const [gizmoOn, setGizmoOn] = useState(false);
   const [gizmoMode, setGizmoMode] = useState<"rotate" | "translate">("rotate");
@@ -832,6 +832,7 @@ export function App() {
       viewer.current?.setExactPose(pose, key);
     }).catch((e: unknown) => {
       if (ctrl.signal.aborted || !previewGate.current.valid(token)) return;
+      if (e instanceof api.ApiError && e.status === 409) return; // 서버가 더 새 요청 때문에 이 계산을 그만두었다(오류가 아님)
       setPreviewFailure(e instanceof api.ApiError && e.status === 404 ? "서버에 /api/arm_preview 가 없습니다(예전 서버)" : errText(e));
     });
   }, []);
@@ -877,11 +878,11 @@ export function App() {
   }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls]);
   useEffect(
     () => {
-      viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity, sphereFingerMm: layers.sphereFingerMm, sphereOtherMm: layers.sphereOtherMm });
-      const a = viewer.current?.sphereInfo().autoMm;
-      if (a != null) setAutoSphereMm(a);
+      viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity, sphereFingerMm: layers.sphereFingerMm, sphereOtherMm: layers.sphereOtherMm, unitMpu: layers.unitMpu });
+      const info = viewer.current?.sphereInfo();
+      if (info) { setAutoSphereMm(info.autoMm); setUnitGuess(info.unit); }
     },
-    [meshInfo, layers.mesh, layers.joints, layers.grid, layers.meshOpacity, layers.sphereFingerMm, layers.sphereOtherMm, rig],
+    [meshInfo, layers.mesh, layers.joints, layers.grid, layers.meshOpacity, layers.sphereFingerMm, layers.sphereOtherMm, layers.unitMpu, rig, effMapping],
   );
   useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
   useEffect(() => viewer.current?.setFov(fov), [fov]);
@@ -1073,6 +1074,7 @@ export function App() {
   // 지금 모델에서 실제로 쓰이는 구 크기(mm): 모델·메시·값이 바뀔 때 뷰어에서 읽는다.
   // 자동 크기만 뷰어(모델 크기·메시)에서 읽고, 사용자가 정한 값은 화면 상태에서 바로 쓴다(뷰어 갱신을 기다리면 한 박자 늦는다).
   const [autoSphereMm, setAutoSphereMm] = useState(0);
+  const [unitGuess, setUnitGuess] = useState<UnitGuess | null>(null);
   const sphereInfo = { autoMm: autoSphereMm, fingerMm: layers.sphereFingerMm ?? autoSphereMm, otherMm: layers.sphereOtherMm ?? autoSphereMm };
   const [rightTab, setRightTab] = useState<"correction" | "settings">("settings");
   const tabAutoDone = useRef(false);
@@ -1151,6 +1153,9 @@ export function App() {
     commitShift(s.wristShift ?? null, true); // 이미 있는 값을 확인만 한다(알림을 지우거나 값을 다시 쓰지 않는다)
   }, [outOfReach, s.wristShift, commitShift]);
   const gizmoModeNow = gizmoMode === "translate" && !armOn ? "rotate" : gizmoMode;
+  const [planeAssist, setPlaneAssist] = useState<"XY" | "YZ" | "XZ" | null>(null);
+  const assistNow = gizmoOn && gizmoModeNow === "translate" ? planeAssist : null;
+  useEffect(() => { void rigReady.current.then(() => viewer.current?.setPlaneAssist(assistNow)); }, [assistNow, gizmoWrist, rig]);
   useEffect(() => {
     void rigReady.current.then(() => viewer.current?.setWristGizmo(gizmoWrist, gizmoModeNow));
   }, [gizmoWrist, gizmoModeNow, rig]);
@@ -1171,21 +1176,29 @@ export function App() {
   corrAppliedRef.current = corrApplied;
   // 서버 결과가 지금 값을 담게 되면 아직 오지 않은 미리보기 응답은 모두 무효로 한다(토큰 폐기).
   useEffect(() => { if (corrApplied) previewGate.current.invalidate(); }, [corrApplied]);
-  // 핸들을 켜면 서버가 이 클립의 팔 계산을 미리 준비하게 조용히 한 번 불러 둔다(첫 호출은 약 1초 걸린다).
+  // 핸들을 켜면 서버가 이 클립의 팔 계산을 지금 보고 있는 표본까지 미리 준비하게 조용히 불러 둔다(이전 이력을 그 표본까지 풀어야 해서 첫 호출이 오래 걸린다).
+  // 표본이 바뀌면(재생 위치 이동) 잠깐 기다렸다가 새 위치로 다시 준비한다: 가장 최근 위치만 남기고 앞선 요청은 취소한다.
   const previewWarm = useRef("");
-  useEffect(() => {
-    if (!gizmoOn || !armOn || !axes) return;
-    const body = reachBody.current();
-    const key = ctxOf(body);
-    if (!body || previewWarm.current === key) return;
-    previewWarm.current = key;
-    api.computeArmPreview({ ...body, frame: 0 }).catch((e: unknown) => {
-      previewWarm.current = "";
-      setPreviewFailure(e instanceof api.ApiError && e.status === 404 ? "서버에 /api/arm_preview 가 없습니다(예전 서버)" : errText(e));
-    });
-  }, [gizmoOn, armOn, axes, rig, video, s.side, s.start, s.end]);
   const curFrameIdx = axes ? Math.max(0, Math.min(axesIndex, axes.count - 1)) : 0;
   frameIdxRef.current = curFrameIdx;
+  useEffect(() => {
+    if (!gizmoOn || !armOn || !axes || dragActive.current) return;
+    const body = reachBody.current();
+    if (!body) return;
+    const key = ctxOf(body) + "|" + curFrameIdx;
+    if (previewWarm.current === key) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      previewWarm.current = key;
+      api.computeArmPreview({ ...body, frame: curFrameIdx }, ctrl.signal).catch((e: unknown) => {
+        if (ctrl.signal.aborted) { if (previewWarm.current === key) previewWarm.current = ""; return; }
+        previewWarm.current = "";
+        if (e instanceof api.ApiError && e.status === 409) return;
+        setPreviewFailure(e instanceof api.ApiError && e.status === 404 ? "서버에 /api/arm_preview 가 없습니다(예전 서버)" : errText(e));
+      });
+    }, previewWarm.current === "" ? 0 : 250);
+    return () => { clearTimeout(timer); ctrl.abort(); };
+  }, [gizmoOn, armOn, axes, rig, video, s.side, s.start, s.end, curFrameIdx]);
   wristNodeRef.current = effMapping.wrist;
   const exactForView = exact && shown === axes && armOn && exact.frame === curFrameIdx && (dragActive.current || !corrApplied) ? exact.pose : null;
   const exactKey = exactForView ? `${exact!.frame}:${exact!.pose.nodes[0]?.q.join(",")}:${exact!.pose.wrist?.q.join(",") ?? ""}` : "";
@@ -1466,11 +1479,12 @@ export function App() {
       }
       setMapping(m);
       if (p.ui) {
-        const pl = p.ui.layers as typeof p.ui.layers & { sphereFingerMm?: unknown; sphereOtherMm?: unknown };
+        const pl = p.ui.layers as typeof p.ui.layers & { sphereFingerMm?: unknown; sphereOtherMm?: unknown; unitMpu?: unknown };
         // 프로젝트에 값이 있으면 쓰고(범위 밖이면 맞춘다), 없으면 이 브라우저의 값을 유지한다.
         setLayers((cur) => ({ ...cur, ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1,
           sphereFingerMm: pl.sphereFingerMm !== undefined ? clampSphereMm(pl.sphereFingerMm) : cur.sphereFingerMm,
-          sphereOtherMm: pl.sphereOtherMm !== undefined ? clampSphereMm(pl.sphereOtherMm) : cur.sphereOtherMm }));
+          sphereOtherMm: pl.sphereOtherMm !== undefined ? clampSphereMm(pl.sphereOtherMm) : cur.sphereOtherMm,
+          unitMpu: pl.unitMpu !== undefined ? parseUnit(pl.unitMpu) : cur.unitMpu }));
         setFixedCam(p.ui.fixedCam);
         setFov(p.ui.fov ?? FOV_DEFAULT);
         setOnly3d(p.ui.only3d ?? false);
@@ -1756,6 +1770,7 @@ export function App() {
             <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} />
           </label>}
               <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
+              <UnitControl guess={unitGuess} value={layers.unitMpu} onChange={(mpu) => setLayers({ ...layers, unitMpu: mpu })} />
               <SphereControl id="sphere-finger" label="손가락 관절 구" value={layers.sphereFingerMm} effectiveMm={sphereInfo.fingerMm} autoMm={sphereInfo.autoMm}
                 disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereFingerMm: mm })} />
               <SphereControl id="sphere-other" label="팔·몸통 관절 구" value={layers.sphereOtherMm} effectiveMm={sphereInfo.otherMm} autoMm={sphereInfo.autoMm}
@@ -1854,6 +1869,7 @@ export function App() {
             staleServer={staleServer} recheckServer={() => { cancelShiftWork(); schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
             rotRequestedDeg={turnDegrees(s.wristOffset ?? null)} frameIndex={curFrameIdx} approx={approxReasons} previewFailure={previewFailure}
             retryApprox={() => { setPreviewFailure(null); setSoftReply([]); previewWarm.current = ""; schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) setSoftSchema(missingOptionalFeatures(doc)); }); setAxesRetry((n) => n + 1); }}
+            planeAssist={planeAssist} setPlaneAssist={setPlaneAssist}
             nudge={(axis, cm) => { const cur = shiftRef.current ?? [0, 0, 0]; const next: Vec3 = [...cur]; next[axis] = Math.round((next[axis] + cm / 100) * 1000) / 1000; setTouched(true); setLastEdit("손목 이동"); commitShift(clampShift(next).every((x) => x === 0) ? null : clampShift(next)); }}
             correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
             jumpToCameraSettings={() => { setShowInput(true); setTimeout(() => { const el = document.getElementById("camera-view"); el?.scrollIntoView({ block: "center" }); el?.focus(); }, 60); }}

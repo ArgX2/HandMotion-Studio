@@ -39,6 +39,7 @@ class Context:
         self.baselines = {}
         self.results = {}
         self.previews = {}
+        self.latest_preview = None
         self.roll_bounds = (None, None)  # latest shift and its braking envelope
 
     def run(self, sample, shift):

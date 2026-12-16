@@ -681,12 +681,14 @@ describe("joint sphere size", () => {
     expect(parseSphereText("999")).toBe(SPHERE_MAX_MM);
   });
   it("parses stored settings defensively", () => {
-    expect(parseSphereSizes('{"finger":5,"other":15}')).toEqual({ finger: 5, other: 15 });
-    expect(parseSphereSizes('{"finger":500,"other":-1}')).toEqual({ finger: SPHERE_MAX_MM, other: SPHERE_MIN_MM });
-    expect(parseSphereSizes("not json")).toEqual({ finger: null, other: null });
-    expect(parseSphereSizes(null)).toEqual({ finger: null, other: null });
-    expect(parseSphereSizes('[1,2]')).toEqual({ finger: null, other: null });
-    expect(parseSphereSizes({ finger: "x" })).toEqual({ finger: null, other: null });
+    expect(parseSphereSizes('{"finger":5,"other":15}')).toEqual({ finger: 5, other: 15, unit: null });
+    expect(parseSphereSizes('{"finger":500,"other":-1}')).toEqual({ finger: SPHERE_MAX_MM, other: SPHERE_MIN_MM, unit: null });
+    expect(parseSphereSizes("not json")).toEqual({ finger: null, other: null, unit: null });
+    expect(parseSphereSizes(null)).toEqual({ finger: null, other: null, unit: null });
+    expect(parseSphereSizes({ unit: 0.001 }).unit).toBe(0.001);
+    expect(parseSphereSizes({ unit: 7 }).unit).toBeNull();
+    expect(parseSphereSizes('[1,2]')).toEqual({ finger: null, other: null, unit: null });
+    expect(parseSphereSizes({ finger: "x" })).toEqual({ finger: null, other: null, unit: null });
   });
 });
 

@@ -208,3 +208,30 @@ def test_position_priority_and_direction_error(client):
     for invalid in (-1, 46):
         bad = dict(body, arm=dict(ARM, wrist_travel_mm=invalid))
         assert client.post("/api/axes", json=bad).status_code == 422
+
+
+def test_superseded_preview_is_abandoned_and_does_not_poison_the_cache(client):
+    """While the user drags only the newest value matters: an older value's history solve stops, and a retry is still exact."""
+    import armrig
+    import server
+    from scipy.spatial.transform import Rotation as R
+
+    def q(a):
+        return R.from_euler("y", a, degrees=True).as_quat().tolist()
+
+    body = clip(client, wrist_offset=q(30))
+    full = client.post("/api/axes", json=body).json()
+    last = len(full["frames"]) - 1
+    with server.REACH_LOCK:
+        ctx = server.reach_context(server.PreviewClip(**dict(body, frame=last)))
+    preview = server.ArmPreview(ctx, server.PreviewClip(**dict(body, frame=last)))
+    with pytest.raises(armrig.Cancelled):
+        preview.at(ctx, last, lambda: True)  # a newer request arrived at once
+    # the HTTP path: the old key's request is dropped (409) when the latest key changed, a later retry is exact
+    ctx.latest_preview = "other"
+    key = (tuple(body["wrist_offset"]), ())
+    ctx.previews[key] = server.ArmPreview(ctx, server.PreviewClip(**dict(body, frame=last)))
+    ctx.latest_preview = key
+    pre = client.post("/api/arm_preview", json=dict(body, frame=last))
+    assert pre.status_code == 200
+    assert pre.json()["arm"]["frames"][0] == full["arm"]["frames"][last]

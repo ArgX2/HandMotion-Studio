@@ -4,7 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 import { clampShift, fingerPreviewExtra } from "./logic";
-import { isFingerRole, metersPerUnit, mmToWorld, worldToMm } from "./sizes";
+import { estimateUnit, isFingerRole, mmToWorld, worldToMm, type UnitGuess } from "./sizes";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
 const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
@@ -168,6 +168,21 @@ export interface Layers3D {
   /** 관절 구 반지름(mm). null/없음이면 자동 크기. 손가락 관절과 그 밖(팔·몸통)을 따로 둔다. */
   sphereFingerMm?: number | null;
   sphereOtherMm?: number | null;
+  /** 직접 고른 모델 단위(1 단위가 몇 m). null/없음이면 손 뼈 길이로 자동 추정. */
+  unitMpu?: number | null;
+}
+
+/** tip 에서 조상 root 까지 부모 사슬의 월드 거리 합(뼈 길이의 합). 사슬이 이어지지 않으면 NaN. */
+export function pathLengthWorld(tip: THREE.Object3D, root: THREE.Object3D): number {
+  tip.updateWorldMatrix(true, false);
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  let sum = 0;
+  for (let o: THREE.Object3D | null = tip; o && o !== root; o = o.parent) {
+    if (!o.parent) return NaN;
+    sum += o.getWorldPosition(a).distanceTo(o.parent.getWorldPosition(b));
+  }
+  return sum;
 }
 
 /** GLB 리그를 그리고 역할별 로컬 회전(XYZW)을 적용하는 Three.js 뷰어. */
@@ -264,6 +279,48 @@ export class Hand3D {
 
   /** 이 정확한 자세가 어떤 끌기 입력(이동: 총 이동 d, 회전: 월드 회전 q)에 대한 것인지. 지금 입력과 다르면 차이만큼을 위에 얹어 최신 입력을 따른다. */
   private exactKey: number[] | null = null;
+  /**
+   * 평면 이동 보조: 머리 시점처럼 평면 핸들(XY·YZ·XZ)이 화면과 거의 나란해 잡히지 않을 때, 손목 둘레의 고리를 끌면 고른 평면에서 이동한다.
+   * 일반 핸들 위에 있을 때는 그 핸들이 우선한다.
+   */
+  private assistPlane: "XY" | "YZ" | "XZ" | null = null;
+  private assistRing: THREE.Mesh | null = null;
+  private static readonly ASSIST_PX = 54;
+  setPlaneAssist(plane: "XY" | "YZ" | "XZ" | null) {
+    this.assistPlane = plane;
+    if (!plane) {
+      if (this.assistRing) { this.scene.remove(this.assistRing); this.assistRing.geometry.dispose(); (this.assistRing.material as THREE.Material).dispose(); this.assistRing = null; }
+      this.renderer.domElement.style.cursor = "";
+    }
+  }
+  /** 손목의 화면 위치에서 pointer(NDC)까지의 거리(CSS px). */
+  private pxFromWrist(pointer: { x: number; y: number }): number {
+    const o = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
+    if (!o) return Infinity;
+    o.updateWorldMatrix(true, false);
+    const p = o.getWorldPosition(new THREE.Vector3());
+    if (p.clone().applyMatrix4(this.camera.matrixWorldInverse).z > 0) return Infinity;
+    const n = p.project(this.camera);
+    return Math.hypot((n.x - pointer.x) * this.host.clientWidth / 2, (n.y - pointer.y) * this.host.clientHeight / 2);
+  }
+  private updateAssistRing() {
+    if (!this.assistPlane || !this.gizmo || this.gizmoMode !== "translate" || this.gizmoWrist == null) { if (this.assistRing) this.assistRing.visible = false; return; }
+    const o = this.objs.get(this.gizmoWrist);
+    if (!o) return;
+    if (!this.assistRing) {
+      this.assistRing = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 48), new THREE.MeshBasicMaterial({ color: 0xff9a1a, transparent: true, opacity: 0.85, depthTest: false, side: THREE.DoubleSide }));
+      this.assistRing.renderOrder = 12;
+      this.scene.add(this.assistRing);
+    }
+    o.updateWorldMatrix(true, false);
+    const p = o.getWorldPosition(new THREE.Vector3());
+    const dist = p.distanceTo(this.camera.position);
+    const worldPerPx = (2 * Math.tan((this.camera.fov * Math.PI) / 360) * dist) / Math.max(1, this.host.clientHeight);
+    this.assistRing.position.copy(p);
+    this.assistRing.quaternion.copy(this.camera.quaternion);
+    this.assistRing.scale.setScalar(Hand3D.ASSIST_PX * worldPerPx);
+    this.assistRing.visible = true;
+  }
   /** 마지막 끌기 입력(놓은 뒤에도 정확한 자세가 새로 올 때까지 유지). */
   private follow: { mode: "translate" | "rotate"; cur: number[] } | null = null;
   setExactPose(p: { nodes: { node: number; q: number[] }[]; translation?: { node: number; t: number[] }; wrist?: { node: number; q: number[] } } | null, key: number[] | null = null) {
@@ -354,6 +411,7 @@ export class Hand3D {
       this.raf = requestAnimationFrame(loop);
       this.resize();
       this.followGizmo();
+      this.updateAssistRing();
       this.renderer.render(this.scene, this.camera);
     };
     loop();
@@ -732,7 +790,36 @@ export class Hand3D {
     this.setCameraMode(this.fixed, true);
   }
 
+  private handCache: { key: string; len: number | null } | null = null;
+  /** 월드 좌표로 잰 손목→가운뎃손가락 끝마디 뼈 길이(월드 단위). 손 뼈를 못 찾으면 null. */
+  private handWorld(): number | null {
+    const ckey = `${this.objs.size}:${this.roleOf.size}:${this.root?.uuid ?? ""}`;
+    if (this.handCache?.key === ckey) return this.handCache.len;
+    const wrists = new Set<THREE.Object3D>();
+    for (const [id, role] of this.roleOf) if (role === "wrist") { const o = this.objs.get(id); if (o) wrists.add(o); }
+    let found: number | null = null;
+    for (const want of ["middle3", "index3", "ring3", "pinky3"]) {
+      for (const [id, role] of this.roleOf) {
+        if (role !== want) continue;
+        const tip = this.objs.get(id);
+        let root: THREE.Object3D | null = tip?.parent ?? null;
+        while (root && !wrists.has(root)) root = root.parent;
+        if (!tip || !root) continue;
+        const len = pathLengthWorld(tip, root);
+        if (Number.isFinite(len) && len > 0) { found = len; break; }
+      }
+      if (found != null) break;
+    }
+    this.handCache = { key: ckey, len: found };
+    return found;
+  }
+  /** 지금 모델의 단위 추정(직접 고른 값이 있으면 그것). */
+  unitGuess(): UnitGuess {
+    return estimateUnit(this.handWorld(), this.radius, this.layers.unitMpu ?? null);
+  }
+
   setMapping(mapping: Record<string, number>, selected: string[], other: Record<string, number> = {}) {
+    this.handCache = null;
     this.roleOf.clear();
     for (const [role, id] of Object.entries(other)) this.roleOf.set(id, role);
     for (const [role, id] of Object.entries(mapping)) this.roleOf.set(id, role);
@@ -1004,6 +1091,15 @@ export class Hand3D {
     g.setMode(this.gizmoMode);
     g.setSpace("world");
     g.setSize(this.gizmoSize());
+    const hover = g.pointerHover.bind(g);
+    g.pointerHover = (pointer: { x: number; y: number } | null) => {
+      hover(pointer as never);
+      const dom = this.renderer.domElement;
+      if (this.assistPlane && this.gizmoMode === "translate" && !g.dragging && pointer) {
+        if (!g.axis && this.pxFromWrist(pointer) <= Hand3D.ASSIST_PX) { g.axis = this.assistPlane; dom.style.cursor = "move"; return; }
+      }
+      if (!g.dragging) dom.style.cursor = "";
+    };
     this.scene.add(this.gizmoProxy, g.getHelper());
     g.attach(this.gizmoProxy);
     g.addEventListener("dragging-changed", (e) => {
@@ -1197,6 +1293,7 @@ export class Hand3D {
     if (this.dashLine) { this.scene.remove(this.dashLine); this.dashLine.geometry.dispose(); this.dashLine = null; }
     this.gizmo.dispose();
     this.gizmo = null;
+    if (this.assistRing) this.assistRing.visible = false;
   }
 
   private applyPose(
@@ -1391,15 +1488,17 @@ export class Hand3D {
   /** 구의 월드 반지름: 사용자가 정한 mm 가 있으면 이 모델의 월드 단위로 환산한 값, 없으면 모델 크기 기준 자동값. */
   private sphereWorldRadius(finger: boolean) {
     const mm = finger ? this.layers.sphereFingerMm : this.layers.sphereOtherMm;
-    return mm != null ? mmToWorld(mm, metersPerUnit(this.radius)) : this.autoSphereWorld();
+    return mm != null ? mmToWorld(mm, this.unitGuess().mpu) : this.autoSphereWorld();
   }
 
   /** 지금 모델에서 실제로 쓰이는 구 반지름(mm)과 자동값(mm). */
   sphereInfo() {
-    const mpu = metersPerUnit(this.radius);
+    const unit = this.unitGuess();
+    const mpu = unit.mpu;
     const auto = worldToMm(this.autoSphereWorld(), mpu);
     return {
       autoMm: auto,
+      unit,
       fingerMm: worldToMm(this.sphereWorldRadius(true), mpu),
       otherMm: worldToMm(this.sphereWorldRadius(false), mpu),
       /** 화면 시험용: 첫 구의 현재 인스턴스 스케일(월드). */

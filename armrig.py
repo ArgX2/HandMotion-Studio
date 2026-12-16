@@ -842,6 +842,11 @@ class TrackState:
     sample_stats: list | None = None
     source: list | None = None
     roll_ranges: dict | None = None
+    cancel: object = None  # callable returning True to abandon a preview that a newer request replaced
+
+
+class Cancelled(Exception):
+    """Raised inside track() when TrackState.cancel() says the result is no longer wanted."""
 
 
 def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None, *, reach_only=False, state=None):
@@ -926,6 +931,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
     last_wrist = state.last_wrist
     max_gap = 0.0
     for frame_ in frames:
+        if state.cancel is not None and state.cancel():
+            raise Cancelled
         if state.sample_stats is not None:
             state.sample_stats.append((False, None, False))
         t = frame_["time"]

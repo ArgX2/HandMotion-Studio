@@ -189,3 +189,5 @@ details.hp-share.stale { opacity: .6; }
 }
 .view-bar .onoff { font-size: 11px; opacity: .8; }
 @media (max-width: 1400px) { .view-bar .seg button, .view-bar > button, .viewopts summary { padding: 3px 5px; font-size: 12px; } .view-bar { gap: 4px; } }
+.plane-assist { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.plane-assist .mini.on { outline: 2px solid #ff9a1a; }

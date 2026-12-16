@@ -1012,14 +1012,15 @@ class ArmPreview:
         for f, pose, stats in zip(frames, poses, self.state.sample_stats):
             self.samples.append((dict(data, frames=[pose]), f["rotations"].get("wrist"), stats))
 
-    def at(self, ctx, i):
+    def at(self, ctx, i, cancel=None):
         with self.lock:
+            self.state.cancel = cancel
             if i >= len(self.samples):
                 self.extend(ctx, i + 1)
                 if ctx.args[5] == "hold" and self.state.last is None and i+1 < len(ctx.frames):
                     # A leading hold takes the first future valid sample.
                     self.samples.clear()
-                    self.state = armrig.TrackState(self.state.has_wrist, roll_ranges=self.state.roll_ranges)
+                    self.state = armrig.TrackState(self.state.has_wrist, roll_ranges=self.state.roll_ranges, cancel=cancel)
                     self.extend(ctx, len(ctx.frames))
             arm, wrist, (limited, sample, held) = self.samples[i]
             arm = dict(arm, limited=int(limited))
@@ -1043,7 +1044,15 @@ def arm_preview(clip: PreviewClip):
         ctx.previews[key] = preview
         if len(ctx.previews) > 3:
             ctx.previews.pop(next(iter(ctx.previews)))
-    return preview.at(ctx, i)
+        # Only the newest value matters while the user drags: an older value's history solve is abandoned.
+        ctx.latest_preview = key
+    try:
+        return preview.at(ctx, i, lambda: ctx.latest_preview != key)
+    except armrig.Cancelled:
+        with REACH_LOCK:  # its solver state stopped half way: drop it rather than reuse it
+            if ctx.previews.get(key) is preview:
+                del ctx.previews[key]
+        raise HTTPException(status_code=409, detail="superseded by a newer preview request")
 
 
 @app.post("/api/reach")
