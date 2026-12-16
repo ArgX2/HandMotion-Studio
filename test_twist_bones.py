@@ -99,15 +99,20 @@ def test_preview_axes_and_glb_emit_only_active_helpers(client):
         return response
 
     disabled = {"enabled": True, "twist_bones": False}
-    for endpoint in ("axes", "glb"):
-        plain = get(endpoint, body).content
-        assert plain == get(endpoint, dict(body, arm=disabled)).content
-        identity = get(endpoint, dict(body, wrist_offset=[0, 0, 0, 1]))
-        if endpoint == "glb":
-            assert plain == identity.content
-        else:
-            # settings echoes the supplied identity quaternion.
-            assert get(endpoint, body).json()["arm"] == identity.json()["arm"]
+    off = dict(body, arm=disabled)
+    plain = get("axes", off).json()
+    active = get("axes", body).json()
+    assert active["frames"] == plain["frames"]
+    assert get("axes", dict(off, wrist_offset=[0, 0, 0, 1])).json()["arm"] == plain["arm"]
+    assert get("glb", off).content == get("glb", dict(off, wrist_offset=[0, 0, 0, 1])).content
+    original = roundtrip_report.tracks(*rig.unpack(get("glb", off).content))
+    added = roundtrip_report.tracks(*rig.unpack(get("glb", body).content))
+    assert added.keys() - original.keys() == {(i, "rotation") for i in ids}
+    for key, track in original.items():
+        assert all(np.array_equal(a, b) for a, b in zip(track, added[key]))
+    for node in ids[2:]:  # the synthetic elbow is a pure hinge
+        rest = R.from_quat(doc["nodes"][node]["rotation"])
+        assert (R.from_quat(added[node, "rotation"][1]) * rest.inv()).magnitude().max() > 1e-5
     body["wrist_offset"] = R.from_euler("y", 80, degrees=True).as_quat().tolist()
     arm = get("axes", body).json()["arm"]
     preview = get("arm_preview", dict(body, frame=0)).json()["arm"]
@@ -132,3 +137,20 @@ def test_helper_switch_does_not_change_a_rig_without_helpers(client):
         original = client.post(endpoint, json=off)
         assert original.is_success
         assert client.post(endpoint, json=body).content == original.content
+
+
+def test_roll_brakes_before_tracked_wrist_reaches_pronation_limit():
+    doc, _ = helpers("Right")
+    r = rig.Rig(doc)
+    fix = wristfix.WristFix(r, r.auto("Right"), R.identity())
+    frames = []
+    for i, twist in enumerate([fix.twist_centre]*3 + [fix.twist_window[1] - 1]):
+        q = fix.rotation([twist, 0, 0]).as_quat().tolist()
+        frames.append(dict(time=i/60, missing=False, rotations={"wrist": q}))
+    limits = fix.roll_ranges(frames)
+    for i, f in enumerate(frames):
+        assert limits[f["time"]][1] == pytest.approx(
+            wristfix.WRIST_TWIST_TARGET + 1 + (3-i)*wristfix.ROLL_SPEED/60
+        )
+    frames[2]["missing"] = True
+    assert fix.roll_ranges(frames)[0][1] == wristfix.ROLL_LIMIT

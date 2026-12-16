@@ -47,7 +47,6 @@ SWIVEL_SPEED = 120.0  # degrees / second
 ROLL_SPEED = 240.0
 # With weighted helpers the forearm can carry more of a manual turn without
 # concentrating it at the elbow. These do not change the anatomical windows.
-SKIN_ROLL_SHARE = 0.80
 SKIN_SWIVEL_SHARE = 0.30
 SKIN_SWIVEL_LIMIT = 30.0
 WRIST_TWIST_TARGET = 25.0
@@ -159,7 +158,104 @@ class WristFix:
         rel = R.from_rotvec([flexion, 0, deviation]) * R.from_rotvec([0, twist, 0])
         return self.wrist_rest * R.from_matrix(self.axes @ rel.as_matrix() @ self.axes.T)
 
-    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False):
+    def roll_ranges(self, frames):
+        """Brake before tracking narrows the future pronation window.
+
+        Work backwards over uncorrected local wrists. The range always
+        contains zero. Intersecting with the next reachable interval lets
+        the forward solver respect both the speed limit and the wrist cap.
+        """
+        ranges = {}
+        low, high = self.twist_window
+        next_time = None
+        for f in reversed(frames):
+            wrist = (f.get("rotations") or {}).get("wrist")
+            if f["missing"] or wrist is None:
+                next_time = None
+                continue
+            t = f["time"]
+            raw = self.angles(R.from_quat(wrist))[0]
+            base = self.twist_centre + (raw - self.twist_centre + 180) % 360 - 180
+            lo = (low - base if base >= low else -SLACK["twist"]) - WRIST_TWIST_TARGET
+            hi = (high - base if base <= high else SLACK["twist"]) + WRIST_TWIST_TARGET
+            if next_time is not None:
+                step = ROLL_SPEED * (next_time - t)
+                lo = max(lo, ranges[next_time][0] - step)
+                hi = min(hi, ranges[next_time][1] + step)
+            ranges[t] = max(lo, -ROLL_LIMIT), min(hi, ROLL_LIMIT)
+            next_time = t
+        return ranges
+
+    def fit_skin(self, rot, around, bends, relative, fore_axis, swivel,
+                 previous, dt, base, lo, hi, preferred, roll_range):
+        """Search the reachable rolls. Project each goal in quaternion space.
+
+        With a flexed hand, clipping twist and then retaining the original
+        swing can send the palm far from its target. For a chosen twist,
+        remove that twist from the goal, project onto the swing plane and
+        only then bound flexion and deviation.
+        """
+        low, high = roll_range or (-ROLL_LIMIT, ROLL_LIMIT)
+        if previous is not None:
+            low = max(low, previous[1] - ROLL_SPEED * dt)
+            high = min(high, previous[1] + ROLL_SPEED * dt)
+        rolls = np.linspace(low, high, 1 + max(1, int(np.ceil((high-low)/2))))
+        # In wrist coordinates a roll is about +Y. Apply the inverse roll to
+        # every candidate goal, broadcasting over swivel rows and roll columns.
+        x, y, z, w = relative.as_quat().T[:, :, None]
+        c, s = np.cos(np.radians(rolls)/2), np.sin(np.radians(rolls)/2)
+        gx, gy, gz, gw = c*x-s*z, c*y-s*w, c*z+s*x, c*w+s*y
+        # Bound total pronation and the local contribution independently.
+        raw = np.degrees(2*np.arctan2(y, w))
+        bottom = np.maximum(lo[0], base[0]+rolls-WRIST_TWIST_TARGET)
+        top = np.minimum(hi[0], base[0]+rolls+WRIST_TWIST_TARGET)
+        # If tracked motion changes the admissible window faster than roll
+        # can follow, preserve the anatomical window and minimise overshoot.
+        valid = bottom <= top + 1e-8
+        if not valid.any():
+            valid = bottom-top <= (bottom-top).min()+1e-8
+            top = bottom = np.clip(base[0]+rolls, lo[0], hi[0])
+        centre = (bottom+top)/2
+        total = centre + (raw-centre+180) % 360 - 180
+        # A clipped swing may be closer to the goal with a different twist.
+        # Compare the exact decomposition, interval edges and centre.
+        twist = np.stack([np.clip(total, bottom, top), *[
+            np.broadcast_to(v, total.shape) for v in (bottom, centre, top)
+        ]]) - rolls
+        ct, st = np.cos(np.radians(twist)/2), np.sin(np.radians(twist)/2)
+        sx, sz, sw = gx*ct+gz*st, gz*ct-gx*st, gw*ct+gy*st
+        radius = np.hypot(sx, sz)
+        scale = np.degrees(2*np.arctan2(radius, abs(sw))) / np.maximum(radius, 1e-12)
+        scale = np.where(sw < 0, -scale, scale)
+        fx = np.clip(sx*scale, lo[1], hi[1])
+        dz = np.clip(sz*scale, lo[2], hi[2])
+        # Near a half-turn the projected swing can flip. Also evaluate
+        # the tracked swing and a halfway bend.
+        fx = np.concatenate((fx, (fx + base[1])/2, np.broadcast_to(base[1], fx.shape)))
+        dz = np.concatenate((dz, (dz + base[2])/2, np.broadcast_to(base[2], dz.shape)))
+        ct, st, twist = [np.tile(v, (3,1,1)) for v in (ct,st,twist)]
+        length = np.hypot(fx, dz)
+        k = np.sin(np.radians(length)/2) / np.maximum(length, 1e-12)
+        ax, az, aw = fx*k, dz*k, np.cos(np.radians(length)/2)
+        qx, qy, qz, qw = ax*ct-az*st, aw*st, az*ct+ax*st, aw*ct
+        # Squared chord distances on SO(3), independent of quaternion sign.
+        target = 1 - (qx*gx+qy*gy+qz*gz+qw*gw)**2
+        a, b, c, d = R.from_matrix(
+            self.axes.T @ (self.wrist_rest.inv()*rot).as_matrix() @ self.axes
+        ).as_quat()
+        local = 1 - (qx*a+qy*b+qz*c+qw*d)**2
+        score = 8*target + local + 1e-5*(swivel[:, None]-preferred)**2
+        score[:, :, ~valid] = np.inf
+        exact = target < 1e-12
+        if np.any(exact & np.isfinite(score)):
+            score[~exact] = np.inf
+        k, i, j = np.unravel_index(np.argmin(score), score.shape)
+        chosen = rolls[j]
+        move = bends[i] * R.from_rotvec(fore_axis * chosen, degrees=True)
+        wrist = self.rotation([twist[k,i,j], fx[k,i,j], dz[k,i,j]])
+        return wrist, not exact[k,i,j], around[i], move, (swivel[i], chosen, twist[k,i,j]+chosen)
+
+    def share(self, rot, parent, reach_axis, fore_axis, previous, dt, fore_turn, distribute=False, roll_range=None):
         """Choose a bounded elbow swivel and forearm roll, then solve the wrist.
 
         Evaluate the possible bends together in the anatomical wrist basis.
@@ -199,6 +295,9 @@ class WristFix:
         around = R.from_rotvec(swivel[:, None] * reach_axis, degrees=True)
         bends = around * fore_turn
         relative = world.inv() * bends.inv() * goal
+        if distribute:
+            return self.fit_skin(rot, around, bends, relative, fore_axis,
+                                 swivel, previous, dt, base, lo, hi, preferred, roll_range)
         _, y, _, w = relative.as_quat().T
         raw = 2 * np.arctan2(y, w)
         # At the antipode both ends of the twist window may be equally
@@ -215,8 +314,7 @@ class WristFix:
         centre = 0 if previous is None else roll0
         optimal = centre + (optimal - centre + 180) % 360 - 180
         swing_weight = min(1, np.linalg.norm(np.cross(turn, fore_axis)) / 55)
-        fraction = SKIN_ROLL_SHARE if distribute else ROLL_SHARE
-        share = fraction + (1 - fraction) * swing_weight
+        share = ROLL_SHARE + (1 - ROLL_SHARE) * swing_weight
         desired = share * optimal
         # If pronation is exhausted, do not roll the forearm past the
         # accepted turn and force the wrist to counter-rotate it.
@@ -226,12 +324,6 @@ class WristFix:
         # Try smaller rolls as well: a roll can turn flexion into a more
         # restricted deviation. Include zero to preserve feasible hand poses.
         roll = desired[:, None] * np.linspace(0, 1, 9)
-        if distribute:
-            extra = np.clip(total, lo[0], hi[0]) - base[0]
-            # Test the boundary as well as the usual roll candidates so
-            # discretization cannot push an attainable turn past the target.
-            boundary = np.clip(desired, extra - WRIST_TWIST_TARGET, extra + WRIST_TWIST_TARGET)
-            roll = np.column_stack((roll, np.clip(boundary, -ROLL_LIMIT, ROLL_LIMIT)))
         if previous is not None:
             step = ROLL_SPEED * dt
             roll = np.clip(roll, roll0 - step, roll0 + step)
@@ -250,11 +342,6 @@ class WristFix:
         if previous is not None:
             cost += 0.0002 * (swivel[:, None] - last)**2
         feasible = excess <= 1e-16
-        if distribute:
-            over = np.maximum(abs(extra[:, None] - roll) - WRIST_TWIST_TARGET, 0)
-            cost += 0.02 * over**2
-            if np.any(feasible & (over < 1e-8)):
-                feasible &= over < 1e-8
         if feasible.any():
             cost[~feasible] = np.inf
         i, j = np.unravel_index(np.argmin(cost), cost.shape)

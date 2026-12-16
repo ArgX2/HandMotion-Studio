@@ -45,6 +45,7 @@ ROLE_OF_BRANCH = "handroot"
 class ArmOptions(BaseModel):
     enabled: bool = False
     twist_bones: bool = True
+    wrist_travel_mm: float = Field(default=45, ge=0, le=45, allow_inf_nan=False)
     correct_from_wrist: bool = False
     first_person: bool = False
     strength: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
@@ -600,7 +601,7 @@ class ArmPlan:
             out[b] = R.from_matrix(rigmod.orientation(mpar).T @ rot).as_quat()
         return out, translation
 
-    def swing_assist(self, pose, turn, previous, dt):
+    def swing_assist(self, pose, turn, previous, dt, travel):
         """Change the reach ray and elbow flexion within a small wrist sphere.
 
         In the elbow plane, changing reach length changes the angle between
@@ -612,7 +613,7 @@ class ArmPlan:
         d = np.linalg.norm(t - a)
         pole = e - a - u * ((e - a) @ u)
         height = np.linalg.norm(pole)
-        if height < 1e-8:
+        if height < 1e-8 or travel == 0:
             return a, t, R.identity(), R.identity(), np.zeros(3)
         pole /= height
         normal = np.cross(u, pole)
@@ -621,7 +622,7 @@ class ArmPlan:
         lateral = np.cross(rv, f)
         amount = np.linalg.norm(lateral)
         weight = min(1, amount / math.radians(60))
-        budget = min(WRIST_TRAVEL, 0.14 * (self.l1 + self.l2)) * weight
+        budget = travel * weight
         # Choose the most useful bend plane before taking the derivative.
         # d(forearm direction)/d(reach) has a radial term from the cosine
         # rule and two tangential terms from transporting the bend plane.
@@ -667,13 +668,13 @@ class ArmPlan:
             return shoulder, socket, v, length, socket + v * length
 
         shoulder, socket, v, length, tip = project(1)
-        if np.linalg.norm(tip - t) > WRIST_TRAVEL + 1e-10:
+        if np.linalg.norm(tip - t) > travel + 1e-10:
             # Back off continuously when a joint cap would push the hand
             # outside its allowed travel. Zero is the original solved pose.
             lo, hi = 0.0, 1.0
             for _ in range(10):
                 mid = (lo + hi) / 2
-                if np.linalg.norm(project(mid)[-1] - t) <= WRIST_TRAVEL:
+                if np.linalg.norm(project(mid)[-1] - t) <= travel:
                     lo = mid
                 else:
                     hi = mid
@@ -691,7 +692,7 @@ class ArmPlan:
         fore = R.from_matrix(arc(transport.apply(f), unit(v * length - new_upper))) * transport
         return socket, tip, upper, fore, offset
 
-    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False):
+    def share_correction(self, fix, pose, rotation, parent, previous, dt, distribute=False, travel=WRIST_TRAVEL, roll_range=None):
         a, e, t = pose["shoulder"], pose["elbow"], pose["tip"]
         delta = pose["delta"]
         fore = self.ids["forearm"]
@@ -702,11 +703,11 @@ class ArmPlan:
             rotation = virtual.inv() * parent * rotation
             parent = virtual
         socket, tip, upper, fore_turn, offset = self.swing_assist(
-            pose, fix.delta, None if previous is None else previous[3], dt,
+            pose, fix.delta, None if previous is None else previous[3], dt, travel,
         )
         local, held, swing, move, state = fix.share(
             rotation, parent, unit(tip - socket), unit(t - e),
-            None if previous is None else previous[:3], dt, fore_turn, distribute,
+            None if previous is None else previous[:3], dt, fore_turn, distribute, roll_range,
         )
         if "clavicle" in self.order and self.share:
             n = self.ids["clavicle"]
@@ -726,7 +727,9 @@ class ArmPlan:
         delta[up] = (swing * upper).as_matrix() @ delta[up]
         delta[fore] = move.as_matrix() @ delta[fore]
         q, tr = self.transforms(delta, tip)
-        pose["applied"] = np.degrees((move * parent * local * (parent * rotation).inv()).magnitude())
+        applied = move * parent * local * (parent * rotation).inv()
+        pose["applied"] = np.degrees(applied.magnitude())
+        pose["error"] = np.degrees((applied * fix.delta.inv()).magnitude())
         pose["travel"] = np.linalg.norm(tip - t) * 1000
         if self.branch == self.wrist:
             # The combined channel also contains the forearm's world swing.
@@ -812,11 +815,12 @@ def correction_summary(fix, samples, held):
     def stats(values):
         return dict(min=float(values.min()), mean=float(values.mean()), max=float(values.max()))
 
-    applied, travel, *angles = np.asarray(samples).T
+    applied, travel, error, *angles = np.asarray(samples).T
     roles = ("wrist", "forearm", "upperarm", "clavicle", "swivel")
     return {
         "requested": float(np.degrees(fix.delta.magnitude())),
         "applied": stats(applied),
+        "direction_error_deg": stats(error),
         "displacement_mm": stats(travel),
         "joints": {role: stats(values) for role, values in zip(roles, angles)},
         "limited": held,
@@ -824,7 +828,23 @@ def correction_summary(fix, samples, held):
     }
 
 
-def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None, *, reach_only=False):
+@dataclass
+class TrackState:
+    """History for continuing a single correction in chronological order."""
+    has_wrist: bool
+    history: BendHistory | None = None
+    last: tuple | None = None
+    last_wrist: np.ndarray | None = None
+    previous_share: tuple | None = None
+    previous_time: float = 0.0
+    segments: list | None = None
+    hemisphere: dict | None = None
+    sample_stats: list | None = None
+    source: list | None = None
+    roll_ranges: dict | None = None
+
+
+def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, wrist_fix=None, shift=None, *, reach_only=False, state=None):
     """Per output sample arm transforms.
 
     rows: source rows with time and optional position (video metres). A row with
@@ -864,33 +884,50 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         plan, positions, times, options.first_person and options.strength > 0,
         shift, smoothing,
     )
-    history = BendHistory()
+    if state is None:
+        state = TrackState(any("wrist" in (f.get("rotations") or {}) for f in frames))
+    history = state.history or BendHistory()
+    travel = min(options.wrist_travel_mm / 1000, 0.14 * (plan.l1 + plan.l2))
+    if shift is not None and np.any(shift) and "wrist_travel_mm" not in options.model_fields_set:
+        travel = 0.0
     rest_q, rest_t = plan.rest()
     nodes = plan.nodes()
     roles = plan.roles()
     segments = []
-    has_wrist = any("wrist" in (f.get("rotations") or {}) for f in frames)
-    if options.twist_bones and wrist_fix is not None and has_wrist:
-        segments = plan.twist_segments(m)
+    has_wrist = state.has_wrist
+    if options.twist_bones and has_wrist and not reach_only:
+        if state.segments is None:
+            state.segments = plan.twist_segments(m)
+        segments = state.segments
         for segment in segments:
             for node, (_, rest) in segment.helpers.items():
                 nodes.append(node)
                 roles.append(f"twist_{node}")
                 rest_q[node] = rest.as_quat()
+    if segments and wrist_fix is not None and state.roll_ranges is None:
+        # Preview chunks need the same future braking distances as a full solve.
+        baseline = [dict(time=f["time"], missing=f["missing"], axes={},
+                         rotations=(f.get("rotations") or {}).copy())
+                    for f in (state.source or frames)]
+        track(plan, m, rows, baseline, options.model_copy(update={"twist_bones": False}),
+              smoothing, gap, [], tilt, shift=shift)
+        state.roll_ranges = wrist_fix.roll_ranges(baseline)
     # A detached hand may start at the wrist itself. Its position can still
     # come from IK, but the wrist rotation must be emitted in just one track.
     combine_wrist = plan.branch == plan.wrist and has_wrist
     out = []
-    last = None
+    last = state.last
     limited = 0
     wrist_limited = 0
     fix_held = 0
     corrections = []
-    previous_share = None
-    previous_time = 0.0
-    last_wrist = None
+    previous_share = state.previous_share
+    previous_time = state.previous_time
+    last_wrist = state.last_wrist
     max_gap = 0.0
     for frame_ in frames:
+        if state.sample_stats is not None:
+            state.sample_stats.append((False, None, False))
         t = frame_["time"]
         i = int(np.searchsorted(times, t + 1e-10, side="right")) - 1
         i = min(max(i, 0), len(times) - 1)
@@ -965,7 +1002,8 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                 before, wrist_before = q, rotation
                 q, tr, rotation, held, previous_share = plan.share_correction(
                     wrist_fix, pose, rotation, parent, previous_share, max(0, t - previous_time),
-                    distribute=bool(segments),
+                    distribute=bool(segments), travel=travel,
+                    roll_range=(state.roll_ranges or {}).get(t),
                 )
                 previous_time = t
                 fix_held += held
@@ -978,7 +1016,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
                     else:
                         angles.append(0.0)
                 corrections.append((
-                    pose["applied"], pose["travel"],
+                    pose["applied"], pose["travel"], pose["error"],
                     np.degrees((rotation * wrist_before.inv()).magnitude()),
                     *angles, abs(previous_share[0]),
                 ))
@@ -994,6 +1032,10 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             else:
                 end = R.from_quat(q[segment.end])
             segment.apply(q, end if end is not None else segment.end_rest)
+        if state.sample_stats is not None:
+            corrected = wrist_fix is not None and rotation is not None
+            state.sample_stats[-1] = (was, corrections[-1] if corrected else None,
+                                      held if corrected else False)
         limited += was
         max_gap = max(max_gap, float(np.linalg.norm(tip - target)))
         last = (q, tr)
@@ -1004,7 +1046,7 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
         first = next((x for x in out if x is not None), (rest_q, rest_t))
         out = [first if x is None else x for x in out]
     # Keep quaternions on one hemisphere so interpolation takes the short way.
-    prev = None
+    prev = state.hemisphere
     for item in out:
         if item is None:
             continue
@@ -1013,6 +1055,9 @@ def track(plan, m, rows, frames, options, smoothing, gap, warnings, tilt=None, w
             if prev is not None and np.dot(q[n], prev[n]) < 0:
                 q[n] = -q[n]
         prev = q
+    state.history, state.last, state.last_wrist = history, last, last_wrist
+    state.previous_share, state.previous_time = previous_share, previous_time
+    state.hemisphere = prev
     if limited:
         warnings.append(
             f"팔 도달 범위·관절 한계 때문에 {limited}개 프레임의 손목 위치를 제한했습니다"

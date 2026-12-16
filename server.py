@@ -1,4 +1,3 @@
-import copy
 import hashlib
 import json
 import logging
@@ -751,9 +750,9 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     m, rows, warnings = poses(clip, r, side)
     rest = rest_of(r, m, clip.selected)
     result = motion.process(rows, clip, rest, warnings)
-    # Keep the existing settings payload byte-identical on uncorrected clips.
-    # The request model still includes this option in the preview cache key.
+    # Keep the legacy settings payload. Both controls remain in the cache key.
     result["settings"]["arm"].pop("twist_bones", None)
+    result["settings"]["arm"].pop("wrist_travel_mm", None)
     if clip.composite:
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None
@@ -798,6 +797,13 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
     if clip.arm.enabled and not clip.composite:
         try:
             plan = arm_plan(clip, r, m, side)
+            state = None
+            if mine:
+                # Reuse the just-computed source poses for the first drag.
+                # track rewrites wrist channels, so snapshot those beforehand.
+                with REACH_LOCK:
+                    ctx = reach_context(clip, (r, m, rows, result["frames"], plan))
+                state = preview_state(ctx, clip)
             if fix is not None:
                 fix = wristfix.build(r, m, clip.wrist_offset, plan.e)
             arm = armrig.track(
@@ -812,7 +818,13 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
                 camera.camera_tilt(clip.roll, clip.pitch),
                 fix,
                 shift,
+                state=state,
             )
+            if state is not None and state.segments:
+                if fix is None:
+                    neutral = wristfix.WristFix(r, m, R.identity(), plan.e)
+                    state.roll_ranges = neutral.roll_ranges(result["frames"])
+                ctx.roll_bounds = (tuple(clip.wrist_shift or []), state.roll_ranges)
             fix = None  # the arm track already added it under the animated forearm
             if not plan.alignment["aligned"]:
                 warnings.append(
@@ -924,25 +936,31 @@ REACH_CACHE_SIZE = 4
 REACH_LOCK = threading.Lock()
 
 
-def reach_context(clip):
+def reach_context(clip, prepared=None):
     """The cached clip setup (hand poses, plan, filtered frames) shared by /api/reach and /api/arm_preview. None without arm roles.
     Call with REACH_LOCK held."""
-    key = clip.model_dump_json(
+    key = (DATA, "wrist_travel_mm" in clip.arm.model_fields_set, clip.model_dump_json(
         exclude={"wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "composite", "frame"}
-    )
+    ))
     ctx = REACH_CACHE.pop(key, None)
     if ctx is None:
-        r = load_rig(clip.rig)[0]
-        m, rows, warnings = poses(clip, r, clip.side)
-        result = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)
-        try:
-            plan = arm_plan(clip, r, m, clip.side)
-        except AppError as e:
-            if e.issue.code != "ARM_ROLES_MISSING":
-                raise
-            return None
+        if prepared is None:
+            r = load_rig(clip.rig)[0]
+            m, rows, warnings = poses(clip, r, clip.side)
+            frames = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)["frames"]
+            try:
+                plan = arm_plan(clip, r, m, clip.side)
+            except AppError as e:
+                if e.issue.code != "ARM_ROLES_MISSING":
+                    raise
+                return None
+        else:
+            r, m, rows, frames, plan = prepared
+        samples = [dict(time=f["time"], missing=f["missing"],
+                        rotations={"wrist": f["rotations"]["wrist"]}
+                        if "wrist" in (f.get("rotations") or {}) else {}) for f in frames]
         ctx = reach.Context(
-            plan, m, rows, result["frames"], clip.arm, clip.smoothing, clip.gap,
+            plan, m, rows, samples, clip.arm, clip.smoothing, clip.gap,
             camera.camera_tilt(clip.roll, clip.pitch),
         )
         ctx.rig = r
@@ -956,30 +974,76 @@ class PreviewClip(Clip):
     frame: int = Field(default=0, ge=0)  # output sample whose arm pose is wanted
 
 
+def preview_state(ctx, clip):
+    state = armrig.TrackState(any("wrist" in f["rotations"] for f in ctx.frames))
+    shift, bounds = ctx.roll_bounds
+    if shift == tuple(clip.wrist_shift or []):
+        state.roll_ranges = bounds
+    return state
+
+
+class ArmPreview:
+    """Solved prefix and its continuation state, for exactly one offset/shift."""
+
+    def __init__(self, ctx, clip):
+        plan, m, *_ = ctx.args
+        self.fix = wristfix.build(ctx.rig, m, clip.wrist_offset, plan.e)
+        self.shift = np.asarray(clip.wrist_shift) if any(clip.wrist_shift or []) else None
+        self.state = preview_state(ctx, clip)
+        self.shift_key = tuple(clip.wrist_shift or [])
+        self.samples = []
+        self.lock = threading.Lock()
+
+    def extend(self, ctx, end):
+        plan, m, rows, options, smoothing, gap, tilt = ctx.args
+        # Keep the entire source for zero-phase filters. Only the chronological
+        # IK pass is incremental. No finger or axis data needs copying.
+        frames = [dict(f, axes={}, rotations=f["rotations"].copy())
+                  for f in ctx.frames[len(self.samples):end]]
+        self.state.source = ctx.frames
+        self.state.sample_stats = []
+        arm = armrig.track(plan, m, rows, frames, options, smoothing, gap, [], tilt,
+                           self.fix, self.shift, state=self.state)
+        if self.state.roll_ranges is not None:
+            ctx.roll_bounds = (self.shift_key, self.state.roll_ranges)
+        data = armrig.to_json(arm)
+        poses = data.pop("frames")
+        data.pop("correction", None)
+        for f, pose, stats in zip(frames, poses, self.state.sample_stats):
+            self.samples.append((dict(data, frames=[pose]), f["rotations"].get("wrist"), stats))
+
+    def at(self, ctx, i):
+        with self.lock:
+            if i >= len(self.samples):
+                self.extend(ctx, i + 1)
+                if ctx.args[5] == "hold" and self.state.last is None and i+1 < len(ctx.frames):
+                    # A leading hold takes the first future valid sample.
+                    self.samples.clear()
+                    self.state = armrig.TrackState(self.state.has_wrist, roll_ranges=self.state.roll_ranges)
+                    self.extend(ctx, len(ctx.frames))
+            arm, wrist, (limited, sample, held) = self.samples[i]
+            arm = dict(arm, limited=int(limited))
+            if sample is not None:
+                arm["correction"] = armrig.correction_summary(self.fix, [sample], int(held))
+            return {"frame": i, "arm": arm, "wrist": wrist}
+
+
 @app.post("/api/arm_preview")
 def arm_preview(clip: PreviewClip):
-    """Arm and wrist pose of ONE output sample with the clip's corrections, quickly (about 0.1 s once the clip setup is cached).
-
-    Same solver as /api/axes for that sample, so the editor can show the real shoulder/elbow/wrist share while a handle is
-    still being dragged, before the full recalculation (about 2 s) answers. Without arm tracking: {"arm": null}.
-    """
+    """One exact sample of the corrected arm, including earlier IK history."""
     if not clip.arm.enabled or clip.both or clip.composite:
         return {"arm": None}
     with REACH_LOCK:
         ctx = reach_context(clip)
         if ctx is None:
             return {"arm": None}
-        plan, m, rows, options, smoothing, gap, tilt = ctx.args
         i = min(clip.frame, len(ctx.frames) - 1)
-        frames = copy.deepcopy([ctx.frames[i]])
-        fix = wristfix.build(ctx.rig, m, clip.wrist_offset, plan.e) if clip.wrist_offset is not None else None
-        shift = np.asarray(clip.wrist_shift, float) if clip.wrist_shift is not None and any(clip.wrist_shift) else None
-        arm = armrig.track(plan, m, rows, frames, options, smoothing, gap, [], tilt, fix, shift)
-    return {
-        "frame": i,
-        "arm": armrig.to_json(arm),
-        "wrist": (frames[0].get("rotations") or {}).get("wrist"),
-    }
+        key = (tuple(clip.wrist_offset or []), tuple(clip.wrist_shift or []))
+        preview = ctx.previews.pop(key, None) or ArmPreview(ctx, clip)
+        ctx.previews[key] = preview
+        if len(ctx.previews) > 3:
+            ctx.previews.pop(next(iter(ctx.previews)))
+    return preview.at(ctx, i)
 
 
 @app.post("/api/reach")

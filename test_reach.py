@@ -164,3 +164,47 @@ def test_arm_preview_matches_the_full_result_for_that_sample(client):
 
 def test_arm_preview_without_arm_tracking_is_empty(client):
     assert client.post("/api/arm_preview", json=dict(clip(client, arm=OFF), frame=0)).json() == {"arm": None}
+
+
+@pytest.mark.parametrize("angle,shift", [(0, .02), (80, 0), (80, .02), (180, 0)])
+def test_preview_replays_history_across_gaps_and_seeks(client, angle, shift):
+    from scipy.spatial.transform import Rotation as R
+    from test_twist_bones import helpers, upload
+
+    doc, _ = helpers("Left")
+    hands = [
+        None if (i < 5 and angle == 180) or 36 <= i < 52 else
+        observe("Left", R.from_euler("z", (1 if i < 65 else -1) * 1.3).as_matrix(),
+                wrist_px=(.5 + .13*np.sin(i/7), .5))
+        for i in range(90)
+    ]
+    body = dict(rig=upload(client, doc)["id"], video=seed(client, hands),
+                start=0, end=89, side="Left", arm=ARM, gap="hold",
+                edge_hold=False, gap_limit_ms=80, outliers=0, denoise=0,
+                wrist_shift=[shift, 0, 0],
+                wrist_offset=R.from_euler("x" if angle == 180 else "y", angle,
+                                          degrees=True).as_quat().tolist())
+    full = client.post("/api/axes", json=body).json()
+    n = len(full["frames"])
+    missing = [i for i, f in enumerate(full["frames"]) if f["missing"]]
+    assert missing
+    for i in [*range(0, n, 10), n-2, n-1, missing[-1], missing[-1]+1, 3]:
+        pre = client.post("/api/arm_preview", json=dict(body, frame=i)).json()
+        assert pre["arm"]["nodes"] == full["arm"]["nodes"]
+        assert pre["arm"]["frames"][0] == full["arm"]["frames"][i]
+        assert pre["wrist"] == (full["frames"][i]["rotations"] or {}).get("wrist")
+
+
+def test_position_priority_and_direction_error(client):
+    from scipy.spatial.transform import Rotation as R
+
+    body = clip(client, wrist_offset=R.from_euler("y", 80, degrees=True).as_quat().tolist(),
+                wrist_shift=[.02, 0, 0])
+    for travel in (None, 0, 15, 30, 45):
+        arm = ARM if travel is None else dict(ARM, wrist_travel_mm=travel)
+        c = client.post("/api/axes", json=dict(body, arm=arm)).json()["arm"]["correction"]
+        assert c["displacement_mm"]["max"] <= (travel or 0) + 1e-6
+        assert 0 <= c["direction_error_deg"]["mean"] <= c["direction_error_deg"]["max"] + 1e-8
+    for invalid in (-1, 46):
+        bad = dict(body, arm=dict(ARM, wrist_travel_mm=invalid))
+        assert client.post("/api/axes", json=bad).status_code == 422
