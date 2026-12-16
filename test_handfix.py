@@ -280,12 +280,13 @@ def _preview(hinges, finger, frames_a, frames_b, role_totals_b):
             rest_flex = None  # the displayed flexion is measured from the rig's rest pose below
             rot = R.from_quat(fa["rotations"][role])
             axis = np.array(h["axis"])
-            now = float(np.degrees((rot * REST[role].inv()).as_rotvec() @ axis))
             applied = fa.get("finger_applied", {}).get(role, 0.0)
-            base = now - applied
+            # undo the server's turn exactly (a turn about the hinge axis), then measure the tracked flexion like fingerfix does
+            orig = R.from_rotvec(axis * np.radians(-applied)) * rot
+            base = float(np.degrees((orig * REST[role].inv()).as_rotvec() @ axis))
             lo, hi = min(h["limits"][0], base), max(h["limits"][1], base)
             target = min(max(base + role_totals_b * h["share"], lo), hi)
-            predicted = R.from_rotvec(axis * np.radians(target - now)) * rot
+            predicted = R.from_rotvec(axis * np.radians(target - base)) * orig
             worst = max(worst, np.degrees((predicted * R.from_quat(fb["rotations"][role]).inv()).magnitude()))
             assert rest_flex is None
     return worst
@@ -332,4 +333,4 @@ def test_preview_from_the_original_angle_matches_the_server(client, side, first,
     total_b = second.get("index", 0) + second.get("all", 0)
     assert any("finger_applied" in f for f in a["frames"]) or first["index"] == 0
     worst = _preview(a["finger_hinges"], "index", a["frames"], b["frames"], total_b)
-    assert worst < 0.5, worst  # degrees; the old "subtract the whole request" rule was off by tens of degrees at the limits
+    assert worst < 0.1, worst  # degrees (exact inverse, no projection error); the old "subtract the whole request" rule was off by tens of degrees at the limits

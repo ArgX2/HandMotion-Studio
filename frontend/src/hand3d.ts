@@ -4,6 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
 import { clampShift, fingerPreviewExtra } from "./logic";
+import { metersPerUnit, mmToWorld, worldToMm } from "./sizes";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
 const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
@@ -164,6 +165,9 @@ export interface Layers3D {
   joints: boolean;
   grid?: boolean;
   meshOpacity?: number;
+  /** 관절 구 반지름(mm). null/없음이면 자동 크기. 손가락 관절과 그 밖(팔·몸통)을 따로 둔다. */
+  sphereFingerMm?: number | null;
+  sphereOtherMm?: number | null;
 }
 
 /** GLB 리그를 그리고 역할별 로컬 회전(XYZW)을 적용하는 Three.js 뷰어. */
@@ -242,6 +246,8 @@ export class Hand3D {
   /** 끄는 중 도달 한계에 닿았는지가 바뀔 때 호출된다. */
   onMoveLimit: (hit: boolean) => void = () => {};
   private moveHit = false;
+  /** 머리 시점으로 바꿨는데 손목이 화면 밖이라 자유 카메라로 되돌릴 때(이유 문구와 함께) 호출된다. */
+  onHeadBlocked: (reason: string) => void = () => {};
   /** 서버가 계산해 준 이 표본의 실제 팔·손목 자세. 있으면 근사(전완 몫·손목 이동)보다 우선한다. */
   private exact: { nodes: { node: number; q: number[] }[]; translation?: { node: number; t: number[] }; wrist?: { node: number; q: number[] } } | null = null;
   /** 끄는 동안 값이 바뀔 때(최대 약 80ms 간격) 호출된다: 회전은 월드 회전 q, 이동은 지금 보이는 총 이동. */
@@ -263,6 +269,12 @@ export class Hand3D {
   private applyExact() {
     const e = this.exact;
     if (!e) return;
+    // 끌면서 손목 본의 로컬 위치를 직접 옮겨 두었다면 먼저 원래대로 돌린다: 정확한 팔 자세가 손목을 데려가므로 중복되면 놓을 때 되튄다.
+    if (this.gizmoWrist != null) {
+      const w = this.objs.get(this.gizmoWrist);
+      const rp = this.restPos.get(this.gizmoWrist);
+      if (w && rp) w.position.copy(rp);
+    }
     for (const n of e.nodes) {
       const o = this.objs.get(n.node);
       if (o && n.q.length === 4) { o.quaternion.set(n.q[0], n.q[1], n.q[2], n.q[3]); this.armDriven.add(n.node); }
@@ -727,6 +739,7 @@ export class Hand3D {
     if (this.bones) this.bones.visible = l.joints;
     if (this.knuckles) this.knuckles.visible = l.joints;
     this.overlayStyle();
+    this.refreshGeometry();
   }
 
   /** 스킨 메시가 보이면 관절 표시를 옅고 작게 해서 메시가 가려지지 않게 한다. */
@@ -807,6 +820,7 @@ export class Hand3D {
       this.camera.lookAt(target);
     }
     this.controls.update();
+    if (fixed && this.gizmo) this.revealWrist(0.7); // 머리 시점으로 바꾼 직후 손목이 화면 밖이면 자유 카메라로 돌려 핸들이 사라지지 않게 한다
   }
 
   /** 역할 → [x,y,z,w] 로컬 회전. null 이면 기준 자세로 복귀. */
@@ -849,15 +863,17 @@ export class Hand3D {
       const o = this.objs.get(t.node);
       const rest = this.rest.get(t.node);
       if (!o || !rest) continue;
-      const dq = o.quaternion.clone().multiply(rest.clone().invert());
+      // 서버가 더한 회전(축 둘레 applied도)을 먼저 정확히 되돌려 보정 전 원본 자세를 복원한다(회전벡터 투영값을 빼면 다른 축 성분이 있을 때 어긋난다).
+      const orig = o.quaternion.clone().premultiply(new THREE.Quaternion().setFromAxisAngle(t.axis, (-t.applied * Math.PI) / 180));
+      const dq = orig.clone().multiply(rest.clone().invert());
       const w = Math.max(-1, Math.min(1, dq.w));
       const angle = 2 * Math.acos(Math.abs(w));
       const sin = Math.sqrt(Math.max(1 - w * w, 0));
       const sign = w < 0 ? -1 : 1;
       const now = sin > 1e-9 ? (angle * (new THREE.Vector3(dq.x, dq.y, dq.z).multiplyScalar(sign / sin).dot(t.axis)) * 180) / Math.PI : 0;
-      const extra = fingerPreviewExtra({ now, applied: t.applied, want: t.want, limits: t.limits });
-      if (Math.abs(extra) < 1e-9) continue;
-      o.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(t.axis, (extra * Math.PI) / 180));
+      const extra = fingerPreviewExtra({ now, applied: 0, want: t.want, limits: t.limits });
+      o.quaternion.copy(orig);
+      if (Math.abs(extra) > 1e-9) o.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(t.axis, (extra * Math.PI) / 180));
       this.driven.add(t.node);
     }
   }
@@ -902,17 +918,33 @@ export class Hand3D {
   }
 
   /** 끌어 옮긴 양 d(월드, 미터)를 이미 확인된 도달 범위 안으로 줄인다. 범위를 모르면 그대로. */
-  private clampMove(d: THREE.Vector3): { d: THREE.Vector3; hit: boolean } {
-    const out = d.clone();
-    let hit = false;
-    const axes = ["x", "y", "z"] as const;
-    axes.forEach((k, i) => {
-      const lo = this.moveMin ? this.moveMin[i] - this.moveBase[i] : -Infinity;
-      const hi = this.moveMax ? this.moveMax[i] - this.moveBase[i] : Infinity;
-      const v = Math.min(Math.max(out[k], Math.min(lo, 0)), Math.max(hi, 0));
-      if (Math.abs(v - out[k]) > 1e-9) hit = true;
-      out[k] = v;
+  /** 한계에 닿은 만큼(끄는 동안 이어서 끈 양)을 원점에서 덜어 내, 되돌릴 때 죽은 구간 없이 바로 줄어들게 한다. */
+  private moveOff = new THREE.Vector3();
+  /** 서버가 이 끌기 방향에 대해 확인해 준 실제 도달 이동(월드, 총 이동). 축별 범위(상자)보다 정확하다(서로 다른 축의 한계가 겹치는 비스듬한 이동). */
+  private moveCap: Vec3 | null = null;
+  setMoveCap(applied: Vec3 | null) { this.moveCap = applied; }
+  /**
+   * 끌어 옮긴 양 d(월드, 미터)를 이미 확인된 도달 범위 안으로 줄인다. 서버(reach.py)처럼 방향을 그대로 두고 **하나의 비율**만 곱한다
+   * (축마다 따로 자르면 비스듬한 이동의 방향이 바뀐다). 범위를 모르면 그대로. commit=false 면 상태를 바꾸지 않는다.
+   */
+  private clampMove(d: THREE.Vector3, commit = true): { d: THREE.Vector3; hit: boolean } {
+    const e = d.clone().sub(this.moveOff);
+    let s = 1;
+    (["x", "y", "z"] as const).forEach((k, i) => {
+      const lo = Math.min(this.moveMin ? this.moveMin[i] - this.moveBase[i] : -Infinity, 0);
+      const hi = Math.max(this.moveMax ? this.moveMax[i] - this.moveBase[i] : Infinity, 0);
+      if (e[k] > hi + 1e-9) s = Math.min(s, hi / e[k]);
+      else if (e[k] < lo - 1e-9) s = Math.min(s, lo / e[k]);
     });
+    let out = e.clone().multiplyScalar(Math.max(0, s));
+    if (this.moveCap) {
+      const cap = new THREE.Vector3(...this.moveCap).sub(new THREE.Vector3(...this.moveBase));
+      const c2 = cap.lengthSq();
+      const t = c2 > 1e-12 ? out.dot(cap) / c2 : 0;
+      if (t > 1 + 1e-9) { s *= 1 / t; out = out.clone().multiplyScalar(1 / t); }
+    }
+    const hit = s < 1 - 1e-9;
+    if (hit && commit) this.moveOff.add(e.clone().sub(out));
     return { d: out, hit };
   }
 
@@ -950,6 +982,7 @@ export class Hand3D {
         this.onWristDragStart();
         const fo = this.forearmOf(wrist);
         this.dragFore = fo ? { obj: fo, local: fo.quaternion.clone() } : null;
+        this.moveOff.set(0, 0, 0);
         this.dragFrom.copy(this.gizmoProxy.position);
         wrist.updateWorldMatrix(true, false);
         wrist.getWorldPosition(this.dragWorld);
@@ -964,7 +997,7 @@ export class Hand3D {
         if (this.dashLine) this.dashLine.visible = false;
         if (this.moveHit) { this.moveHit = false; this.onMoveLimit(false); }
         if (this.gizmoMode === "translate") {
-          const d = this.clampMove(this.gizmoProxy.position.clone().sub(this.dragFrom)).d;
+          const d = this.clampMove(this.gizmoProxy.position.clone().sub(this.dragFrom), false).d;
           if (d.length() > 1e-6) this.onWristShift([d.x, d.y, d.z]);
         } else if (Math.abs(q.w) < 1 - 1e-9) this.onWristTurn([q.x, q.y, q.z, q.w]);
         this.gizmoProxy.quaternion.identity();
@@ -1030,6 +1063,9 @@ export class Hand3D {
   revealWrist(limit: number) {
     const o = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
     if (!o) return;
+    // 카메라를 방금 옮겼으면 행렬이 아직 갱신 전이라 투영 값이 엉뚱하게 나오므로 먼저 갱신한다.
+    this.camera.updateMatrixWorld(true);
+    this.camera.updateProjectionMatrix();
     o.updateWorldMatrix(true, false);
     const p = o.getWorldPosition(new THREE.Vector3());
     const ndc = p.clone().project(this.camera);
@@ -1041,6 +1077,7 @@ export class Hand3D {
       if (!behind && out <= 0.7) return; // 머리 시점은 눈이 고정이라 화면 안쪽 70% 안에 있으면 그대로 두고, 가장자리나 카메라 뒤면 자유 카메라로 바꿔 손목을 가운데로 옮긴다
       this.setCameraMode(false, true);
       this.onCameraFree();
+      this.onHeadBlocked(behind ? "손목이 머리 시점 카메라 뒤에 있어" : "손목이 머리 시점 화면 가장자리라 조작 핸들이 잘려");
     }
     // 카메라 평면 위에서 손목이 화면 중심에 오도록 카메라와 목표점을 같이 옮긴다.
     const look = this.controls.target.clone().sub(this.camera.position).normalize();
@@ -1301,6 +1338,34 @@ export class Hand3D {
     return a.distanceTo(b) <= this.radius * 0.62;
   }
 
+  private isFingerNode(id: number) {
+    const role = this.roleOf.get(id);
+    return !!role && /^(thumb|index|middle|ring|pinky)d$/.test(role);
+  }
+
+  private autoSphereWorld() {
+    return this.radius * (this.layers.mesh && this.meshInfo.skinned > 0 ? 0.012 : 0.03);
+  }
+
+  /** 구의 월드 반지름: 사용자가 정한 mm 가 있으면 이 모델의 월드 단위로 환산한 값, 없으면 모델 크기 기준 자동값. */
+  private sphereWorldRadius(finger: boolean) {
+    const mm = finger ? this.layers.sphereFingerMm : this.layers.sphereOtherMm;
+    return mm != null ? mmToWorld(mm, metersPerUnit(this.radius)) : this.autoSphereWorld();
+  }
+
+  /** 지금 모델에서 실제로 쓰이는 구 반지름(mm)과 자동값(mm). */
+  sphereInfo() {
+    const mpu = metersPerUnit(this.radius);
+    const auto = worldToMm(this.autoSphereWorld(), mpu);
+    return {
+      autoMm: auto,
+      fingerMm: worldToMm(this.sphereWorldRadius(true), mpu),
+      otherMm: worldToMm(this.sphereWorldRadius(false), mpu),
+      /** 화면 시험용: 첫 구의 현재 인스턴스 스케일(월드). */
+      firstScale: this.knuckles ? (() => { const m = new THREE.Matrix4(); this.knuckles!.getMatrixAt(0, m); return new THREE.Vector3().setFromMatrixScale(m).x; })() : 0,
+    };
+  }
+
   /** 뼈를 음영이 있는 입체 원뿔과 구로 그려 깊이와 비틀림이 보이게 한다. */
   private refreshSolids(world: Map<number, THREE.Vector3>, color: (id: number) => number[]) {
     const links = this.nodes.filter(
@@ -1349,7 +1414,7 @@ export class Hand3D {
     this.nodes.forEach((n, i) => {
       const p = world.get(n.id);
       dummy.position.copy(p ?? new THREE.Vector3());
-      const r = this.radius * (this.layers.mesh && this.meshInfo.skinned > 0 ? 0.012 : 0.03);
+      const r = this.sphereWorldRadius(this.isFingerNode(n.id));
       dummy.scale.setScalar(p ? r : 0);
       dummy.quaternion.identity();
       dummy.updateMatrix();

@@ -7,6 +7,7 @@ import {
   parseFingerCurls,
   migrateLegacyCorrections,
   clampShift,
+  missingOptionalFeatures,
   parseFingerLimits,
   fingerPreviewTurns,
   fingerTotals,
@@ -649,5 +650,52 @@ describe("finger preview from the original angle (regression: fingers cut at a l
     // tracked 100° (beyond 90): a +20 request adds nothing, and opening to -20 works from the original
     expect(joint(100, 0, 20)).toBe(0);
     expect(100 + joint(100, 0, -20)).toBe(80);
+  });
+});
+
+import { SPHERE_MAX_MM, SPHERE_MIN_MM, clampSphereMm, metersPerUnit, mmToWorld, parseSphereSizes, parseSphereText, worldToMm } from "./sizes";
+describe("joint sphere size", () => {
+  it("converts between mm and any rig's world unit", () => {
+    expect(metersPerUnit(1)).toBe(1);
+    expect(metersPerUnit(120)).toBe(0.01); // cm rig
+    expect(metersPerUnit(1500)).toBe(0.01);
+    expect(metersPerUnit(5000)).toBe(0.001); // mm rig
+    expect(metersPerUnit(NaN)).toBe(1);
+    expect(mmToWorld(10, 1)).toBeCloseTo(0.01);
+    expect(mmToWorld(10, 0.01)).toBeCloseTo(1);
+    expect(worldToMm(mmToWorld(7.5, 0.01), 0.01)).toBeCloseTo(7.5);
+  });
+  it("clamps extreme values to the safe range", () => {
+    expect(clampSphereMm(0)).toBe(SPHERE_MIN_MM);
+    expect(clampSphereMm(-5)).toBe(SPHERE_MIN_MM);
+    expect(clampSphereMm(1e9)).toBe(SPHERE_MAX_MM);
+    expect(clampSphereMm(12.34)).toBe(12.3);
+    for (const v of [NaN, Infinity, "5", null, undefined]) expect(clampSphereMm(v)).toBeNull();
+  });
+  it("reads typed text safely", () => {
+    expect(parseSphereText("")).toBeNull();
+    expect(parseSphereText("  ")).toBeNull();
+    expect(parseSphereText("abc")).toBeNull();
+    expect(parseSphereText("15")).toBe(15);
+    expect(parseSphereText("-3")).toBe(SPHERE_MIN_MM);
+    expect(parseSphereText("999")).toBe(SPHERE_MAX_MM);
+  });
+  it("parses stored settings defensively", () => {
+    expect(parseSphereSizes('{"finger":5,"other":15}')).toEqual({ finger: 5, other: 15 });
+    expect(parseSphereSizes('{"finger":500,"other":-1}')).toEqual({ finger: SPHERE_MAX_MM, other: SPHERE_MIN_MM });
+    expect(parseSphereSizes("not json")).toEqual({ finger: null, other: null });
+    expect(parseSphereSizes(null)).toEqual({ finger: null, other: null });
+    expect(parseSphereSizes('[1,2]')).toEqual({ finger: null, other: null });
+    expect(parseSphereSizes({ finger: "x" })).toEqual({ finger: null, other: null });
+  });
+});
+
+describe("optional server features", () => {
+  it("lists routes the server lacks so the editor can say its preview is approximate", () => {
+    expect(missingOptionalFeatures({ paths: { "/api/axes": {}, "/api/reach": {}, "/api/arm_preview": {} } })).toEqual([]);
+    expect(missingOptionalFeatures({ paths: { "/api/axes": {}, "/api/reach": {} } })).toEqual(["arm_preview"]);
+    expect(missingOptionalFeatures({ paths: { "/api/axes": {} } })).toEqual(["arm_preview", "reach"]);
+    expect(missingOptionalFeatures(null)).toEqual([]);
+    expect(missingOptionalFeatures({})).toEqual([]);
   });
 });

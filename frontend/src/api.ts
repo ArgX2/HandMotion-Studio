@@ -191,6 +191,8 @@ export interface ArmCorrection {
   joints: Record<"wrist" | "forearm" | "upperarm" | "clavicle" | "swivel", Stats>;
   limited: number;
   kind: "wrist_rotation_limited" | null;
+  /** 서버가 곧 줄 필드(목표 대비 손 방향 오차, 도). 없으면 표시하지 않는다. */
+  direction_error?: Stats;
 }
 export interface ArmResult {
   correction?: ArmCorrection;
