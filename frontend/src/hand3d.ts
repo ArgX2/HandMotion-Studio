@@ -3,6 +3,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { ArmFrame, ArmResult, CompositeTrack, RigNode } from "./api";
+import { clampShift } from "./logic";
 
 const boneLabel = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/:/g, " ");
 const WRIST_NAME = /(?:^|[_.\s-])(?:hand|wrist)(?:[_.\s-]+(?:[rl]|left|right|\d+))*$/i;
@@ -53,7 +54,7 @@ export type Vec3 = [number, number, number];
 
 /** 위치 보정(미터)을 더한다. 모두 0이면 null. */
 export function addShift(a: Vec3 | null, b: Vec3): Vec3 | null {
-  const s: Vec3 = [(a?.[0] ?? 0) + b[0], (a?.[1] ?? 0) + b[1], (a?.[2] ?? 0) + b[2]];
+  const s: Vec3 = clampShift([(a?.[0] ?? 0) + b[0], (a?.[1] ?? 0) + b[1], (a?.[2] ?? 0) + b[2]]);
   return s.every((v) => Math.abs(v) < 1e-9) ? null : s;
 }
 
@@ -64,6 +65,8 @@ export function turnDegrees(q: Quat4 | null): number {
   return (2 * Math.acos(w) * 180) / Math.PI;
 }
 
+/** 전완 축 비틀기 중 전완이 맡는 몫. wristfix.py 의 ROLL_SHARE 와 같은 값이다. */
+export const ROLL_SHARE = 0.65;
 export const FOV_MIN = 60;
 export const FOV_MAX = 110;
 export const FOV_DEFAULT = 85;
@@ -761,6 +764,7 @@ export class Hand3D {
   /** 양손: 손마다 회전·팔 자세를 한 번에 적용한다. 목록에 없는 손과 팔은 기준 자세. */
   setPoses(items: { rotations: Record<string, number[]> | null; mapping: Record<string, number>; arm?: { info: ArmResult; frame: ArmFrame | null } | null }[]) {
     if (this.dragging) return; // 기즈모로 돌리는 중에는 프레임 갱신이 돌린 모양을 덮어쓰지 않게 한다
+    this.gizmo?.setSize(this.gizmoSize());
     if (this.baseIndex != null) this.stopBase();
     this.restoreArm();
     for (const [id, o] of this.objs) {
@@ -772,6 +776,7 @@ export class Hand3D {
     for (const { rotations, mapping, arm } of items) this.applyPose(rotations, mapping, arm);
     this.applyPendingShift();
     this.refreshGeometry();
+    if (this.gizmo && !this.dragging) this.revealWrist(0.8);
   }
 
   /** 아직 서버가 반영하지 못한 위치 보정만큼 손목(과 그 아래 손)을 옮긴다. 팔은 결과가 오면 따라온다. */
@@ -808,7 +813,7 @@ export class Hand3D {
     const g = new TransformControls(this.camera, this.renderer.domElement);
     g.setMode(this.gizmoMode);
     g.setSpace("world");
-    g.setSize(0.9);
+    g.setSize(this.gizmoSize());
     this.scene.add(this.gizmoProxy, g.getHelper());
     g.attach(this.gizmoProxy);
     g.addEventListener("dragging-changed", (e) => {
@@ -853,6 +858,70 @@ export class Hand3D {
       this.refreshGeometry();
     });
     this.gizmo = g;
+    this.revealWrist(0.5);
+  }
+
+  /** 캔버스가 작을수록 핸들을 줄여, 손목 주변에 잡을 수 있는 여백을 남긴다. */
+  private gizmoSize() {
+    return Math.max(0.5, Math.min(0.9, this.host.clientHeight / 560));
+  }
+
+  /**
+   * 손목(기즈모 중심)이 화면 가장자리에 치우쳐 핸들이 캔버스 밖으로 잘리면 카메라를 평행 이동해 손목을 화면 안쪽으로 옮긴다.
+   * limit 은 화면 중심에서 가장자리까지를 1 로 본 허용 거리(0.5 = 안쪽 절반). 머리 시점은 눈이 고정이라 움직이지 않고,
+   * 손목이 화면 밖에 있을 때만 자유 카메라로 바꾼다.
+   */
+  revealWrist(limit: number) {
+    const o = this.gizmoWrist == null ? null : this.objs.get(this.gizmoWrist);
+    if (!o) return;
+    o.updateWorldMatrix(true, false);
+    const p = o.getWorldPosition(new THREE.Vector3());
+    const ndc = p.clone().project(this.camera);
+    const out = Math.max(Math.abs(ndc.x), Math.abs(ndc.y));
+    if (ndc.z > 1 || out <= limit) return;
+    if (this.fixed) {
+      if (out <= 0.7) return; // 머리 시점은 눈이 고정이라 화면 안쪽 70% 안에 있으면 그대로 두고, 가장자리면 자유 카메라로 바꿔 손목을 가운데로 옮긴다
+      this.leaveHead();
+    }
+    // 카메라 평면 위에서 손목이 화면 중심에 오도록 카메라와 목표점을 같이 옮긴다.
+    const look = this.controls.target.clone().sub(this.camera.position).normalize();
+    const delta = p.clone().sub(this.controls.target);
+    delta.addScaledVector(look, -delta.dot(look));
+    this.camera.position.add(delta);
+    this.controls.target.add(delta);
+    this.controls.update();
+  }
+
+  /**
+   * 서버가 아직 반영하지 못한 손목 보정을 서버와 비슷하게 나눠 얹는다: 전완 축 비틀기의 ROLL_SHARE(wristfix.py, 65%)는 전완이,
+   * 나머지는 손목이 맡아 최종 손목 방향은 보정을 건 값 그대로다. 결과가 오면 포즈가 크게 튀지 않게 하려는 근사이다
+   * (팔꿈치 스위블과 관절 한계는 서버만 안다).
+   */
+  private applyPendingTurn(wrist: THREE.Object3D, fore?: THREE.Object3D) {
+    const q = this.pending!.q;
+    if (!fore || !wrist.parent) {
+      this.addWorldTurn(wrist, q);
+      return;
+    }
+    fore.updateWorldMatrix(true, false);
+    wrist.updateWorldMatrix(true, false);
+    const axis = wrist.getWorldPosition(new THREE.Vector3()).sub(fore.getWorldPosition(new THREE.Vector3()));
+    if (axis.lengthSq() < 1e-12) {
+      this.addWorldTurn(wrist, q);
+      return;
+    }
+    axis.normalize();
+    const w = Math.max(-1, Math.min(1, q.w));
+    const angle = 2 * Math.acos(Math.abs(w));
+    const sin = Math.sqrt(Math.max(1 - w * w, 0));
+    const sign = w < 0 ? -1 : 1;
+    const turnAxis = sin > 1e-9 ? new THREE.Vector3(q.x, q.y, q.z).multiplyScalar(sign / sin) : new THREE.Vector3(0, 1, 0);
+    const twist = angle * turnAxis.dot(axis);
+    const share = new THREE.Quaternion().setFromAxisAngle(axis, ROLL_SHARE * twist);
+    this.addWorldTurn(fore, share);
+    // 전완이 돌면서 손목도 함께 돌았으므로, 손목은 최종 방향이 q * 추적값이 되도록 나머지만 더한다
+    fore.updateWorldMatrix(true, false);
+    this.addWorldTurn(wrist, q.clone().multiply(share.clone().invert()));
   }
 
   /** 월드 축 회전을 본의 현재 자세 위에 얹는다(부모의 현재 회전 기준으로 로컬 값을 바꾼다). */
@@ -915,7 +984,10 @@ export class Hand3D {
         if (o && q.length === 4) {
           o.quaternion.set(q[0], q[1], q[2], q[3]);
           this.driven.add(mapping[role]);
-          if (role === "wrist" && this.pending?.node === mapping[role]) this.addWorldTurn(o, this.pending.q);
+          if (role === "wrist" && this.pending?.node === mapping[role]) {
+            const fore = arm?.frame ? arm.info.nodes.find((n) => n.role === "forearm")?.node : undefined;
+            this.applyPendingTurn(o, fore != null ? this.objs.get(fore) : undefined);
+          }
         }
       }
   }

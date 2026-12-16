@@ -754,7 +754,16 @@ def calculate(clip, r, doc, blob, with_arm=False, side=None):
         composition.compose(doc, blob, m, result, clip.composite, rest)
     arm = None
     fix = None
-    mine = side == clip.side and not clip.composite  # corrections are for the clip's own hand
+    # Hand corrections are for a single hand: not with both hands (API.md), not with a composite.
+    asked = (
+        clip.wrist_offset is not None
+        or (clip.wrist_shift is not None and any(clip.wrist_shift))
+        or clip.finger_curl
+        or any((clip.finger_curls or {}).values())
+    )
+    if clip.both and asked and side == clip.side:
+        warnings.append("양손 모드에서는 손 보정(손목 회전·위치, 손가락 구부림)을 적용하지 않습니다")
+    mine = side == clip.side and not clip.composite and not clip.both
     if mine:
         curl = fingerfix.build(
             r, m, side, fingerfix.per_finger(clip.finger_curl, clip.finger_curls)
@@ -903,6 +912,11 @@ def both_hands(clip, r, doc, blob):
     return parts, notes
 
 
+REACH_CACHE = {}  # clip setup (without the corrections) -> reach.Context
+REACH_CACHE_SIZE = 4
+REACH_LOCK = threading.Lock()
+
+
 @app.post("/api/reach")
 def reach_of_shift(clip: Clip):
     """The wrist position correction the arm can actually follow (see reach.py).
@@ -914,19 +928,29 @@ def reach_of_shift(clip: Clip):
     plain = {"wrist_shift": request, "requested": request, "limited": False, "arm": False}
     if not any(request) or not clip.arm.enabled or clip.both or clip.composite:
         return plain
-    r = load_rig(clip.rig)[0]
-    m, rows, warnings = poses(clip, r, clip.side)
-    result = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)
-    try:
-        plan = arm_plan(clip, r, m, clip.side)
-    except AppError as e:
-        if e.issue.code != "ARM_ROLES_MISSING":
-            raise
-        return plain
-    applied, limited = reach.clamp(
-        plan, m, rows, result["frames"], clip.arm, clip.smoothing, clip.gap,
-        camera.camera_tilt(clip.roll, clip.pitch), request,
+    key = clip.model_dump_json(
+        exclude={"wrist_offset", "wrist_shift", "finger_curl", "finger_curls", "composite"}
     )
+    with REACH_LOCK:
+        ctx = REACH_CACHE.pop(key, None)
+        if ctx is None:
+            r = load_rig(clip.rig)[0]
+            m, rows, warnings = poses(clip, r, clip.side)
+            result = motion.process(rows, clip, rest_of(r, m, clip.selected), warnings)
+            try:
+                plan = arm_plan(clip, r, m, clip.side)
+            except AppError as e:
+                if e.issue.code != "ARM_ROLES_MISSING":
+                    raise
+                return plain
+            ctx = reach.Context(
+                plan, m, rows, result["frames"], clip.arm, clip.smoothing, clip.gap,
+                camera.camera_tilt(clip.roll, clip.pitch),
+            )
+        REACH_CACHE[key] = ctx  # most recent last
+        while len(REACH_CACHE) > REACH_CACHE_SIZE:
+            REACH_CACHE.pop(next(iter(REACH_CACHE)))
+        applied, limited = ctx.clamp(request)
     return {
         "wrist_shift": applied.tolist(),
         "requested": request,

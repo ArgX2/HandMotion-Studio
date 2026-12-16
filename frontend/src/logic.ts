@@ -584,6 +584,12 @@ export interface HandCorrections {
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
+/** 서버 `wrist_shift` 한 축의 한계(미터). 넘으면 요청 전체가 422 로 거절되어 결과가 사라진다. */
+export const SHIFT_LIMIT = 1;
+/** 위치 보정을 모든 경로(기즈모·입력·저장값·프로젝트)에서 같은 범위(±1m)로 제한한다. */
+export const clampShift = (s: readonly [number, number, number]): [number, number, number] =>
+  s.map((v) => Math.max(-SHIFT_LIMIT, Math.min(SHIFT_LIMIT, v))) as [number, number, number];
+
 /** 손가락별 구부림을 읽는다. 모르는 손가락 이름·유한하지 않은 값·0 은 버리고 ±90도로 제한한다. */
 export function parseFingerCurls(v: unknown): FingerCurls {
   const out: FingerCurls = {};
@@ -608,7 +614,7 @@ export function parseHandCorrections(raw: string | null): Record<string, HandCor
       if (!v || typeof v !== "object") continue;
       const { rot, shift, curl, curls } = v as Record<string, unknown>;
       const r = Array.isArray(rot) && rot.length === 4 && rot.every(finite) && rot.some((x) => x !== 0) ? (rot as HandCorrections["rot"]) : null;
-      const s = Array.isArray(shift) && shift.length === 3 && shift.every(finite) && shift.some((x) => x !== 0) ? (shift as HandCorrections["shift"]) : null;
+      const s = Array.isArray(shift) && shift.length === 3 && shift.every(finite) && shift.some((x) => x !== 0) ? clampShift(shift as [number, number, number]) : null;
       const c = finite(curl) ? Math.max(-90, Math.min(90, curl)) : 0;
       const cs = parseFingerCurls(curls);
       if (r || s || c || Object.keys(cs).length) out[id] = { rot: r, shift: s, curl: c, ...(Object.keys(cs).length ? { curls: cs } : {}) };
@@ -654,4 +660,61 @@ export function unsupportedCorrectionFields(openapi: unknown): string[] {
  */
 export function ignoredCorrectionFields(sent: Record<string, unknown>, settings: Record<string, unknown> | null | undefined): string[] {
   return CORRECTION_FIELDS.filter((f) => sent[f] != null && !(settings && f in settings));
+}
+
+/**
+ * 이미 팔이 닿는 것으로 확인된 위치 보정(known) 중 하나가 요청을 축마다 같은 방향으로 덮으면, 서버에 다시 묻지 않아도 닿는다.
+ * (더 작은 이동은 더 큰 이동이 닿는 곳 안에 있다고 본다. 서버의 축별 한계 탐색과 같은 가정이다.)
+ */
+export function reachCovered(known: readonly (readonly number[])[], req: readonly number[]): boolean {
+  if (req.every((v) => v === 0)) return true;
+  return known.some((k) => req.every((v, i) => v === 0 || (Math.sign(k[i]) === Math.sign(v) && Math.abs(v) <= Math.abs(k[i]) + 1e-9)));
+}
+
+/**
+ * 예전 저장 키(손목 회전만)를 새 키로 한 번 옮긴다. 새 키에 이미 있는 영상은 새 값이 우선이고, 옮긴 뒤에는 예전 키를 지워야 한다.
+ * 그러지 않으면 사용자가 "보정 모두 초기화"로 새 키 항목을 지운 뒤 예전 값이 다시 살아난다.
+ */
+export function migrateLegacyCorrections(
+  legacyRaw: string | null,
+  currentRaw: string | null,
+): { all: Record<string, HandCorrections>; migrate: boolean } {
+  if (legacyRaw == null) return { all: parseHandCorrections(currentRaw), migrate: false };
+  const all = parseHandCorrections(currentRaw);
+  for (const [id, rot] of Object.entries(parseWristOffsets(legacyRaw))) if (!(id in all)) all[id] = { rot, shift: null, curl: 0 };
+  return { all, migrate: true };
+}
+
+/**
+ * 저장된 프로젝트에서 편집 설정을 꺼낸다. 편집기가 저장한 형식은 `settings` 아래에 화면 설정이 있고,
+ * convert.py 가 만든 프로젝트(`Clip` 그대로)는 side·start/end·arm 등이 평면 필드로 있다. 둘 다 읽는다.
+ * 없는 항목은 돌려주지 않아(호출 쪽 기본값이 쓰인다) 모르는 값을 0 으로 덮지 않는다.
+ */
+export function projectSettings(state: Record<string, unknown>): { settings: Record<string, unknown>; flat: boolean } {
+  const given = state.settings;
+  if (given && typeof given === "object" && !Array.isArray(given)) return { settings: given as Record<string, unknown>, flat: false };
+  const out: Record<string, unknown> = {};
+  const take = (to: string, from: string) => { if (state[from] !== undefined) out[to] = state[from]; };
+  for (const k of ["start", "end", "side", "fps", "smoothing", "gap", "reference", "selected", "swaps", "both", "backend", "outliers", "denoise", "composite", "strict", "view", "mirror"]) take(k, k);
+  take("anyHand", "any_hand");
+  take("gapLimit", "gap_limit_ms");
+  take("fbxPreset", "fbx_preset");
+  take("wristOffset", "wrist_offset");
+  take("wristShift", "wrist_shift");
+  take("fingerCurl", "finger_curl");
+  take("fingerCurls", "finger_curls");
+  const arm = state.arm as Record<string, unknown> | undefined;
+  if (arm && typeof arm === "object") {
+    out.arm = { enabled: !!arm.enabled, strength: typeof arm.strength === "number" ? arm.strength : 1, ...(arm.correct_from_wrist ? { correctFromWrist: true } : {}) };
+    if (arm.forearm != null) out.armForearm = arm.forearm;
+    if (Array.isArray(arm.skip)) out.armSkip = arm.skip;
+  }
+  return { settings: out, flat: true };
+}
+
+/** 불러온 프로젝트를 한 줄로: "왼손 · 300–359 · 팔 추적 켬". */
+export function projectSummary(s: { side?: unknown; both?: unknown; start?: unknown; end?: unknown; arm?: { enabled?: unknown } | null }): string {
+  const hand = s.both ? "양손" : s.side === "Left" ? "왼손" : "오른손";
+  const range = typeof s.start === "number" && typeof s.end === "number" ? `${s.start}–${s.end}` : "구간 미지정";
+  return `${hand} · ${range} · 팔 추적 ${s.arm?.enabled ? "켬" : "끔"}`;
 }

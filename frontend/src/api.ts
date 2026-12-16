@@ -334,9 +334,11 @@ export interface ReachResult {
   limited: boolean;
   arm: boolean;
 }
-export const computeReach = async (clip: Clip): Promise<ReachResult> => (await request("/reach", json(clip))).json();
-export const computeAxes = async (clip: Clip): Promise<AxesResult> =>
-  (await request("/axes", json(clip))).json();
+/** signal: 새 요청이 나가면 앞의 요청을 취소해 브라우저가 낡은 응답을 기다리지 않게 한다. */
+export const computeReach = async (clip: Clip, signal?: AbortSignal): Promise<ReachResult> =>
+  (await request("/reach", { ...json(clip), signal })).json();
+export const computeAxes = async (clip: Clip, signal?: AbortSignal): Promise<AxesResult> =>
+  (await request("/axes", { ...json(clip), signal })).json();
 export interface BuiltFile {
   blob: Blob;
   report: ExportReport | null;

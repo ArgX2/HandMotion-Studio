@@ -151,3 +151,10 @@ describe("손목 위치 보정(addShift)", () => {
     expect(addShift([0.01, 0, 0], [-0.01, 0, 0])).toBeNull();
   });
 });
+
+describe("위치 보정 한계", () => {
+  it("기즈모를 계속 끌어도 ±1m 를 넘지 않는다", () => {
+    expect(addShift([0.9, 0, 0], [0.5, 0, -2])).toEqual([1, 0, -1]);
+    expect(addShift([-0.95, 0, 0], [-0.2, 0, 0])).toEqual([-1, 0, 0]);
+  });
+});
