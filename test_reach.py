@@ -78,3 +78,37 @@ def test_no_shift_is_a_noop(client):
 def test_invalid_shift_is_rejected(client):
     res = client.post("/api/reach", json=clip(client, wrist_shift=[2.0, 0, 0]))
     assert res.status_code == 422
+
+
+def test_repeated_requests_reuse_the_clip_setup_and_agree(client, monkeypatch):
+    import reach as reach_module
+    import server
+
+    server.REACH_CACHE.clear()
+
+    built = []
+    original = reach_module.Context.__init__
+
+    def counting(self, *a, **k):
+        built.append(1)
+        original(self, *a, **k)
+
+    monkeypatch.setattr(reach_module.Context, "__init__", counting)
+    body = clip(client, wrist_shift=[1.0, 0.0, 0.0])
+    first = reach(client, body)
+    again = reach(client, dict(body, wrist_shift=[0.9, 0.0, 0.0]))  # a different shift, same clip
+    assert len(built) == 1  # the setup and the no-shift baseline are not repeated
+    assert again["wrist_shift"][0] <= first["wrist_shift"][0] + 0.12
+    assert reach(client, body) == first  # the same request is answered from the cache
+    assert len(built) == 1
+    reach(client, dict(body, smoothing=0.3))  # a different clip setup is a new context
+    assert len(built) == 2
+
+
+@pytest.fixture(autouse=True)
+def fresh_reach_cache():
+    import server
+
+    server.REACH_CACHE.clear()
+    yield
+    server.REACH_CACHE.clear()

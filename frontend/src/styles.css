@@ -52,6 +52,24 @@ progress { width: 100%; }
 .badge { position: absolute; left: 8px; top: 8px; background: #fff; border: 1px solid var(--line); padding: 3px 8px; border-radius: 12px; font-size: 12px; } .badge.info { color: #4b3f8f; border-color: #9b8fd6; } .lg { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; } .summary { font-size: 12px; font-weight: 600; margin-right: 10px; } .build { font-size: 11px; color: var(--muted); margin-right: 8px; } .badge.low { top: auto; bottom: 8px; } .badge.bad { color: var(--bad); border-color: var(--bad); }
 .toolbar, .transport { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .toolbar label { display: flex; gap: 4px; align-items: center; }
+/* 손 보정: 예전 한두 줄 도구줄과 같은 높이로 흐르게 한다(넓은 화면). 좁은 화면(≤900px)에서만 묶음을 격자로 나눈다. */
+.hand-correction { display: flex; flex-direction: row; padding: 0; border-bottom: 0; flex-wrap: wrap; align-items: center; gap: 6px 10px; scroll-margin-top: 8px; }
+.hc-head { display: contents; }
+.hc-groups { display: contents; }
+.hc-group { border: 0; margin: 0; padding: 0; display: block; min-width: 0; }
+.hc-row { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.hc-group legend { float: left; font-weight: 600; padding: 0 4px 0 0; margin-right: 4px; }
+.hc-group .why:empty { display: none; }
+.hc-group .why { flex-basis: 100%; }
+.hc-limits { margin: 0; padding-left: 18px; flex-basis: 100%; }
+fieldset.finger-correction { margin: 0; }
+@media (max-width: 900px) {
+  .hand-correction { display: block; }
+  .hc-head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+  .hc-groups { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 6px; }
+  .hc-group { border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  .hc-group legend { float: none; }
+}
 .finger-correction .finger { border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; flex-wrap: wrap; }
 .finger-correction .finger.on { border-color: var(--accent); background: var(--accent-bg); }
 .finger-correction .finger-name { min-width: 5.6em; }
@@ -87,4 +105,8 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
   aside, main, .left, .right { grid-column: 1; grid-row: auto; overflow: visible; }
   .left, .right { padding: 0 12px 12px; }
   .stage { min-height: clamp(280px, 52vh, 550px); }
+  /* 좁은 폭에서는 3D 화면이 첫 화면에 보이도록 편집 영역을 가운데 열 → 맨 위로, 보정 패널은 화면 아래로 보낸다("손 보정으로 이동" 링크로 이동). */
+  main { order: -1; }
+  .left { order: 1; } .right { order: 2; }
+  .hand-correction, .finger-correction { order: 5; }
 }

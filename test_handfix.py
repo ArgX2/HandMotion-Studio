@@ -200,3 +200,32 @@ def test_finger_curls_nan_is_rejected():
     import server
     with pytest.raises(Exception):
         server.Clip.model_validate({"video": "x", "rig": "standard", "finger_curls": {"index": float("nan")}})
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_corrections_are_not_applied_in_both_hands_mode(client, side):
+    """API.md: no hand corrections with both hands; the clip's own hand included."""
+    from test_orientation import body_rig, seed
+    import rig
+
+    info = client.post("/api/rigs", files={"file": ("rig.glb", rig.pack(body_rig(True)))})
+    key = seed(client, hands(side, 0.3))
+    base = {"rig": info.json()["id"], "video": key, "start": 0, "end": 2, "side": side,
+            "smoothing": 0, "outliers": 0, "denoise": 0, "edge_hold": True, "arm": ARM}
+    asked = dict(base, wrist_offset=R.from_euler("y", 30, degrees=True).as_quat().tolist(),
+                 wrist_shift=[0.05, 0, 0], finger_curl=30, finger_curls={"index": 40})
+
+    def axes(body):
+        res = client.post("/api/axes", json=body)
+        assert res.is_success, res.text
+        out = res.json()
+        return out["hands"][side] if body.get("both") else out
+
+    plain_both = axes(dict(base, both=True))
+    corrected_both = axes(dict(asked, both=True))
+    for a, b in zip(plain_both["frames"], corrected_both["frames"]):
+        assert a["rotations"] == b["rotations"]
+    assert any("양손 모드" in w for w in corrected_both["warnings"])
+    # the same request for one hand does change the pose
+    one = axes(asked)
+    assert any(a["rotations"] != b["rotations"] for a, b in zip(axes(base)["frames"], one["frames"]))

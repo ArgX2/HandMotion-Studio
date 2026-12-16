@@ -5,6 +5,11 @@ import {
   parseWristOffsets,
   parseHandCorrections,
   parseFingerCurls,
+  migrateLegacyCorrections,
+  clampShift,
+  projectSettings,
+  projectSummary,
+  reachCovered,
   effectiveCurl,
   mergeHandCorrections,
   unsupportedCorrectionFields,
@@ -493,5 +498,76 @@ describe("per-finger curls", () => {
     const stored = { rot: null, shift: null, curl: 5, curls: { index: 10 } };
     expect(mergeHandCorrections({ fingerCurls: { ring: 30 } }, stored)).toMatchObject({ fingerCurl: 5, fingerCurls: { ring: 30 } });
     expect(mergeHandCorrections({}, stored).fingerCurls).toEqual({ index: 10 });
+  });
+});
+
+describe("legacy wrist-offset key", () => {
+  const legacy = '{"a":[0,0,0.2588,0.9659],"b":[0.1,0,0,0.995]}';
+  it("moves legacy entries over once; the new key wins where both exist", () => {
+    const current = '{"a":{"rot":[0.5,0,0,0.866],"shift":null,"curl":0}}';
+    const { all, migrate } = migrateLegacyCorrections(legacy, current);
+    expect(migrate).toBe(true);
+    expect(all.a.rot).toEqual([0.5, 0, 0, 0.866]);
+    expect(all.b).toEqual({ rot: [0.1, 0, 0, 0.995], shift: null, curl: 0 });
+  });
+  it("does nothing when there is no legacy key", () => {
+    const { all, migrate } = migrateLegacyCorrections(null, '{"a":{"curl":5}}');
+    expect(migrate).toBe(false);
+    expect(all).toEqual({ a: { rot: null, shift: null, curl: 5 } });
+  });
+  it("an explicit clear stays cleared: once migrated, the legacy key is gone and cannot come back", () => {
+    // first load: migrate, then the caller deletes the legacy key
+    let current: string | null = '{}';
+    let legacyKey: string | null = legacy;
+    const load = () => {
+      const r = migrateLegacyCorrections(legacyKey, current);
+      if (r.migrate) { current = JSON.stringify(r.all); legacyKey = null; }
+      return r.all;
+    };
+    expect(load().a?.rot).toEqual([0, 0, 0.2588, 0.9659]);
+    delete (JSON.parse(current!) as Record<string, unknown>).a; // 보정 모두 초기화
+    const all = JSON.parse(current!) as Record<string, unknown>;
+    delete all.a; current = JSON.stringify(all);
+    expect(load().a).toBeUndefined(); // a legacy value would have returned here before the fix
+    expect(mergeHandCorrections({ wristOffset: null }, load().a)).toMatchObject({ wristOffset: null });
+  });
+  it("a project saved with zeros keeps the remembered values only when it has none of its own", () => {
+    expect(mergeHandCorrections({ wristOffset: null, wristShift: null, fingerCurl: 0 }, undefined)).toMatchObject({ wristOffset: null, fingerCurl: 0 });
+  });
+  it("keeps position corrections within the server's ±1 m", () => {
+    expect(clampShift([1.5, -2, 0.3])).toEqual([1, -1, 0.3]);
+    expect(parseHandCorrections('{"a":{"shift":[3,0,-9]}}').a.shift).toEqual([1, 0, -1]);
+    expect(mergeHandCorrections({ wristShift: [5, 0, 0] }, undefined).wristShift).toEqual([1, 0, 0]);
+  });
+});
+
+describe("project file formats", () => {
+  it("reads the editor's own format as is", () => {
+    const r = projectSettings({ settings: { side: "Left", start: 1 } });
+    expect(r).toEqual({ settings: { side: "Left", start: 1 }, flat: false });
+  });
+  it("reads the flat Clip written by convert.py (side, start/end, arm)", () => {
+    const r = projectSettings({ video: "v", side: "Left", start: 300, end: 359, fps: 60, any_hand: true, gap_limit_ms: 80, fbx_preset: "default", arm: { enabled: true, strength: 0.5, forearm: 12, skip: ["deltoid"], correct_from_wrist: true }, wrist_shift: [0.01, 0, 0], finger_curls: { index: 10 } });
+    expect(r.flat).toBe(true);
+    expect(r.settings).toMatchObject({ side: "Left", start: 300, end: 359, fps: 60, anyHand: true, gapLimit: 80, fbxPreset: "default", armForearm: 12, armSkip: ["deltoid"], wristShift: [0.01, 0, 0], fingerCurls: { index: 10 } });
+    expect(r.settings.arm).toEqual({ enabled: true, strength: 0.5, correctFromWrist: true });
+    expect("smoothing" in r.settings).toBe(false); // keys the file does not have are left to the defaults
+  });
+  it("summarises what was restored", () => {
+    expect(projectSummary({ side: "Left", start: 300, end: 359, arm: { enabled: true } })).toBe("왼손 · 300–359 · 팔 추적 켬");
+    expect(projectSummary({ side: "Right", both: true, arm: { enabled: false } })).toBe("양손 · 구간 미지정 · 팔 추적 끔");
+  });
+});
+
+describe("reachCovered", () => {
+  it("covers a smaller shift in the same directions only", () => {
+    const known = [[0.1, 0, -0.05]];
+    expect(reachCovered(known, [0.05, 0, 0])).toBe(true);
+    expect(reachCovered(known, [0.1, 0, -0.05])).toBe(true);
+    expect(reachCovered(known, [0.11, 0, 0])).toBe(false);
+    expect(reachCovered(known, [-0.05, 0, 0])).toBe(false);
+    expect(reachCovered(known, [0, 0.01, 0])).toBe(false);
+    expect(reachCovered([], [0.01, 0, 0])).toBe(false);
+    expect(reachCovered([], [0, 0, 0])).toBe(true);
   });
 });
