@@ -1,6 +1,7 @@
-"""Write an animated GLB as FBX.
+"""Write an animated GLB as FBX, or as a .blend file that opens ready to edit.
 
 Run with Blender --background --factory-startup --python-exit-code 1 --python blender_fbx.py -- in.glb out.fbx fps [preset]
+preset "blend": save a Blender file instead of FBX.
 preset "default": Y up, -Z forward (glTF like). "ue5": Z up, -Y forward, as Unreal Engine 5 expects.
 Both write the FBX unit scale so the size stays correct in the target program.
 """
@@ -17,10 +18,42 @@ bpy.context.scene.render.fps = int(fps)
 # Bones follow the node transforms. Guessing the bind pose from inverse bind matrices moves
 # bones of rigs whose matrices for unweighted joints are placeholders.
 bpy.ops.import_scene.gltf(filepath=source, guess_original_bind_pose=False)
+
+scene = bpy.context.scene
+scene.name = "HandMotion"  # becomes the FBX take name: "<armature>|HandMotion"
+
+# The glTF importer adds an "Icosphere" mesh to draw bones with. It is not part of the
+# character and would otherwise be written into the file as a 2 m ball.
+armatures = [o for o in scene.objects if o.type == "ARMATURE"]
+shapes = {p.custom_shape for a in armatures for p in a.pose.bones if p.custom_shape}
+for a in armatures:
+    for p in a.pose.bones:
+        p.custom_shape = None
+for shape in shapes:
+    mesh = shape.data
+    bpy.data.objects.remove(shape, do_unlink=True)
+    if mesh and not mesh.users:
+        bpy.data.meshes.remove(mesh)
+for collection in list(bpy.data.collections):
+    if not collection.all_objects:
+        bpy.data.collections.remove(collection)
+
 action = next((a for a in bpy.data.actions), None)
 if action:
     first, last = action.frame_range
-    bpy.context.scene.frame_start, bpy.context.scene.frame_end = int(first), int(last)
+    scene.frame_start, scene.frame_end = round(first), round(last)
+    scene.frame_set(scene.frame_start)
+
+if preset == "blend":
+    for a in armatures:
+        a.show_in_front = True  # bones stay clickable through the mesh
+    if action:
+        action.name = "HandMotion"
+        action.use_fake_user = True
+    bpy.ops.file.pack_all()  # textures travel inside the file
+    bpy.ops.wm.save_as_mainfile(filepath=target, compress=True)
+    sys.exit(0)
+
 axes = (
     {"axis_forward": "-Y", "axis_up": "Z"}
     if preset == "ue5"

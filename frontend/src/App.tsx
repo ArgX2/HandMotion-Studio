@@ -137,7 +137,7 @@ const DEFAULTS: Settings = {
 };
 type Mode = "numeric" | "standard" | "mannequin" | "custom";
 type TrackAttempt = { video: VideoMeta; start: number; end: number; backend: api.Backend; adoptSide: boolean; job?: JobInfo };
-type ExportSnapshot = { clip: api.Clip; format: "glb" | "fbx"; filename: string };
+type ExportSnapshot = { clip: api.Clip; format: "glb" | "fbx" | "blend"; filename: string };
 type ExportPreset = { name: string; settings: Pick<Settings, "fps" | "fbxPreset" | "smoothing" | "denoise" | "outliers" | "gap" | "gapLimit" | "strict" | "arm"> };
 const EXPORT_PRESET_KEY = "handmotion.export-presets.v1";
 const LAST_EXPORT_KEY = "handmotion.last-export.v1";
@@ -183,7 +183,7 @@ function loadExportPresets(): ExportPreset[] {
 function loadLastExport(): ExportSnapshot | null {
   try {
     const saved = JSON.parse(localStorage.getItem(LAST_EXPORT_KEY) ?? "null");
-    return (saved?.format === "glb" || saved?.format === "fbx") && typeof saved.filename === "string" && typeof saved.clip?.video === "string" ? saved : null;
+    return (saved?.format === "glb" || saved?.format === "fbx" || saved?.format === "blend") && typeof saved.filename === "string" && typeof saved.clip?.video === "string" ? saved : null;
   } catch { return null; }
 }
 
@@ -1460,9 +1460,9 @@ export function App() {
       saveJson(await api.computeAxes(clipBody(s.smoothing, s.gap)!), `${stem}_${s.fps}fps_axes.json`);
     });
   const runExport = (snapshot: ExportSnapshot) =>
-    busyGuard(snapshot.format === "fbx" ? "FBX 만드는 중… (Blender 변환)" : "GLB 만드는 중…", async () => {
+    busyGuard(snapshot.format === "fbx" ? "FBX 만드는 중… (Blender 변환)" : snapshot.format === "blend" ? "Blender 파일 만드는 중…" : "GLB 만드는 중…", async () => {
       setReport(null);
-      const out = await (snapshot.format === "fbx" ? api.buildFbx(snapshot.clip) : api.buildGlb(snapshot.clip));
+      const out = await (snapshot.format === "fbx" ? api.buildFbx : snapshot.format === "blend" ? api.buildBlend : api.buildGlb)(snapshot.clip);
       saveBlob(out.blob, snapshot.filename);
       setReport(out.report);
       setLastExport(snapshot);
@@ -1471,7 +1471,7 @@ export function App() {
     });
   const exportMotion = (format: ExportSnapshot["format"], preset = s.fbxPreset) => {
     const clip = clipBody(s.smoothing, s.gap);
-    if (!clip || glbBlockers.length || busy || (format === "fbx" && fbxBlocked)) return;
+    if (!clip || glbBlockers.length || busy || (format !== "glb" && fbxBlocked)) return;
     const ue5 = format === "fbx" && preset === "ue5";
     void runExport({ format, clip: { ...clip, ...(format === "fbx" ? { fbx_preset: preset } : {}) }, filename: `${stem}_${s.fps}fps${ue5 ? "_ue5" : ""}.${format}` });
   };
@@ -1802,6 +1802,7 @@ export function App() {
           </div>
           <a href="#hand-correction" className="jump" data-testid="jump-correction" onClick={(e) => { e.preventDefault(); setShowInspector(true); setRightTab("correction"); document.getElementById("hand-correction")?.scrollIntoView({ block: "start" }); }}>손 보정</a>
           <button onClick={showOutput}>출력 설정</button>
+          <button className="primary" title="애니메이션·FPS·프레임 범위가 설정된 .blend 파일" onClick={() => exportMotion("blend")} disabled={!caps || fbxBlocked || !!busy || glbBlockers.length > 0}>Blender 파일 저장</button>
           <button className="primary" onClick={() => exportMotion("fbx", "ue5")} disabled={!caps || fbxBlocked || !!busy || glbBlockers.length > 0}>UE5 FBX 저장</button>
         </div>
         <div className="toolbar view-bar">
@@ -2211,6 +2212,7 @@ export function App() {
           <div className="col">
             <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
             <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
+            <button disabled={!caps || glbBlockers.length > 0 || fbxBlocked || !!busy} onClick={() => exportMotion("blend")}>Blender 파일(.blend) 저장 · 바로 편집</button>
             <button disabled={glbBlockers.length > 0 || !!busy} onClick={() => exportMotion("glb")}>애니메이션 GLB 저장</button>
             <div className="row wrap">
               <button disabled={!caps || glbBlockers.length > 0 || fbxBlocked || !!busy} onClick={() => exportMotion("fbx")}>현재 축으로 FBX 저장</button>
@@ -2242,7 +2244,7 @@ export function App() {
               {lastExport && <>
                 <span className="muted mono last-export">{lastExport.filename}</span>
                 <div className="row wrap">
-                  <button disabled={!!busy || (lastExport.format === "fbx" && fbxBlocked)} onClick={() => runExport(lastExport)}>같은 설정으로 다시 저장</button>
+                  <button disabled={!!busy || (lastExport.format !== "glb" && fbxBlocked)} onClick={() => runExport(lastExport)}>같은 설정으로 다시 저장</button>
                   <button onClick={() => saveJson(lastExport, `${lastExport.filename}.settings.json`)}>출력 설정 JSON</button>
                 </div>
               </>}

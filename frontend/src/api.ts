@@ -394,6 +394,7 @@ async function built(path: string, clip: Clip): Promise<BuiltFile> {
 }
 export const buildFbx = (clip: Clip) => built("/fbx", clip);
 export const buildGlb = (clip: Clip) => built("/glb", clip);
+export const buildBlend = (clip: Clip) => built("/blend", clip);
 export interface BuildInfo {
   ok: boolean;
   sha: string;

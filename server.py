@@ -1322,6 +1322,23 @@ def fbx(clip: Clip):
     )
 
 
+@app.post("/api/blend")
+def blend(clip: Clip):
+    """A .blend that opens with the animation, frame rate and frame range already set."""
+    if not find_blender():
+        raise fbxio.missing()
+    data, report = build_glb(clip)
+    out = fbxio.write_fbx(data, DATA, clip.fps, "blend", find_blender)
+    return Response(
+        out,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": 'attachment; filename="HandMotion.blend"',
+            "X-HandMotion-Report": outputs.header(report),
+        },
+    )
+
+
 @app.put("/api/projects/{id}")
 def put_project(id: ID, body: dict):
     save(DATA / "projects" / ("project-" + id + ".json"), {"version": 1, "state": body})
