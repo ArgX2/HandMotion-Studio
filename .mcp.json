@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "handmotion": {
+      "command": ".venv/Scripts/python.exe",
+      "args": ["src/agent/mcp_server.py"]
+    }
+  }
+}
