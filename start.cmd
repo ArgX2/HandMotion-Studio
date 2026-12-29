@@ -24,6 +24,8 @@ if /i "%~1"=="test" (
 if exist frontend\package.json (
   .venv\Scripts\python.exe tools\build_editor.py || goto fail
 )
+rem HandMotionSetup.exe prepares everything with "setup" and starts nothing.
+if /i "%~1"=="setup" exit /b 0
 set "HANDMOTION_OPEN="
 if /i not "%~1"=="server" (
   set "HANDMOTION_OPEN=1"
@@ -36,5 +38,5 @@ if not "%CODE%"=="0" (echo Server stopped with an error. See the messages above.
 exit /b
 :fail
 echo Setup failed. Check Python 3.13, Node.js and npm, network and hand.task.
-pause
+if /i not "%~1"=="setup" pause
 exit /b 1

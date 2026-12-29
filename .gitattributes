@@ -1,0 +1,3 @@
+# cmd.exe loses its labels in scripts with bare line feeds, also in the ZIP download.
+*.cmd text eol=crlf
+*.exe binary
