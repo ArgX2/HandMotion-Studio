@@ -702,7 +702,7 @@ def hand_rows(clip, r, side, m, frames, hands, warnings, pick_side=None):
         ref = next((points(f) for f in frames if points(f)), None)
         if ref:
             ref = rig.neutral(ref)
-        warnings.append("Using a straightened hand as reference")
+        warnings.append("손가락을 편 손을 기준 자세로 썼습니다")
     else:
         one = raw(clip.video, clip.reference, clip.reference, clip.backend)["frames"]
         if clip.both:
@@ -745,7 +745,7 @@ def hand_rows(clip, r, side, m, frames, hands, warnings, pick_side=None):
         try:
             row["rotations"] = solver.solve(p) if p else None
         except ValueError:
-            warnings.append(f"Invalid axes at {row['frame']}")
+            warnings.append(f"{row['frame']}번 프레임은 손 축을 계산할 수 없습니다")
             row["rotations"] = None
         row["absolute"] = solver.absolute
         rows.append(row)
@@ -770,7 +770,7 @@ def poses(clip, r, side=None):
         if not seen[clip.side] and seen[other]:
             side_used = other
             warnings.append(
-                f"No {clip.side} hand detected; using the detected {other} hand"
+                f"{SIDE_KO[clip.side]}이 검출되지 않아 검출된 {SIDE_KO[other]}을 씁니다"
             )
         hands = {
             f["frame"]: h

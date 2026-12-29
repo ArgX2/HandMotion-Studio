@@ -123,13 +123,13 @@ def test_gap_limit_is_opt_in_and_marks_uncertain_frames():
         copy.deepcopy(data), clip(gap_limit_ms=80, edge_hold=False), REST, []
     )
     assert default["interpolated"] == 0 and default["frames"][110]["missing"]
-    assert any("Missing frames 100..129" in w for w in default["warnings"])
+    assert any("누락 프레임 100..129" in w for w in default["warnings"])
     longer = motion.process(copy.deepcopy(data), clip(gap_limit_ms=600), REST, [])
     assert longer["interpolated"] == 30 and longer["uncertain"] == 30
     assert not any(f["missing"] for f in longer["frames"])
     truth = rows()[115]["rotations"]
     assert angle(longer["frames"][115]["rotations"], truth) < 8
-    assert any("longer than 80 ms" in w for w in longer["warnings"])
+    assert any("80ms보다 긴" in w for w in longer["warnings"])
 
 
 def test_short_gap_is_bridged_without_uncertainty_and_never_across_missing_ends():

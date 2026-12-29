@@ -212,6 +212,8 @@ export interface Layers3D {
   mesh: boolean;
   joints: boolean;
   grid?: boolean;
+  /** 머리 시점 정면의 기준 큐브(3×3) */
+  cubes?: boolean;
   meshOpacity?: number;
   /** 관절 구 반지름(mm). null/없음이면 자동 크기. 손가락 관절과 그 밖(팔·몸통)을 따로 둔다. */
   sphereFingerMm?: number | null;
@@ -277,6 +279,7 @@ export class Hand3D {
   private grid = floorGrid();
   private axes = new THREE.AxesHelper(1);
   private guides = new THREE.Group();
+  private cubes = new THREE.Group();
   private ambient = new THREE.HemisphereLight(0xffffff, 0x8899aa, 1.6);
   private sun = new THREE.DirectionalLight(0xffffff, 1.4);
   private raf = 0;
@@ -450,7 +453,7 @@ export class Hand3D {
     this.scene.add(this.lines, this.points);
     this.guides.add(this.grid, this.axes);
     this.guides.visible = false;
-    this.scene.add(this.guides);
+    this.scene.add(this.guides, this.cubes);
     this.controls = this.makeControls();
     const dom = this.renderer.domElement;
     dom.addEventListener("pointerdown", this.pointerDown, true);
@@ -494,6 +497,7 @@ export class Hand3D {
   private applyFov() {
     this.camera.fov = this.headLens ? verticalFov(this.hfov, this.camera.aspect) : FREE_VFOV;
     this.camera.updateProjectionMatrix();
+    this.placeCubes();
   }
 
   /** 머리 시점 수평 시야각(도, 60~110). */
@@ -523,6 +527,8 @@ export class Hand3D {
   async load(url: string, nodes: RigNode[], mapping: Record<string, number>) {
     this.clearEmphasis();
     if (this.root) this.scene.remove(this.root);
+    this.root = null;
+    this.cubes.visible = false;
     this.head = null;
     this.camera.userData.placed = false;
     this.objs.clear();
@@ -835,11 +841,6 @@ export class Hand3D {
     }
   };
 
-  /** 모델에 맞춤: 현재 초점 모드의 기본 거리·방향으로 카메라를 되돌린다. */
-  fitView() {
-    this.setCameraMode(this.fixed, true);
-  }
-
   private handCache: { key: string; len: number | null } | null = null;
   /** 월드 좌표로 잰 손목→가운뎃손가락 끝마디 뼈 길이(월드 단위). 손 뼈를 못 찾으면 null. */
   private handWorld(): number | null {
@@ -906,6 +907,7 @@ export class Hand3D {
     if (this.knuckles) this.knuckles.visible = l.joints;
     this.overlayStyle();
     this.refreshGeometry();
+    this.placeCubes();
   }
 
   /** 스킨 메시가 보이면 관절 표시를 옅고 작게 해서 메시가 가려지지 않게 한다. */
@@ -931,28 +933,34 @@ export class Hand3D {
     }
   }
 
-  private focus: "all" | "hand" = "all";
-  private handCenter: THREE.Vector3 | null = null;
-
-  /** 전체(양손·양팔 모두)와 추적 중인 손 확대 사이를 오간다. */
-  setFocus(mode: "all" | "hand", wrists: number[] = []) {
-    this.focus = mode;
-    this.handCenter = null;
-    if (mode === "hand" && wrists.length) {
-      const c = new THREE.Vector3();
-      let n = 0;
-      this.root?.updateMatrixWorld(true);
-      for (const id of wrists) {
-        const o = this.objs.get(id);
-        if (o) {
-          c.add(o.getWorldPosition(new THREE.Vector3()));
-          n++;
-        }
-      }
-      if (n) this.handCenter = c.multiplyScalar(1 / n);
+  /**
+   * 기준 큐브: 머리 시점 화면에 3×3(네 귀퉁이·네 변·가운데)으로 보이게 0.5m 앞에 놓은 5cm 선 큐브.
+   * 머리 시점의 시야각·화면비를 따르고, 월드 좌표라 자유 카메라로 돌려 보면 손의 앞뒤를 견줄 수 있다.
+   */
+  private placeCubes() {
+    this.cubes.visible = this.root != null && this.layers.cubes !== false;
+    if (!this.cubes.visible) return;
+    if (!this.cubes.children.length) {
+      const box = new THREE.BoxGeometry(1, 1, 1);
+      const edges = new THREE.EdgesGeometry(box);
+      box.dispose();
+      const side = new THREE.LineBasicMaterial({ color: 0x6f8494 });
+      const middle = new THREE.LineBasicMaterial({ color: 0xdebd51 });
+      for (let i = 0; i < 9; i++) this.cubes.add(new THREE.LineSegments(edges, i === 4 ? middle : side));
     }
-    // 머리 시점은 눈 위치가 기준이라 손 확대 여부와 상관없고, 사용자가 자유 카메라로 옮긴 구도도 건드리지 않는다.
-    if (!this.fixed) this.setCameraMode(false, true);
+    const { forward, right, up } = this.viewBasis;
+    const mpu = this.unitGuess().mpu;
+    const eye = this.head?.eye ?? this.center.clone().addScaledVector(forward, -this.radius * 3).addScaledVector(up, this.radius * 0.3);
+    const depth = this.head ? 0.5 / mpu : this.radius * 3;
+    const tall = Math.tan(THREE.MathUtils.degToRad(verticalFov(this.hfov, this.camera.aspect) / 2)) * depth;
+    const centre = eye.clone().addScaledVector(forward, depth);
+    const turn = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, up, forward.clone().negate()));
+    this.cubes.children.forEach((cube, i) => {
+      const x = Math.floor(i / 3) - 1, y = (i % 3) - 1;
+      cube.position.copy(centre).addScaledVector(right, x * tall * this.camera.aspect * 0.68).addScaledVector(up, y * tall * 0.68);
+      cube.quaternion.copy(turn);
+      cube.scale.setScalar(0.05 / mpu);
+    });
   }
 
   /**
@@ -976,9 +984,8 @@ export class Hand3D {
       this.controls.target.copy(target);
       this.camera.lookAt(target);
     } else {
-      const zoom = this.focus === "hand" && this.handCenter;
-      const target = zoom ? this.handCenter! : this.center;
-      const d = this.radius * (zoom ? 1.1 : 3.2);
+      const target = this.center;
+      const d = this.radius * 3.2;
       const { forward, right, up } = this.viewBasis;
       this.camera.up.copy(up);
       this.camera.position.copy(target).addScaledVector(forward, -d * 0.8).addScaledVector(right, d * 0.43).addScaledVector(up, d * 0.42);
@@ -986,6 +993,7 @@ export class Hand3D {
       this.camera.lookAt(target);
     }
     this.controls.update();
+    this.placeCubes();
     if (fixed && this.gizmo) this.revealWrist(0.7); // 머리 시점으로 바꾼 직후 손목이 화면 밖이면 자유 카메라로 돌려 핸들이 사라지지 않게 한다
   }
 

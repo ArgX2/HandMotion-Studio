@@ -28,7 +28,7 @@
   --bad-line: light-dark(#f3c1c0, #7a3634);
   --bad-ink: light-dark(#8f2b28, #ffb4b0);
   --danger: light-dark(#d9534f, #c9433f);
-  --warn: light-dark(#b7791f, #f0b35a);
+  --warn: light-dark(#8a5a10, #f0b35a);
   --warn-bg: light-dark(#fff7e0, #3d2f12);
   --active-bg: light-dark(#fff3e0, #44301a);
   --head: light-dark(#d15b0a, #ff8a3d);
@@ -148,7 +148,7 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 .hp-handle label { display: flex; gap: 4px; align-items: center; }
 .hp-group { border: 1px solid var(--line); border-radius: 6px; margin: 0; padding: 4px 8px 6px; min-width: 0; }
 .hp-group legend { font-weight: 600; padding: 0 4px; }
-.hp-note { margin: 0 0 2px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hp-note { margin: 0 0 2px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hp-foot { display: flex; align-items: center; gap: 8px; margin-top: 4px; min-height: 24px; flex-wrap: wrap; }
 .xyz { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 6px; align-items: center; }
 .fixed-h { height: 28px; padding: 0 8px; }
@@ -159,7 +159,7 @@ fieldset { border: 1px solid var(--line); border-radius: 6px; display: flex; fle
 .numfield input::-webkit-outer-spin-button, .numfield input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .xyz { grid-template-columns: repeat(3, minmax(4.6em, 1fr)); }
 .xyz .fixed-h { grid-column: 1 / -1; justify-self: end; }
-.hp-dock { position: sticky; bottom: 0; z-index: 3; background: var(--panel); border-top: 1px solid var(--line); margin: 0 -12px -20px; padding: 6px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+.hp-dock { border-top: 1px solid var(--line); padding-top: 6px; display: flex; flex-direction: column; gap: 6px; }
 .hp-dock .hp-all { margin-top: 0; padding-top: 0; border-top: 0; }
 .numfield .unit { color: var(--muted); font-size: 11px; }
 .badge-limit { margin-left: 6px; padding: 0 6px; border-radius: 8px; background: var(--bad-bg); color: var(--bad-ink); font-size: 11px; font-weight: 600; }
@@ -240,3 +240,55 @@ button.link { border: 0; background: none; padding: 0; text-decoration: underlin
 /* a wider grab area than the handle that is drawn */
 .tl-handle::before { content: ""; position: absolute; inset: 0 -8px; }
 @media (max-width: 1400px) { header .build, header > .muted:first-of-type { display: none; } header .pid { width: 110px; } }
+
+/* floating video window */
+.stage .video-pane { cursor: move; touch-action: none; user-select: none; }
+.stage .video-pane video, .stage .video-pane canvas { pointer-events: none; }
+.pip-grip { position: absolute; width: 14px; height: 14px; border: 2px solid var(--accent); opacity: .55; }
+.pip-grip.nw { left: 2px; top: 2px; cursor: nwse-resize; border-right: 0; border-bottom: 0; }
+.pip-grip.se { right: 2px; bottom: 2px; cursor: nwse-resize; border-left: 0; border-top: 0; }
+.pip-grip.ne { right: 2px; top: 2px; cursor: nesw-resize; border-left: 0; border-bottom: 0; }
+.pip-grip.sw { left: 2px; bottom: 2px; cursor: nesw-resize; border-right: 0; border-top: 0; }
+.video-pane:hover .pip-grip { opacity: 1; }
+
+/* layout: import on the left, range and analysis under the 3D view, correction on the right, export top right */
+header { position: relative; z-index: 35; }
+h3, .hp-group legend, .fcol .fname, .hp-all .fname { font-size: 14px; }
+.menu { position: relative; }
+.menu > summary { list-style: none; cursor: pointer; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.menu-body { position: absolute; z-index: 45; top: 100%; left: 0; margin-top: 4px; width: 250px; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+.export { position: relative; }
+.export > button { padding: 5px 18px; font-weight: 700; }
+.export-body { position: absolute; z-index: 45; top: 100%; right: 0; margin-top: 6px; width: 360px; max-height: calc(100dvh - 90px); overflow: auto; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.28); }
+.export-body[hidden] { display: none; }
+.export-body > * { flex: none; }
+.panel-head { display: flex; justify-content: space-between; align-items: center; }
+.drawer-close { display: none; }
+.view-bar .toggle { background: var(--field); }
+.view-bar .toggle[aria-pressed=true] { border-color: var(--ink); font-weight: 600; }
+.view-bar .toggle[aria-pressed=true]::before { content: "✓ "; }
+.view-bar .toggle[aria-pressed=false] { color: var(--muted); }
+.view-bar .sep { margin: 0 2px; }
+.viewopts-body { left: auto; right: 0; }
+.three-pane { border: 1px solid var(--line); }
+.rangepop { position: relative; }
+.rangepop > summary { cursor: pointer; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); }
+.rangepop-body { position: absolute; z-index: 30; bottom: 100%; left: 0; margin-bottom: 4px; width: 280px; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; box-shadow: 0 -6px 18px rgba(0,0,0,.18); }
+.tabs { align-items: flex-end; }
+.tabs > button[data-testid=ai-open] { flex: none; height: 30px; margin-bottom: 3px; font-weight: 600; border-color: var(--accent); }
+.fvalue { width: 52px; padding: 2px 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+.hp-all .fvalue { width: 60px; }
+.fsum { height: 16px; font-size: 12px; line-height: 16px; }
+.flimit { font-size: 12px; }
+.hp-dock > summary { font-size: 12px; }
+@media (max-width: 1400px) { .drawer-close { display: inline-block; } .left { top: var(--header-h, 46px); } }
+/* bone mapping in the narrow left panel: the ok state is implied, only problems are shown */
+.left .map select { max-width: 92px; }
+.left .map th:nth-child(4) { font-size: 0; }
+.left .map .st .good, .left .map .st .muted { display: none; }
+.left .map td { padding: 2px 1px; }
+.left .map .act button { font-size: 12px; }
+.left { overflow-x: hidden; }
+.left .armchain table { table-layout: fixed; }
+.left .armchain td { white-space: normal; word-break: break-all; }
+.left .armchain select { max-width: 100%; }

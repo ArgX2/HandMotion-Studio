@@ -57,7 +57,7 @@ $env:HANDMOTION_BLENDER = 'D:\Blender\blender.exe'
 
 ![시작 화면](docs/images/start.png)
 
-왼쪽 **1 · 가져오기**에서 MP4/MOV를 선택합니다. 이전에 하던 작업은 **최근 작업 계속**에서 바로 이어집니다.
+왼쪽 **1 · 영상**에서 MP4/MOV를 선택합니다. 이전에 하던 작업은 **최근 작업 계속**에서 바로 이어집니다.
 
 좋은 결과를 위한 촬영 팁:
 - 손 전체가 화면 안에 있게, 밝은 곳에서 찍습니다.
@@ -91,7 +91,7 @@ $env:HANDMOTION_BLENDER = 'D:\Blender\blender.exe'
 
 ![출력 설정](docs/images/output.png)
 
-위쪽 작업 표시줄에서 형식을 고르고 저장 버튼을 누릅니다. **출력 설정**에서 출력 FPS, 구간, 파일명 등을 확인할 수 있습니다.
+오른쪽 위 **내보내기**를 눌러 형식과 출력 FPS를 고르고 저장 버튼을 누릅니다. 구간, 파일명 등은 같은 창의 **출력 상세**에서 확인합니다.
 
 | 목적 | 형식 |
 | --- | --- |
@@ -101,9 +101,9 @@ $env:HANDMOTION_BLENDER = 'D:\Blender\blender.exe'
 
 ### 5. AI 수정 (선택)
 
-영상에서 고칠 부분을 고르면 **그 부분의 손가락 동작을 AI가 다시 만듭니다.** `분석 · 설정` 탭의 **사용할 AI**에서 고른 CLI와 그 계정이 필요합니다: [Codex](https://github.com/openai/codex)(OpenAI), [Claude Code](https://claude.com/claude-code)(Anthropic), [Antigravity CLI](https://antigravity.google)(Google Gemini, 직접 설치). 왼손이나 오른손 하나를 선택했을 때 쓸 수 있습니다.
+영상에서 고칠 부분을 고르면 **그 부분의 손가락 동작을 AI가 다시 만듭니다.** **AI 수정** 창 위쪽에서 고른 CLI와 그 계정이 필요합니다: [Codex](https://github.com/openai/codex)(OpenAI), [Claude Code](https://claude.com/claude-code)(Anthropic), [Antigravity CLI](https://antigravity.google)(Google Gemini, 직접 설치). 왼손이나 오른손 하나를 선택했을 때 쓸 수 있습니다.
 
-1. 작업 표시줄의 **AI 수정**을 누릅니다. 고른 AI의 CLI가 없으면 설치 창이, 로그인이 안 돼 있으면 로그인 창이 열립니다.
+1. 오른쪽 패널 위의 **AI 수정**을 누르고 사용할 AI를 고릅니다. 고른 AI의 CLI가 없으면 설치 창이, 로그인이 안 돼 있으면 로그인 창이 열립니다.
 2. 영상을 보면서 노란 손잡이로 고칠 부분을 고르고 **보낼 장면 확인**을 누릅니다.
 3. 보낼 손 장면(최대 12장, 짧은 구간일수록 적음)을 확인하고 **(AI 회사)에 N장 보내기**를 누릅니다.
 4. 결과를 확인하고 **결과 적용**을 누릅니다. `Ctrl+Z`나 같은 창의 **이 구간 AI 수정 제거**로 취소할 수 있고 내보내기에도 반영됩니다.

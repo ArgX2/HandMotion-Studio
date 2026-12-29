@@ -187,7 +187,7 @@ def test_T06(client):
     report = json.loads(res.headers["x-handmotion-report"])
     assert report["gaps"]["auto"] and report["gaps"]["mode"] == "hold"
     assert report["gaps"]["missing"] == 12 and report["gaps"]["ranges"][0] == [10, 21]
-    assert any("직전 자세 유지" in w or "Missing" in w for w in report["warnings"])
+    assert any("직전 자세 유지" in w or "누락 프레임" in w for w in report["warnings"])
     # Strict mode keeps the old behaviour on request, with a structured code.
     strict = client.post("/api/glb", json=dict(clip, strict=True))
     assert strict.status_code == 422
@@ -407,7 +407,7 @@ def test_flipped_labels_are_one_hand(client):
     )
     relabel(lambda i: "Right" if 140 <= i < 150 or i == 200 else "Left")
     res = client.post("/api/axes", json=clip).json()
-    assert not any("Missing" in w for w in res["warnings"])
+    assert not any("누락 프레임" in w for w in res["warnings"])
     assert not any(f["missing"] for f in res["frames"])
     # explicit opt-out keeps the plain side filter
     strict = client.post("/api/axes", json=dict(clip, any_hand=False)).json()
@@ -452,7 +452,7 @@ def test_single_hand_video_default_side(client):
         assert res.is_success, res.text
         assert not any(f["missing"] for f in res.json()["frames"])
     assert any(
-        "detected Left" in w
+        "검출된 왼손" in w
         for w in client.post("/api/axes", json=dict(clip, any_hand=False)).json()[
             "warnings"
         ]

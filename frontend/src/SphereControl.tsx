@@ -34,7 +34,7 @@ export function SphereControl({ label, id, value, effectiveMm, autoMm, disabled,
           onChange={(e) => { dirty.current = true; setText(e.target.value); }} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
         <span className="unit">mm</span>
       </span>
-      <input type="range" min={SPHERE_MIN_MM} max={SPHERE_MAX_MM} step={0.5} value={Math.min(SPHERE_MAX_MM, Math.max(SPHERE_MIN_MM, shown))} disabled={disabled}
+      <input type="range" min={SPHERE_MIN_MM} max={SPHERE_MAX_MM} step={0.5} value={Math.min(SPHERE_MAX_MM, Math.max(SPHERE_MIN_MM, shown))} disabled={disabled} onDoubleClick={() => onChange(null)}
         aria-label={`${label} 반지름 슬라이더(mm)`} aria-valuetext={`${shown}mm`} onChange={(e) => onChange(Number(e.target.value))} />
       <button type="button" className="mini" disabled={disabled || value == null} onClick={() => onChange(null)} title={`자동 크기(${Math.round(autoMm * 10) / 10}mm)로 되돌립니다`}>기본값</button>
       <span className="muted" id={`${id}-help`}>

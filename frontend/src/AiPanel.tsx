@@ -27,9 +27,8 @@ interface Props {
   /** 적용되어 있는 손가락 수정 */
   ranges: FingerRange[];
   onRanges: (next: FingerRange[]) => void;
-  /** 분석·설정 탭에서 고른 AI */
   provider: api.AiProvider;
-  onChangeProvider: () => void;
+  onProvider: (next: api.AiProvider) => void;
 }
 
 export default function AiPanel(p: Props) {
@@ -58,6 +57,11 @@ export default function AiPanel(p: Props) {
     setStatus(st);
     setStep(!st.installed ? "install" : !st.logged_in ? "login" : "range");
   }, []);
+  const choose = async (next: api.AiProvider) => {
+    p.onProvider(next);
+    setSheet(null); setReview(null); setError(""); setWaiting(false); setStep("checking");
+    try { follow(await api.aiStatus(next)); } catch (e) { setError(message(e)); }
+  };
   const check = useCallback(async () => {
     setStep("checking"); setError("");
     try { follow(await api.aiStatus(p.provider)); } catch (e) { setError(message(e)); }
@@ -171,7 +175,12 @@ export default function AiPanel(p: Props) {
       <button data-testid="ai-open" onClick={start} disabled={p.disabled} title="영상에서 고를 부분의 손가락 동작을 AI가 다시 만듭니다">AI 수정</button>
       <dialog ref={dialog} className="ai-modal" data-testid="ai-modal" aria-labelledby="ai-title" onClose={close}>
         <div className="ai-head">
-          <strong id="ai-title">AI 수정 <span className="muted">· {api.AI_PROVIDERS.find(([v]) => v === p.provider)?.[1]}</span></strong>
+          <span className="row">
+            <strong id="ai-title">AI 수정</strong>
+            <select data-testid="ai-provider" aria-label="사용할 AI" value={p.provider} disabled={busy || step === "preparing" || step === "running"} onChange={(e) => void choose(e.target.value as api.AiProvider)}>
+              {api.AI_PROVIDERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </span>
           <button onClick={close} aria-label="닫기">×</button>
         </div>
         {error && <p className="warn ai-error" role="alert">{error}</p>}
@@ -205,7 +214,7 @@ export default function AiPanel(p: Props) {
         )}
         {(step === "range" || step === "preparing") && (
           <div data-testid="ai-range">
-            <p>고칠 부분을 노란 손잡이로 고르세요. <span className="muted">아직 아무것도 전송되지 않습니다.</span> <button className="link" onClick={() => { close(); p.onChangeProvider(); }}>AI 바꾸기</button></p>
+            <p>고칠 부분을 노란 손잡이로 고르세요. <span className="muted">아직 아무것도 전송되지 않습니다.</span></p>
             <video ref={video} className="ai-video" src={p.videoUrl} muted playsInline onLoadedMetadata={() => show(head)} onClick={play} />
             <Timeline count={p.times.length} start={first} end={last} frame={head} status={p.status} statusStart={p.start}
               view={{ start: p.start, end: p.end }} bounded onSeek={show}

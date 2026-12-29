@@ -173,16 +173,16 @@ def process(rows, clip, rest, warnings):
                 a = next(j for j in range(left + 1, i) if values[j] is None)
                 b = max(j for j in range(left + 1, i) if values[j] is None)
                 warnings.append(
-                    f"Missing frames {rows[a]['frame']}..{rows[b]['frame']}"
+                    f"누락 프레임 {rows[a]['frame']}..{rows[b]['frame']}"
                 )
     rejected -= {j for j in rejected if j not in filled}
     if long:
         warnings.append(
-            f"{len(long)} frames in gaps longer than {GAP_MS} ms were estimated by interpolation"
+            f"{GAP_MS}ms보다 긴 누락의 {len(long)}프레임은 보간으로 추정했습니다"
         )
     if held:
         warnings.append(
-            f"{len(held)} frames before the first or after the last detection keep the nearest detected pose"
+            f"첫 검출 전이나 마지막 검출 뒤의 {len(held)}프레임은 가장 가까운 검출 자세를 유지합니다"
         )
     values = one_euro(values, times, getattr(clip, "denoise", 0))
     smooth = values.copy()

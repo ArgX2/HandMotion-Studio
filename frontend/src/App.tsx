@@ -4,6 +4,7 @@ import type { ArmResult, AxesResult, Capabilities, ExportReport, FbxPreset, Fps,
 import { FOV_DEFAULT, FOV_MAX, FOV_MIN, Hand3D, addShift, composeTurn, eulerTurn, pendingTurn, turnDegrees, type Quat4, type Vec3 } from "./hand3d";
 import { saveBlob, saveJson } from "./download";
 import { Timeline } from "./Timeline";
+import { PipPane } from "./PipPane";
 import { HandPanel } from "./HandPanel";
 import AiPanel from "./AiPanel";
 import { SphereControl, UnitControl } from "./SphereControl";
@@ -297,7 +298,6 @@ export function App() {
   const [rigWarnings, setRigWarnings] = useState<Issue[]>([]);
   const [otherMap, setOtherMap] = useState<Record<string, number>>({});
   const [otherErrors, setOtherErrors] = useState<Record<string, string>>({});
-  const [focus, setFocus] = useState<"all" | "hand">("all");
   const [meshInfo, setMeshInfo] = useState<{ meshes: number; skinned: number } | null>(null);
   const [mapErrors, setMapErrors] = useState<Record<string, string>>({});
   const [locked, setLocked] = useState<string[]>([]);
@@ -324,7 +324,7 @@ export function App() {
     // 관절 구 크기는 영상·프로젝트와 무관한 표시 설정이라 브라우저에도 기억한다(깨진 값은 자동 크기).
     let sizes = parseSphereSizes(null);
     try { sizes = parseSphereSizes(localStorage.getItem(SPHERE_KEY)); } catch { /* 저장소가 막힘 */ }
-    return { video: true, joints: true, mesh: true, grid: true, meshOpacity: 1, sphereFingerMm: sizes.finger as number | null, sphereOtherMm: sizes.other as number | null, unitMpu: sizes.unit as number | null };
+    return { video: true, joints: true, mesh: true, grid: true, cubes: true, meshOpacity: 1, sphereFingerMm: sizes.finger as number | null, sphereOtherMm: sizes.other as number | null, unitMpu: sizes.unit as number | null };
   });
   useEffect(() => {
     try { localStorage.setItem(SPHERE_KEY, JSON.stringify({ finger: layers.sphereFingerMm, other: layers.sphereOtherMm, unit: layers.unitMpu })); } catch { /* 이번 세션에서만 유지 */ }
@@ -361,7 +361,7 @@ export function App() {
   const viewNoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 영상 창(3D 위의 작은 창)이 놓일 모서리: 조작 핸들이 있는 손목과 겹치면 겹치지 않는 모서리로 옮긴다. */
   const [viewTick, setViewTick] = useState(0);
-  const [insetCorner, setInsetCorner] = useState<"bl" | "br" | "tl" | "tr">("bl");
+  const [insetCorner, setInsetCorner] = useState<"bl" | "br" | "tl" | "tr">("tr");
   const [axesCurls, setAxesCurls] = useState<Record<Finger, number>>(() => fingerTotals({}, 0));
   /** 서버에 연결하지 못해 결과 계산이 실패했을 때 몇 번째 재시도인지. 서버를 다시 시작하는 동안 3D 결과(와 보정)가 사라진 채 남지 않게 한다. */
   const [axesRetry, setAxesRetry] = useState(0);
@@ -399,7 +399,16 @@ export function App() {
   const rigReady = useRef<Promise<void>>(Promise.resolve());
   const [viewerReady, setViewerReady] = useState(false);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
-  const outputRef = useRef<HTMLElement>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!exportOpen) return;
+    const away = (e: PointerEvent) => { if (!exportRef.current?.contains(e.target as Node)) setExportOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setExportOpen(false); };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("pointerdown", away); document.removeEventListener("keydown", esc); };
+  }, [exportOpen]);
 
   const times = useMemo(() => video?.times ?? [], [video]);
   const frame = video ? frameAt(times, time) : 0;
@@ -748,7 +757,11 @@ export function App() {
     viewer.current = v;
     v.onPick = (role) => {
       setActiveRole(role);
-      if (role) rowRefs.current[role]?.scrollIntoView({ block: "nearest" });
+      if (role) {
+        const box = document.getElementById("mapping-details") as HTMLDetailsElement | null;
+        if (box) box.open = true;
+        rowRefs.current[role]?.scrollIntoView({ block: "nearest" });
+      }
     };
     v.onCameraFree = () => setFixedCam(false); // 머리 시점에서 마우스를 쓰면 지금 구도 그대로 자유 카메라
     (window as unknown as { __hm3d?: Hand3D }).__hm3d = v; // 화면 반영값을 숫자로 확인하는 진단용
@@ -773,10 +786,6 @@ export function App() {
   useEffect(() => {
     viewer.current?.setMapping(effMapping, selected, effOther);
   }, [effMapping, effOther, selected, rig]);
-  useEffect(() => {
-    const ids = [effMapping.wrist, s.both ? effOther.wrist : undefined].filter((x): x is number => x != null);
-    void rigReady.current.then(() => viewer.current?.setFocus(focus, ids));
-  }, [focus, effMapping.wrist, effOther.wrist, s.both, rig]);
   useEffect(() => viewer.current?.setHighlight(activeRole), [activeRole]);
   const offsetRef = useRef<Quat4 | null>(null);
   offsetRef.current = s.wristOffset ?? null;
@@ -946,11 +955,11 @@ export function App() {
   }, [video, s.wristOffset, s.wristShift, s.fingerCurl, s.fingerCurls, s.fingerRanges, s.linkedFingers, s.fingerLock, s.fingerFree]);
   useEffect(
     () => {
-      viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, meshOpacity: layers.meshOpacity, sphereFingerMm: layers.sphereFingerMm, sphereOtherMm: layers.sphereOtherMm, unitMpu: layers.unitMpu });
+      viewer.current?.setLayers({ mesh: layers.mesh, joints: layers.joints, grid: layers.grid, cubes: layers.cubes, meshOpacity: layers.meshOpacity, sphereFingerMm: layers.sphereFingerMm, sphereOtherMm: layers.sphereOtherMm, unitMpu: layers.unitMpu });
       const info = viewer.current?.sphereInfo();
       if (info) { setAutoSphereMm(info.autoMm); setUnitGuess(info.unit); }
     },
-    [meshInfo, layers.mesh, layers.joints, layers.grid, layers.meshOpacity, layers.sphereFingerMm, layers.sphereOtherMm, layers.unitMpu, rig, effMapping],
+    [meshInfo, layers.mesh, layers.joints, layers.grid, layers.cubes, layers.meshOpacity, layers.sphereFingerMm, layers.sphereOtherMm, layers.unitMpu, rig, effMapping],
   );
   useEffect(() => viewer.current?.setCameraMode(fixedCam), [fixedCam]);
   useEffect(() => viewer.current?.setFov(fov), [fov]);
@@ -1187,18 +1196,18 @@ export function App() {
   useEffect(() => {
     const pane = document.querySelector<HTMLElement>(".stage .video-pane");
     const scr = gizmoWrist != null ? viewer.current?.wristScreen() : null;
-    if (!pane || !scr) { if (!gizmoWrist) setInsetCorner("bl"); return; }
+    if (!pane || !scr) { if (!gizmoWrist) setInsetCorner("tr"); return; }
     const w = pane.offsetWidth, h = pane.offsetHeight, m = 8, reach = 130; // 핸들은 손목 중심에서 대략 130px 안에 있다
     const spots: Record<string, [number, number]> = { bl: [m, scr.h - h - m], br: [scr.w - w - m, scr.h - h - m], tl: [m, m], tr: [scr.w - w - m, m] };
     const gap = (c: string) => { // 손목 중심과 영상 창 사각형의 거리
       const [x, y] = spots[c];
       return Math.hypot(Math.max(x - scr.x, 0, scr.x - (x + w)), Math.max(y - scr.y, 0, scr.y - (y + h)));
     };
-    const order = ["bl", "br", "tl", "tr"] as const;
+    const order = ["tr", "tl", "br", "bl"] as const; // 팔은 아래에서 올라오므로 위쪽부터
     const free = order.find((c) => gap(c) > reach);
-    const next = free ?? order.reduce((a, c) => (gap(c) > gap(a) ? c : a), "bl" as (typeof order)[number]);
+    const next = free ?? order.reduce((a, c) => (gap(c) > gap(a) ? c : a), "tr" as (typeof order)[number]);
     setInsetCorner((cur) => (gap(cur) > reach ? cur : next)); // 지금 모서리가 비어 있으면 그대로 둔다
-  }, [gizmoWrist, gizmoMode, poseList, only3d, fixedCam, focus, layers.video, viewTick]);
+  }, [gizmoWrist, gizmoMode, poseList, only3d, fixedCam, layers.video, viewTick]);
   const moveReady = gizmoOn && gizmoMode === "translate" && !posWhy;
   // 이동 핸들을 켜면 팔이 닿는 범위를 축·방향별로 한 번 확인해 둔다(서버 준비를 겸한다). 끄는 동안의 미리보기는 이 범위 안에서만 움직인다.
   useEffect(() => {
@@ -1512,11 +1521,6 @@ export function App() {
   };
   const longestInterp = gaps.filter((g) => g.kind === "interp").reduce<(typeof gaps)[number] | null>((a, g) => (!a || g.ms > a.ms ? g : a), null);
   const ueExportHint = !caps ? "Blender 확인 중" : fbxBlocked ? "FBX는 Blender가 필요합니다." : glbBlockers[0] ?? `${duration.toFixed(2)}초`;
-  const showOutput = () => {
-    setShowInspector(true);
-    setRightTab("settings");
-    requestAnimationFrame(() => outputRef.current?.scrollIntoView({ block: "start" }));
-  };
   const saveExportPreset = () => {
     const name = presetName.trim();
     if (!name) return;
@@ -1584,7 +1588,7 @@ export function App() {
       if (p.ui) {
         const pl = p.ui.layers as typeof p.ui.layers & { sphereFingerMm?: unknown; sphereOtherMm?: unknown; unitMpu?: unknown };
         // 프로젝트에 값이 있으면 쓰고(범위 밖이면 맞춘다), 없으면 이 브라우저의 값을 유지한다.
-        setLayers((cur) => ({ ...cur, ...p.ui.layers, grid: p.ui.layers.grid ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1,
+        setLayers((cur) => ({ ...cur, ...p.ui.layers, grid: p.ui.layers.grid ?? true, cubes: p.ui.layers.cubes ?? true, meshOpacity: p.ui.layers.meshOpacity ?? 1,
           sphereFingerMm: pl.sphereFingerMm !== undefined ? clampSphereMm(pl.sphereFingerMm) : cur.sphereFingerMm,
           sphereOtherMm: pl.sphereOtherMm !== undefined ? clampSphereMm(pl.sphereOtherMm) : cur.sphereOtherMm,
           unitMpu: pl.unitMpu !== undefined ? parseUnit(pl.unitMpu) : cur.unitMpu }));
@@ -1635,29 +1639,118 @@ export function App() {
     <div className={`app${showInput ? "" : " input-closed"}${showInspector ? "" : " inspector-closed"}`}>
       <header ref={headerEl}>
         <b className="logo">HandMotion Studio</b>
-        <span className="muted">로컬 처리 · AI 분석을 보낼 때만 외부 전송</span>
         <span className="spacer" />
-        {video && <span className="muted" data-testid="work-summary">{s.both ? "양손" : s.side === "Right" ? "오른손" : "왼손"} · {mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"} · {s.start}–{s.end}</span>}
-        <span className="build mono" data-testid="build" hidden={build?.sha === "unknown"} title={build ? `실행 폴더 ${build.folder} · 추적 ${s.backend}` : ""}>
-          {build ? `빌드 ${build.sha}${build.dirty ? "+수정" : ""}` : "빌드 확인 중…"}
-        </span>
-        <button type="button" aria-controls="input-panel" aria-expanded={showInput} onClick={() => setShowInput((v) => !v)}>가져오기</button>
-        <button type="button" aria-controls="inspector-panel" aria-expanded={showInspector} onClick={() => setShowInspector((v) => !v)}>편집 패널</button>
-        <button className="hdr-undo" onClick={undo} disabled={!canUndo}>실행 취소</button>
-        <button className="hdr-undo" onClick={redo} disabled={!canRedo}>다시 실행</button>
-        <button
-          onClick={() => video && (cancelShiftWork(), reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, fingerRanges: s.fingerRanges, linkedFingers: s.linkedFingers, fingerLock: s.fingerLock, fingerFree: s.fingerFree, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) }))}
-          disabled={!video}
-          title="편집 설정(범위·필터·출력 등)을 처음 값으로 되돌립니다. 팔 추적 설정과 이 영상의 손 보정은 그대로 둡니다."
-        >
-          편집 설정 초기화
-        </button>
-        <span className="sep" />
         <input className="pid" value={projectId} onChange={(e) => setProjectId(e.target.value)} list="projlist" aria-label="프로젝트 이름" />
         <datalist id="projlist">{projects.map((p) => <option key={p} value={p} />)}</datalist>
         <button onClick={saveProj} disabled={!video || !pid}>프로젝트 저장</button>
         <button onClick={() => void loadProj()} disabled={!pid || !projects.includes(projectId)}>불러오기</button>
+        <details className="menu" data-testid="app-menu">
+          <summary aria-label="프로젝트 메뉴" title="편집 설정 초기화 · 앱 정보">⋯</summary>
+          <div className="menu-body">
+            <button
+              onClick={() => video && (cancelShiftWork(), reset({ ...DEFAULTS, arm: s.arm, armForearm: s.armForearm, armSkip: s.armSkip, wristOffset: s.wristOffset, wristShift: s.wristShift, fingerCurl: s.fingerCurl, fingerCurls: s.fingerCurls, fingerRanges: s.fingerRanges, linkedFingers: s.linkedFingers, fingerLock: s.fingerLock, fingerFree: s.fingerFree, end: Math.min(video.times.length - 1, Math.round(video.fps * 2) - 1) }))}
+              disabled={!video}
+              title="편집 설정(범위·필터·출력 등)을 처음 값으로 되돌립니다. 팔 추적 설정과 이 영상의 손 보정은 그대로 둡니다."
+            >
+              편집 설정 초기화
+            </button>
+            <span className="muted">로컬 처리 · AI 분석을 보낼 때만 외부 전송</span>
+            <span className="build mono" data-testid="build" hidden={build?.sha === "unknown"} title={build ? `실행 폴더 ${build.folder} · 추적 ${s.backend}` : ""}>
+              {build ? `빌드 ${build.sha}${build.dirty ? "+수정" : ""}` : "빌드 확인 중…"}
+            </span>
+          </div>
+        </details>
+        <span className="spacer" />
+        <button className="hdr-undo" onClick={undo} disabled={!canUndo}>실행 취소</button>
+        <button className="hdr-undo" onClick={redo} disabled={!canRedo}>다시 실행</button>
         {autosaveFailed && <span className="warn" role="status" data-testid="autosave-failed">⚠ 자동 저장 실패: 프로젝트 저장을 직접 하세요</span>}
+        <div className="export" ref={exportRef}>
+          <button type="button" className="primary" data-testid="export-open" aria-haspopup="dialog" aria-expanded={exportOpen} disabled={!video} title={ueExportHint} onClick={() => setExportOpen((v) => !v)}>내보내기</button>
+          <div className="export-body" role="dialog" aria-label="내보내기" hidden={!exportOpen}>
+          <div className="row">
+            <label>형식
+          <select aria-label="내보내기 형식" data-testid="export-target" value={target} onChange={(e) => update({ exportTarget: e.target.value as ExportTarget })}>
+            {EXPORT_TARGETS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+            </label>
+            <label>출력 FPS
+              <select value={s.fps} onChange={(e) => update({ fps: +e.target.value as Fps })}>
+                <option value={24}>24fps</option><option value={30}>30fps</option><option value={60}>60fps</option>
+              </select>
+            </label>
+          </div>
+          <span className="muted" data-testid="export-readiness" role="status">{ueExportHint}</span>
+          <div className="muted">
+            원본 {video ? fpsText(video) : "—"} → 출력 {s.fps}fps
+            {video && video.fps < s.fps - 0.5 && " · 출력률이 원본보다 높아 보간된 표본이 생길 수 있습니다"}
+            {axes && axes.interpolated > 0 && ` · 실제 보간 표본 ${axes.interpolated}개`}
+          </div>
+          <button className="primary" data-testid="export-now" onClick={exportTargetNow} disabled={targetBlocked}>{target === "axes" ? "JSON 저장" : `${target === "ue5" ? "FBX" : target.toUpperCase()} 저장`} · {s.fps}fps</button>
+          {longestInterp && <button type="button" data-testid="longest-interp" title="추정으로 채운 가장 긴 구간으로 이동" onClick={() => { setExportOpen(false); seek(longestInterp.firstFrame); }}>최장 보간 {Math.round(longestInterp.ms)}ms</button>}
+          {axes?.warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
+          {axesError && <div className="error" role="alert">{axesError} <button type="button" className="mini" onClick={retryServer}>다시 시도</button></div>}
+          <div className="col">
+            <details className="more"><summary>진단 자료 (JSON)</summary>
+              <div className="col">
+                <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
+                <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
+              </div>
+            </details>
+            {fbxBlocked && <p className="warn">FBX 저장에는 <b>Blender 필요</b>: {caps?.blender.install}</p>}
+            {target === "ue5" && caps?.blender.available && <p className="muted">FBX는 Blender {caps.blender.version ?? ""}로 변환합니다. 프레임율은 위 출력 FPS({s.fps}fps)입니다. 크기 단위는 FBX 단위 정보에 기록됩니다.</p>}
+          </div>
+          {glbBlockers.length > 1 && <ul className="muted blockers">{glbBlockers.slice(1).map((b) => <li key={b}>{b}</li>)}</ul>}
+          <details>
+            <summary>출력 프리셋과 마지막 내보내기</summary>
+            <div className="col preset-panel">
+              {exportPresets.length > 0 && <label>저장한 프리셋
+                <select value="" onChange={(e) => {
+                  const preset = exportPresets.find((p) => p.name === e.target.value);
+                  if (preset) { update(preset.settings); setPresetName(preset.name); }
+                }}>
+                  <option value="" disabled>적용할 프리셋 선택</option>
+                  {exportPresets.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </label>}
+              <div className="row wrap">
+                <input aria-label="출력 프리셋 이름" value={presetName} maxLength={40} onChange={(e) => setPresetName(e.target.value)} placeholder="예: UE5 기본 모션" />
+                <button disabled={!presetName.trim()} onClick={saveExportPreset}>{exportPresets.some(({ name }) => name === presetName.trim()) ? "프리셋 갱신" : "프리셋 저장"}</button>
+              </div>
+              {lastExport && <>
+                <span className="muted mono last-export">{lastExport.filename}</span>
+                <div className="row wrap">
+                  <button disabled={!!busy || (lastExport.format !== "glb" && fbxBlocked)} onClick={() => runExport(lastExport)}>같은 설정으로 다시 저장</button>
+                  <button onClick={() => saveJson(lastExport, `${lastExport.filename}.settings.json`)}>출력 설정 JSON</button>
+                </div>
+              </>}
+            </div>
+          </details>
+          {report && (
+            <div className="report" role="status">
+              <b>저장한 파일 처리 내용</b>
+              <ul>{reportLines(report).map((l, i) => <li key={i}>{l}</li>)}</ul>
+              {report.warnings.length > 0 && <ul className="warn">{report.warnings.map((w, i) => <li key={i}>⚠ {w}</li>)}</ul>}
+            </div>
+          )}
+          <p className="muted">저장 위치: 브라우저 다운로드 폴더(같은 이름은 브라우저가 번호를 붙임). 원본 영상과 모델은 수정하지 않습니다.</p>
+          <details className="more"><summary>출력 상세</summary>
+          <dl className="meta">
+            <dt>원본 구간</dt><dd>{video ? `프레임 ${s.start}~${s.end} (${duration.toFixed(3)}초)` : "—"}</dd>
+            <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
+            <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
+            <dt>손 적용 본</dt><dd>손당 {selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
+            <dt>손</dt><dd>{s.both ? "양손" : `${s.side === "Right" ? "오른손" : "왼손"}만 · 반대쪽 ${armOn ? "내림" : "기본 자세"}`}</dd>
+            <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지"}</dd>
+            <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
+            {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
+            {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}
+            <dt>파일명</dt><dd className="mono">{stem ? `${stem}_${s.fps}fps.*` : "—"}</dd>
+            <dt>보정</dt><dd>부드럽게 {s.smoothing} · 떨림 {s.denoise} · 이상치 {s.outliers}</dd>
+            <dt>누락</dt><dd>{s.gap === "hold" ? "직전 자세 유지" : s.gap === "rest" ? "기준 자세" : s.strict ? "엄격 검사" : "자동 처리"} · 보간 한도 {s.gapLimit}ms</dd>
+          </dl>
+          </details>
+          </div>
+        </div>
       </header>
       {offline && <div className="banner failure" role="alert" data-testid="offline-banner">
         <span>서버에 연결할 수 없습니다. 자동으로 다시 연결하는 중…{retries > 0 && ` (${retries}번째 시도)`} 계속되면 서버(start.cmd)가 켜져 있는지 확인하세요.</span>
@@ -1670,7 +1763,7 @@ export function App() {
 
       <aside className="left" id="input-panel" aria-label="가져오기 및 분석" hidden={!showInput}>
         <section>
-          <h3>1 · 가져오기</h3>
+          <div className="panel-head"><h3>1 · 영상</h3><button type="button" className="drawer-close" aria-label="영상·모델 패널 닫기" onClick={() => setShowInput(false)}>×</button></div>
           <label className="drop">
             MP4 / MOV 영상 선택
             <input type="file" accept=".mp4,.mov,video/mp4,video/quicktime" hidden onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void openVideo(file); }} />
@@ -1709,16 +1802,11 @@ export function App() {
         </section>
 
         <section>
-          <h3>2 · 구간 · 손</h3>
+          <h3>2 · 손</h3>
           {video ? (
             <>
-              <div className="row">
-                <RangeEdgeInput label="시작" edge="start" range={s} last={video.times.length - 1} onCommit={(r) => update(r, "s")} />
-                <RangeEdgeInput label="끝" edge="end" range={s} last={video.times.length - 1} onCommit={(r) => update(r, "e")} />
-              </div>
-              <div className="muted">양 끝 프레임 포함 · 0부터 · {fmtTime(times[s.start])} ~ {fmtTime(times[s.end + 1] ?? video.duration)}</div>
               <div className="seg" role="radiogroup" aria-label="손 선택">
-                {(["Right", "Left", "Both"] as HandMode[]).map((x) => (
+                {(["Left", "Both", "Right"] as HandMode[]).map((x) => (
                   <button key={x} className={(x === "Both" ? s.both : !s.both && s.side === x) ? "on" : ""} onClick={() => setHandMode(x)}>{x === "Right" ? "오른손" : x === "Left" ? "왼손" : "양손"}</button>
                 ))}
               </div>
@@ -1729,43 +1817,11 @@ export function App() {
               </p>
               {s.both && (
                 <div className="seg" aria-label="매핑 편집 대상">
-                  {(["Right", "Left"] as Side[]).map((x) => (
+                  {(["Left", "Right"] as Side[]).map((x) => (
                     <button key={x} className={s.side === x ? "on" : ""} onClick={() => changeSide(x)}>본 매핑 편집: {x === "Right" ? "오른손" : "왼손"}</button>
                   ))}
                 </div>
               )}
-              <details className="more"><summary>추적 상세 설정</summary>
-              <label>추적 방식
-                <select value={s.backend} onChange={(e) => update({ backend: e.target.value as api.Backend })}>
-                  <option value="auto">자동 (영상 추적 + 실패 프레임 재검출)</option>
-                  <option value="mediapipe">MediaPipe 영상 추적만</option>
-                  <option value="legacy">이전 방식 (프레임별 독립 검출)</option>
-                </select>
-              </label>
-              <label><input type="checkbox" checked={s.anyHand || s.both} disabled={s.both} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
-              </details>
-              <label>카메라 구도{" "}
-                <select id="camera-view" value={s.view ?? "first_person"} onChange={(e) => update({ view: e.target.value as Settings["view"] })} aria-label="카메라 구도">
-                  <option value="first_person">1인칭 (카메라가 캐릭터 시선)</option>
-                  <option value="third_person">3인칭 (카메라가 캐릭터를 마주 봄)</option>
-                </select>
-              </label>
-              <label>좌우 반전{" "}
-                <select value={s.mirror ?? "auto"} onChange={(e) => update({ mirror: e.target.value as Settings["mirror"] })} aria-label="좌우 반전">
-                  <option value="auto">자동 (손 라벨 기준)</option>
-                  <option value="off">끔</option>
-                  <option value="on">켬 (셀피 거울 영상)</option>
-                </select>
-              </label>
-              <details className="more"><summary>구도·좌우를 고르는 법</summary>
-              <p className="muted">구도는 영상만으로 알 수 없어 직접 고릅니다. 카메라가 손바닥을 마주 보는 촬영이면 3인칭을 고르세요. 손목 방향이 이 선택에 따라 달라집니다.</p>
-              <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
-              </details>
-              <div className="calc">
-                선택 <b>{s.end - s.start + 1}</b> / 전체 {video.times.length}프레임<br />
-                {duration.toFixed(3)} / {video.duration.toFixed(3)}초<br />
-                원본 {fpsText(video)} → 출력 {s.fps}fps · 표본 <b>{outSamples}개</b>
-              </div>
             </>
           ) : (
             <p className="muted">영상을 먼저 가져오세요.</p>
@@ -1773,7 +1829,7 @@ export function App() {
         </section>
 
         <section>
-          <h3>3 · 대상 선택</h3>
+          <h3>3 · 모델</h3>
           <div className="seg" role="radiogroup" aria-label="대상 모드">
             <button className={mode === "numeric" ? "on" : ""} onClick={() => chooseMode("numeric")}>수치만 받기</button>
             <button className={mode === "standard" ? "on" : ""} onClick={() => chooseMode("standard")}>기본 손</button>
@@ -1825,254 +1881,10 @@ export function App() {
           )}
           {mode === "numeric" && <p className="muted">매핑 없이 관절 회전·축 수치(JSON)만 내보냅니다.</p>}
         </section>
-      </aside>
-
-      <main>
-        <div className="workbar">
-          <div className="output-state">
-            <strong>내보내기</strong>
-            <span className="muted" data-testid="export-readiness" role="status">{ueExportHint}</span>
-          </div>
-          <a href="#hand-correction" className="jump" data-testid="jump-correction" onClick={(e) => { e.preventDefault(); setShowInspector(true); setRightTab("correction"); document.getElementById("hand-correction")?.scrollIntoView({ block: "start" }); }}>손 보정</a>
-          <button onClick={showOutput}>출력 설정</button>
-          <AiPanel provider={aiProvider} clip={() => clipBody(s.smoothing, s.gap)} disabled={!!busy || !selRaw || mode === "numeric"} videoId={video?.id ?? ""} videoUrl={video?.url ?? ""} times={times}
-            start={s.start} end={s.end} frame={frame} status={status} seek={seek}
-            onChangeProvider={() => { setShowInspector(true); setRightTab("settings"); }}
-            why={s.both ? "왼손이나 오른손 하나를 선택해야 AI 수정을 쓸 수 있습니다." : s.composite ? "기존 동작 합성 중에는 AI 수정을 쓸 수 없습니다." : null}
-            ranges={s.fingerRanges ?? []}
-            onRanges={(next) => { setTouched(true); setLastEdit("AI 손가락 수정"); update({ fingerRanges: next.slice(-FINGER_RANGE_LIMIT) }); }} />
-          <select aria-label="내보내기 형식" data-testid="export-target" value={target} onChange={(e) => update({ exportTarget: e.target.value as ExportTarget })}>
-            {EXPORT_TARGETS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
-          <button className="primary" data-testid="export-now" onClick={exportTargetNow} disabled={targetBlocked}>{target === "axes" ? "JSON 저장" : `${target === "ue5" ? "FBX" : target.toUpperCase()} 저장`} · {s.fps}fps</button>
-          {longestInterp && <button type="button" data-testid="longest-interp" title="추정으로 채운 가장 긴 구간으로 이동" onClick={() => seek(longestInterp.firstFrame)}>최장 보간 {Math.round(longestInterp.ms)}ms</button>}
-        </div>
-        <div className="toolbar view-bar">
-          <button type="button" aria-pressed={only3d} className={only3d ? "on" : ""} title="원본 영상 창을 접고 3D 를 넓게 봅니다" onClick={() => setOnly3d((value) => !value)}>{only3d ? "영상 창 보기" : "영상 창 접기"}</button>
-          <div className="seg">
-            <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
-            <button className={fixedCam ? "on" : ""} title="눈 높이에서 몸 정면을 봅니다. 이미 머리 시점이면 시점을 처음으로 되돌립니다. 마우스를 쓰면 자유 카메라로 바뀝니다." onClick={() => { setFixedCam(true); viewer.current?.setCameraMode(true, true); }}>머리 시점</button>
-          </div>
-          <div className="seg" title="3D 카메라 범위">
-            <button className={focus === "all" ? "on" : ""} onClick={() => setFocus("all")}>양손·양팔 전체</button>
-            <button className={focus === "hand" ? "on" : ""} onClick={() => setFocus("hand")}>추적 손 확대</button>
-            <button onClick={() => viewer.current?.fitView()} title="카메라를 모델 크기에 맞춰 되돌립니다">모델에 맞춤</button>
-          </div>
-          <div className="seg" title="같은 시점에서 비교">
-            <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정본</button>
-            <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!ready}>원본(무보정)</button>
-          </div>
-          <button type="button" aria-pressed={layers.joints} className={layers.joints ? "on" : ""} title="관절선(본)을 보이거나 숨깁니다(보기 옵션과 같은 설정)" data-testid="toggle-joints" onClick={() => setLayers({ ...layers, joints: !layers.joints })}>관절선<span className="onoff">{layers.joints ? " 켬" : " 끔"}</span></button>
-          <button type="button" aria-pressed={layers.mesh} className={layers.mesh ? "on" : ""} title="캐릭터 메시를 보이거나 숨깁니다(보기 옵션과 같은 설정)" data-testid="toggle-mesh" onClick={() => setLayers({ ...layers, mesh: !layers.mesh })}>메시<span className="onoff">{layers.mesh ? " 켬" : " 끔"}</span></button>
-          {viewNote && <span className="warn" role="status" data-testid="view-note">{viewNote}</span>}
-          <details className="viewopts">
-            <summary>보기 옵션</summary>
-            <div className="viewopts-body">
-              <label><input type="checkbox" checked={layers.video} disabled={only3d} onChange={(e) => setLayers({ ...layers, video: e.target.checked })} /> 원본 영상</label>
-              <label><input type="checkbox" checked={layers.joints} onChange={(e) => setLayers({ ...layers, joints: e.target.checked })} /> 관절선</label>
-              <label><input type="checkbox" checked={layers.mesh} onChange={(e) => setLayers({ ...layers, mesh: e.target.checked })} /> 캐릭터 메시</label>
-              {!!meshInfo?.meshes && <label>메시 투명도 {Math.round((1 - layers.meshOpacity) * 100)}%
-            <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} />
-          </label>}
-              <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
-              <UnitControl guess={unitGuess} value={layers.unitMpu} onChange={(mpu) => setLayers({ ...layers, unitMpu: mpu })} />
-              <SphereControl id="sphere-finger" label="손가락 관절 구" value={layers.sphereFingerMm} effectiveMm={sphereInfo.fingerMm} autoMm={sphereInfo.autoMm}
-                disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereFingerMm: mm })} />
-              <SphereControl id="sphere-other" label="팔·몸통 관절 구" value={layers.sphereOtherMm} effectiveMm={sphereInfo.otherMm} autoMm={sphereInfo.autoMm}
-                disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereOtherMm: mm })} />
-              <label title="머리 시점의 수평 시야각(화면 가로 기준)">시야각 {fov}°
-            <input type="range" min={FOV_MIN} max={FOV_MAX} step={1} value={fov} onChange={(e) => setFov(+e.target.value)} />
-          </label>
-            </div>
-          </details>
-        </div>
-        <div className={only3d ? "stage only-3d" : "stage"}>
-          <div className="pane three-pane">
-            <div ref={host3d} className="host3d" />
-            {meshHint && <span className="badge bad low">{meshHint}</span>}
-            {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
-            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : poseInfo.has ? "준비 자세" : "분석 후 3D 결과가 표시됩니다"}</span>}
-          </div>
-          <div className="pane video-pane" data-corner={insetCorner}>
-            {video ? (
-              <div className="vwrap" style={{ aspectRatio: `${video.width}/${video.height}` }}>
-                <video key={video.id} ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video && !previewUnavailable ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => { if (!previewUnavailable) setPlaying(false); }} onEnded={() => { const v = videoEl.current; if (loop && v) { v.currentTime = times[s.start] ?? 0; void v.play().catch(() => undefined); } }} onSeeked={() => { if (!previewUnavailable && videoEl.current) setTime(videoEl.current.currentTime); }} onError={() => setPreviewUnavailable(true)} />
-                <canvas ref={overlay} />
-              </div>
-            ) : (
-              <div className="empty">원본 영상이 여기에 표시됩니다</div>
-            )}
-            {previewUnavailable && <span className="badge info">이 브라우저에서 원본 영상을 재생할 수 없습니다. 3D 재생과 출력은 계속 사용할 수 있습니다.</span>}
-          </div>
-        </div>
-        {video && (
-          <div className="analyze-bar" data-testid="analyze-bar">
-            <span>{s.both ? "양손" : s.side === "Right" ? "오른손" : "왼손"} · {s.start}–{s.end}프레임 · {duration.toFixed(2)}초</span>
-            {!tracking ? (
-              <>
-                <button className={selRaw ? "" : "primary"} onClick={() => runTrack(video, s.start, s.end)}>{selRaw ? "다시 분석" : "선택 구간 분석"}</button>
-                <button onClick={() => {
-                  const end = video.times.length - 1;
-                  update({ start: 0, end });
-                  setTrimWindow(null);
-                  void runTrack(video, 0, end);
-                }}>전체 영상 분석</button>
-              </>
-            ) : (
-              <button className="danger" disabled={!jobId.current} onClick={cancelTrack}>분석 취소</button>
-            )}
-            {job && job.status !== "complete" && (
-              <span className="progress">
-                <progress aria-label="영상 분석 진행률" value={job.done} max={job.total} />
-                <span className="muted">{job.status === "running" ? `분석 중 ${job.done}/${job.total}` : job.status === "cancelled" ? `취소됨 (${job.done}/${job.total}). 완료분은 재사용됩니다.` : ""}</span>
-              </span>
-            )}
-            {!selRaw && !tracking && <span className="muted">손을 고르고 분석하면 3D 손이 표시됩니다.</span>}
-            {trackError && <span className="error" role="alert">{trackError} <button onClick={retryTrack} disabled={tracking}>실패한 분석 다시 시도</button></span>}
-          </div>
-        )}
-        <div className="transport">
-          <button onClick={togglePlay} disabled={!video}>{playing ? "정지 (Space)" : "재생 (Space)"}</button>
-          <button onClick={() => seek(frame - 1)} disabled={!video}>◀</button>
-          <button onClick={() => seek(frame + 1)} disabled={!video}>▶</button>
-          <label><input type="checkbox" checked={loop} onChange={(e) => setLoop(e.target.checked)} /> 선택 범위 반복 (L)</label>
-          <select value={speed} onChange={(e) => setSpeed(+e.target.value)} aria-label="재생 속도">
-            <option value={0.25}>0.25배속</option><option value={0.5}>0.5배속</option><option value={1}>1배속</option>
-          </select>
-          <button onClick={() => {
-            if (trimWindow) setTrimWindow(null);
-            else if (video) {
-              const padding = Math.max(4, Math.ceil((s.end - s.start + 1) * 0.15));
-              setTrimWindow({ start: Math.max(0, s.start - padding), end: Math.min(video.times.length - 1, s.end + padding) });
-            }
-          }} aria-pressed={!!trimWindow} disabled={!video}>{trimWindow ? "전체 타임라인" : "선택 구간 확대"}</button>
-          <span className="spacer" />
-          <span className="mono">프레임 {frame} · {fmtTime(time)}</span>
-          <button onClick={() => update({ start: frame, end: Math.max(frame, s.end) })} disabled={!video}>시작 지정 (I)</button>
-          <button onClick={() => update({ end: frame, start: Math.min(frame, s.start) })} disabled={!video}>끝 지정 (O)</button>
-        </div>
-        <div className="tlwrap" title="Space 재생 · ← / → 한 프레임 · Shift + ← / → 열 프레임 · I / O 구간 지정 · L 반복">
-          {video ? (
-            <Timeline count={video.times.length} start={s.start} end={s.end} frame={frame} status={status} statusStart={s.start} view={trimWindow} onSeek={seek} onRange={(a, b) => update({ start: a, end: b }, "drag")} />
-          ) : (
-            <div className="empty small">타임라인</div>
-          )}
-          <div className="legend">
-            {stats && (
-              <span className="summary" data-testid="summary" aria-label="선택 구간 검출 요약">
-                검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
-                {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
-              </span>
-            )}
-            {[
-              ["#2fb59b", "검출", "영상에서 손이 검출된 프레임"],
-              ["#e0b43c", "보간", "잠깐 안 보인 구간을 앞뒤 검출로 이어 계산"],
-              ["#e8873a", "길게 보간", "80ms보다 길게 안 보여 앞뒤 검출로 이어 계산했습니다(신뢰 낮음)"],
-              ["#9b8fd6", "경계 누락 유지", "구간 맨 앞/뒤에서 손이 안 보여 가장 가까운 검출 포즈로 유지합니다"],
-              ["#d9534f", "한도 초과", "보간 최대 길이를 넘어 직전 포즈를 유지합니다"],
-              ["#7a838c", "데이터 없음", "선택 구간에서 손이 한 번도 검출되지 않았습니다"],
-            ].map(([c, name, tip]) => (
-              <span key={name} title={tip} className="lg"><i style={{ background: c }} />{name}</span>
-            ))}
-            <span className="spacer" />
-            <button onClick={() => jumpGap(-1)} disabled={!gaps.length}>◀ 이전 문제 구간</button>
-            <button onClick={() => jumpGap(1)} disabled={!gaps.length}>다음 문제 구간 ▶</button>
-          </div>
-        </div>
-      </main>
-
-      <aside className="right" id="inspector-panel" aria-label="편집 및 출력" hidden={!showInspector}>
-        <div className="tabs" role="tablist" aria-label="편집 패널">
-          <button type="button" role="tab" id="tab-correction" aria-selected={rightTab === "correction"} aria-controls="panel-correction" tabIndex={rightTab === "correction" ? 0 : -1} className={rightTab === "correction" ? "on" : ""}
-            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("settings"); document.getElementById("tab-settings")?.focus(); } }}>
-            손 보정{correctionCount > 0 && <span className="count" aria-label={`보정 중인 항목 ${correctionCount}개`}>{correctionCount}</span>}
-          </button>
-          <button type="button" role="tab" id="tab-settings" aria-selected={rightTab === "settings"} aria-controls="panel-settings" tabIndex={rightTab === "settings" ? 0 : -1} className={rightTab === "settings" ? "on" : ""}
-            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("correction"); document.getElementById("tab-correction")?.focus(); } }}>
-            분석 · 설정
-          </button>
-        </div>
-        <div role="tabpanel" id="panel-correction" aria-labelledby="tab-correction" hidden={rightTab !== "correction"}>
-          <HandPanel
-            wristOffset={s.wristOffset ?? null} wantShift={wantShift} fingerCurl={s.fingerCurl ?? 0} fingerCurls={s.fingerCurls ?? {}} side={s.side} both={s.both}
-            gizmoOn={gizmoOn} gizmoMode={gizmoModeNow} setGizmoOn={setGizmoOn} setGizmoMode={setGizmoMode}
-            rotWhy={rotWhy} posWhy={posWhy} fingerWhy={fingerWhy} canEnableArm={!armOn && armCapable && !s.composite && !staleServer.length} enableArm={() => update({ arm: { ...s.arm, enabled: true } })}
-            staleServer={staleServer} recheckServer={() => { cancelShiftWork(); schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
-            rotRequestedDeg={turnDegrees(s.wristOffset ?? null)} frameIndex={curFrameIdx} approx={approxReasons} previewFailure={previewFailure}
-            retryApprox={() => { setPreviewFailure(null); setSoftReply([]); previewWarm.current = ""; schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) setSoftSchema(missingOptionalFeatures(doc)); }); setAxesRetry((n) => n + 1); }}
-            planeAssist={planeAssist} setPlaneAssist={setPlaneAssist}
-            elbow={s.arm.elbow ?? 0} elbowWhy={!armOn ? "팔 추적을 켜야 바꿀 수 있습니다." : compare === "raw" ? "원본 보기에서는 바꿀 수 없습니다." : null}
-            elbowRanges={s.arm.elbowRanges ?? []} sourceFrame={frame} clipStart={s.start} clipEnd={s.end} seekFrame={seek}
-            onElbowRanges={(next) => { setLastEdit("팔꿈치 구간"); update({ arm: { ...s.arm, elbowRanges: next } }, "arm"); }}
-            onElbow={(deg) => { setLastEdit("팔꿈치 방향"); update({ arm: { ...s.arm, elbow: deg } }, "arm"); }}
-            nudge={(axis, cm) => { const cur = shiftRef.current ?? [0, 0, 0]; const next: Vec3 = [...cur]; next[axis] = Math.round((next[axis] + cm / 100) * 1000) / 1000; setTouched(true); setLastEdit("손목 이동"); commitShift(clampShift(next).every((x) => x === 0) ? null : clampShift(next)); }}
-            correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
-            jumpToCameraSettings={() => { setShowInput(true); setTimeout(() => { const el = document.getElementById("camera-view"); el?.scrollIntoView({ block: "center" }); el?.focus(); }, 60); }}
-            readOnlyRaw={compare === "raw"} readOnlyLock={corrWhy} reachError={reachError} retryReach={() => { if (reachError) commitShift(reachError.next); }} dragLimit={dragLimit} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
-            fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError} offline={offline} retryAxes={retryServer}
-            lastEdit={lastEdit} canUndo={canUndo} canRedo={canRedo} undo={() => { undo(); setLastEdit(null); }} redo={redo}
-            onRotate={(euler) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: eulerTurn(euler) }); }}
-            onShift={(next) => { setTouched(true); setLastEdit("손목 이동"); commitShift(next); }}
-            onFinger={(f, v, coalesce) => { const next = { ...s.fingerCurls }; if (v) next[f] = v; else delete next[f]; setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurls: next }, coalesce ? "curl-" + f : ""); }}
-            onAllFingers={(v, coalesce) => { setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurl: v }, coalesce ? "curl" : ""); }}
-            resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
-            resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
-            resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [] }); }}
-            linkedFingers={s.linkedFingers ?? []}
-            onLinkedFingers={(next) => { setTouched(true); setLastEdit("관절 함께 굽히기"); update({ linkedFingers: next }); }}
-            fingerLock={s.fingerLock ?? false}
-            onFingerLock={(next) => { setTouched(true); setLastEdit("손가락 옆·비틀림 잠금"); update({ fingerLock: next }); }}
-            fingerFree={s.fingerFree ?? []}
-            onFingerFree={(next) => { setTouched(true); setLastEdit("잠금 예외 구간"); update({ fingerFree: next }); }}
-            lockWhy={s.composite ? "기존 동작 합성 중에는 잠글 수 없습니다" : null}
-            fingerRanges={s.fingerRanges ?? []}
-            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [], arm: { ...s.arm, elbow: 0, elbowRanges: [] } }); setLastEdit("보정 삭제"); }}
-          />
-        </div>
-        <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>
-        <section>
-          <h3>AI 수정</h3>
-          <label>사용할 AI{" "}
-            <select data-testid="ai-provider" value={aiProvider} onChange={(e) => { const next = e.target.value as api.AiProvider; setAiProvider(next); try { localStorage.setItem("handmotion-ai-provider", next); } catch { /* 저장소가 막힘 */ } }}>
-              {api.AI_PROVIDERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-        </section>
-        <section>
-          <h3>분석 결과 · 신뢰도</h3>
-          {stats ? (
-            <>
-              <dl className="meta">
-                <dt>검출 프레임</dt><dd>{(stats.detectedRatio * 100).toFixed(1)}%</dd>
-                <dt>보간</dt><dd>{stats.interp + 0}곳 · {stats.interpFrames}프레임</dd>
-                <dt>보간 한도 초과</dt><dd>{stats.long}곳</dd>
-                <dt>경계 누락(유지)</dt><dd>{stats.edge}곳</dd>
-                <dt>최장 연속 누락</dt><dd>{Math.round(stats.longestMissingMs)}ms</dd>
-                <dt>보조 재검출</dt><dd>{fallbackFrames}프레임</dd>
-              </dl>
-              {dropped && dropped.count > 0 && <p className="warn" title={dropped.reason}>⚠ 손은 보이지만 선택한 손과 이어지지 않아 제외된 프레임 {dropped.count}개. {dropped.reason}</p>}
-              <p className="muted">검출률은 동작 정확도를 보장하지 않습니다. 가려진 손끝과 손가락 비틀림은 수동 보정이 필요할 수 있습니다.</p>
-              {gaps.length > 0 && (
-                <ul className="gaps">
-                  {gaps.map((g) => (
-                    <li key={g.firstFrame} className={g.kind} onClick={() => seek(g.firstFrame)}>
-                      {g.kind === "interp" ? "△" : "✕"} {gapText(g)}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {stats.edge > 0 && (
-                <p className="muted">경계 누락: 구간 맨 앞/뒤에서 손이 안 보여 앞뒤 두 점을 이을 수 없습니다. 오류가 아니며 가장 가까운 검출 포즈로 자동 유지합니다. 출력은 막지 않습니다.</p>
-              )}
-            </>
-          ) : (
-            <p className="muted">분석 후 표시됩니다.</p>
-          )}
-        </section>
 
         {mode !== "numeric" && (
           <section>
-            <details className="more" open={Object.keys(relErrors).length > 0 || (mode === "custom" && diagnosis !== null) || undefined}>
+            <details className="more" id="mapping-details" open={Object.keys(relErrors).length > 0 || (mode === "custom" && diagnosis !== null) || undefined}>
             <summary>본 매핑 · {Object.keys(relErrors).length ? `오류 ${Object.keys(relErrors).length}개` : "확인·교체"}</summary>
             {Object.keys(relErrors).length > 0 && (
               <p className="warn">⚠ 오류 {Object.keys(relErrors).length}개 — 해당 행에서 교체하거나 제외하세요. 리그 출력이 차단됩니다.</p>
@@ -2094,7 +1906,7 @@ export function App() {
                         {isEx ? <span className="muted">제외됨</span> : (
                           <select value={id ?? ""} onChange={(e) => replaceBone(role, +e.target.value)} title={id != null ? nodesById.get(id)?.path : ""}>
                             <option value="" disabled>미연결</option>
-                            {options.map((n) => <option key={n.id} value={n.id}>{n.path}</option>)}
+                            {options.map((n) => <option key={n.id} value={n.id}>{n.name} — {n.path}</option>)}
                           </select>
                         )}
                       </td>
@@ -2164,7 +1976,7 @@ export function App() {
                 {!armCapable && <p className="warn">⚠ 상완·전완·손목 본이 모두 연결되어야 팔을 움직일 수 있습니다. 지금은 손가락만 출력하고 팔은 정지 자세를 유지합니다.</p>}
                 {s.composite && armCapable && <p className="warn">⚠ 기존 애니메이션과 합성 중에는 팔 추적을 쓰지 않습니다.</p>}
                 <label className="slider">팔 이동 반영 강도 {Math.round(s.arm.strength * 100)}%
-                  <input type="range" min={0} max={100} step={5} value={Math.round(s.arm.strength * 100)} disabled={!s.arm.enabled || !armCapable} onChange={(e) => update({ arm: { ...s.arm, strength: +e.target.value / 100 } }, "arm")} />
+                  <input type="range" min={0} max={100} step={5} value={Math.round(s.arm.strength * 100)} disabled={!s.arm.enabled || !armCapable} onChange={(e) => update({ arm: { ...s.arm, strength: +e.target.value / 100 } }, "arm")} onDoubleClick={() => update({ arm: { ...s.arm, strength: DEFAULTS.arm.strength } }, "arm")} />
                 </label>
                 <label>
                   <input type="checkbox" checked={!!s.arm.correctFromWrist} disabled={!armOn || !selected.includes("wrist") || s.arm.strength === 0} onChange={(e) => update({ arm: { ...s.arm, correctFromWrist: e.target.checked } })} />{" "}
@@ -2174,56 +1986,6 @@ export function App() {
                 <p className="muted">끄면(또는 0%) 팔·어깨는 정지 자세를 유지하고 손가락만 출력합니다.</p>
               </div>
             )}
-            </details>
-          </section>
-        )}
-
-        <section>
-          <h3>보정</h3>
-          <div className="row wrap">
-            {presets.map(([name, patch]) => (
-              <button key={name} onClick={() => update(patch)}>{name}</button>
-            ))}
-          </div>
-          <label className="slider">떨림 완화 {s.smoothing.toFixed(2)}
-            <input type="range" min={0} max={1} step={0.05} value={s.smoothing} onChange={(e) => update({ smoothing: +e.target.value }, "smooth")} />
-          </label>
-          <p className="muted">빠른 탭이 뭉개지면 강도를 낮추세요.</p>
-          <label className="slider">속도 적응 필터 {s.denoise.toFixed(2)}
-            <input type="range" min={0} max={1} step={0.05} value={s.denoise} onChange={(e) => update({ denoise: +e.target.value }, "denoise")} />
-          </label>
-          <label className="slider">이상치 제거 {s.outliers.toFixed(2)}
-            <input type="range" min={0} max={1} step={0.05} value={s.outliers} onChange={(e) => update({ outliers: +e.target.value }, "outliers")} />
-          </label>
-          <p className="muted">한두 프레임만 튀는 자세를 찾아 앞뒤 프레임으로 다시 보간합니다. 0이면 끕니다.</p>
-          <label className="slider">누락 보간 최대 길이 {s.gapLimit}ms
-            <input type="range" min={80} max={2000} step={20} value={s.gapLimit} onChange={(e) => update({ gapLimit: +e.target.value }, "gapLimit")} />
-          </label>
-          <p className="muted">앞뒤 검출이 모두 있으면 기본 2000ms까지 보간합니다. 80ms를 넘는 구간은 신뢰 낮음으로 표시합니다. 길수록 오차가 커집니다(약 0.3초까지는 대체로 안전).</p>
-          <div className="row">
-            <label>출력 FPS
-              <select value={s.fps} onChange={(e) => update({ fps: +e.target.value as Fps })}>
-                <option value={24}>24fps</option><option value={30}>30fps</option><option value={60}>60fps</option>
-              </select>
-            </label>
-          </div>
-          <div className="muted">
-            원본 {video ? fpsText(video) : "—"} → 출력 {s.fps}fps
-            {video && video.fps < s.fps - 0.5 && " · 출력률이 원본보다 높아 보간된 표본이 생길 수 있습니다"}
-            {axes && axes.interpolated > 0 && ` · 실제 보간 표본 ${axes.interpolated}개`}
-          </div>
-          <div className="row">
-            <span>기준 자세: <span className="muted">{s.reference == null ? "자동(손가락을 편 자세)" : `프레임 ${s.reference}`}</span></span>
-            <button disabled={!selRaw || frame < s.start || frame > s.end || !handOf(selRaw[frame - s.start], s.side, s.swaps)} onClick={() => update({ reference: frame })}>현재 프레임으로</button>
-            <button disabled={s.reference == null} onClick={() => update({ reference: null })}>자동</button>
-          </div>
-          <fieldset>
-            <legend>남은 누락 처리 (보간 한도 초과·데이터 없음)</legend>
-            <label><input type="radio" name="gap" checked={s.gap == null} onChange={() => update({ gap: null })} /> 자동(권장): 직전 포즈 유지로 채우고 처리 내용을 알려 줌</label>
-            <label><input type="radio" name="gap" checked={s.gap === "hold"} onChange={() => update({ gap: "hold" })} /> 이전 포즈 유지</label>
-            <label><input type="radio" name="gap" checked={s.gap === "rest"} onChange={() => update({ gap: "rest" })} /> 기준 자세로 혼합</label>
-            <label><input type="checkbox" checked={s.strict} onChange={(e) => update({ strict: e.target.checked })} /> 엄격 모드: 누락이 남으면 출력을 막음</label>
-          </fieldset>
           <div className="fingers">
             <b>적용할 본</b>
             {Object.entries(FINGER_KO).map(([f, ko]) => (
@@ -2237,6 +1999,313 @@ export function App() {
             <label><input type="checkbox" checked={s.selected.includes("wrist")} onChange={() => toggleSel("wrist")} /> 손목 회전 포함</label>
             <p className="muted">선택하지 않은 본은 기존 애니메이션을 그대로 둡니다.</p>
           </div>
+            </details>
+          </section>
+        )}
+
+        <section>
+          <details className="more" id="camera-details">
+            <summary>구도·반전 · {(s.view ?? "first_person") === "first_person" ? "1인칭" : "3인칭"} · {(s.mirror ?? "auto") === "auto" ? "자동" : s.mirror === "on" ? "켬" : "끔"}</summary>
+              <label>카메라 구도{" "}
+                <select id="camera-view" value={s.view ?? "first_person"} onChange={(e) => update({ view: e.target.value as Settings["view"] })} aria-label="카메라 구도">
+                  <option value="first_person">1인칭 (카메라가 캐릭터 시선)</option>
+                  <option value="third_person">3인칭 (카메라가 캐릭터를 마주 봄)</option>
+                </select>
+              </label>
+              <label>좌우 반전{" "}
+                <select value={s.mirror ?? "auto"} onChange={(e) => update({ mirror: e.target.value as Settings["mirror"] })} aria-label="좌우 반전">
+                  <option value="auto">자동 (손 라벨 기준)</option>
+                  <option value="off">끔</option>
+                  <option value="on">켬 (셀피 거울 영상)</option>
+                </select>
+              </label>
+              <p className="muted">구도는 영상만으로 알 수 없어 직접 고릅니다. 카메라가 손바닥을 마주 보는 촬영이면 3인칭을 고르세요. 손목 방향이 이 선택에 따라 달라집니다.</p>
+              <p className="muted">일반(거울상이 아닌) 촬영본은 MediaPipe 좌우 라벨이 뒤집히거나 깜박여 누락처럼 보입니다. 영상에 한 손만 나오면 켜 두세요. 두 손이 함께 나오면 끄세요.</p>
+          </details>
+              <details className="more"><summary>추적 상세 설정</summary>
+              <label>추적 방식
+                <select value={s.backend} onChange={(e) => update({ backend: e.target.value as api.Backend })}>
+                  <option value="auto">자동 (영상 추적 + 실패 프레임 재검출)</option>
+                  <option value="mediapipe">MediaPipe 영상 추적만</option>
+                  <option value="legacy">이전 방식 (프레임별 독립 검출)</option>
+                </select>
+              </label>
+              <label><input type="checkbox" checked={s.anyHand || s.both} disabled={s.both} onChange={(e) => update({ anyHand: e.target.checked })} /> 좌우 라벨 무시하고 한 손 따라가기</label>
+          <fieldset>
+            <legend>남은 누락 처리 (보간 한도 초과·데이터 없음)</legend>
+            <label><input type="radio" name="gap" checked={s.gap == null} onChange={() => update({ gap: null })} /> 자동(권장): 직전 포즈 유지로 채우고 처리 내용을 알려 줌</label>
+            <label><input type="radio" name="gap" checked={s.gap === "hold"} onChange={() => update({ gap: "hold" })} /> 이전 포즈 유지</label>
+            <label><input type="radio" name="gap" checked={s.gap === "rest"} onChange={() => update({ gap: "rest" })} /> 기준 자세로 혼합</label>
+            <label><input type="checkbox" checked={s.strict} onChange={(e) => update({ strict: e.target.checked })} /> 엄격 모드: 누락이 남으면 출력을 막음</label>
+          </fieldset>
+              </details>
+        </section>
+      </aside>
+
+      <main>
+        <div className="toolbar view-bar">
+          <button type="button" className="panel-toggle" aria-controls="input-panel" aria-expanded={showInput} onClick={() => setShowInput((v) => !v)}>{showInput ? "‹" : "›"} 영상·모델</button>
+          <div className="seg">
+            <button className={!fixedCam ? "on" : ""} onClick={() => setFixedCam(false)}>자유 카메라</button>
+            <button className={fixedCam ? "on" : ""} title="눈 높이에서 몸 정면을 봅니다. 이미 머리 시점이면 시점을 처음으로 되돌립니다. 마우스를 쓰면 자유 카메라로 바뀝니다." onClick={() => { setFixedCam(true); viewer.current?.setCameraMode(true, true); }}>머리 시점</button>
+          </div>
+          <div className="seg" title="같은 시점에서 비교">
+            <button className={compare === "corrected" ? "on" : ""} onClick={() => setCompare("corrected")}>보정 후</button>
+            <button className={compare === "raw" ? "on" : ""} onClick={() => setCompare("raw")} disabled={!ready}>보정 전</button>
+          </div>
+          <span className="sep" />
+          <button type="button" aria-pressed={!only3d && layers.video} className="toggle" data-testid="toggle-video" title="원본 영상 창을 보이거나 숨깁니다" onClick={() => { const show = only3d || !layers.video; setOnly3d(!show); if (show && !layers.video) setLayers({ ...layers, video: true }); }}>원본 영상</button>
+          <button type="button" aria-pressed={layers.joints} className="toggle" title="관절선(본)을 보이거나 숨깁니다" data-testid="toggle-joints" onClick={() => setLayers({ ...layers, joints: !layers.joints })}>관절선</button>
+          <button type="button" aria-pressed={layers.mesh} className="toggle" title="캐릭터 메시를 보이거나 숨깁니다" data-testid="toggle-mesh" onClick={() => setLayers({ ...layers, mesh: !layers.mesh })}>메시</button>
+          <button type="button" aria-pressed={layers.cubes} className="toggle" title="머리 시점 정면에 5cm 큐브 9개(3×3)를 둡니다. 손과의 앞뒤·거리 감을 잡는 기준입니다(출력에는 들어가지 않습니다)." data-testid="toggle-cubes" onClick={() => setLayers({ ...layers, cubes: !layers.cubes })}>기준 큐브</button>
+          {viewNote && <span className="warn" role="status" data-testid="view-note">{viewNote}</span>}
+          <details className="viewopts">
+            <summary>보기 상세</summary>
+            <div className="viewopts-body">
+              {!!meshInfo?.meshes && <label>메시 투명도 {Math.round((1 - layers.meshOpacity) * 100)}%
+            <input type="range" min={0} max={100} step={1} value={Math.round((1 - layers.meshOpacity) * 100)} disabled={!layers.mesh} onChange={(e) => setLayers({ ...layers, meshOpacity: 1 - +e.target.value / 100 })} onDoubleClick={() => setLayers({ ...layers, meshOpacity: 1 })} />
+          </label>}
+              <label><input type="checkbox" checked={layers.grid} onChange={(e) => setLayers({ ...layers, grid: e.target.checked })} /> 바닥 그리드</label>
+              <UnitControl guess={unitGuess} value={layers.unitMpu} onChange={(mpu) => setLayers({ ...layers, unitMpu: mpu })} />
+              <SphereControl id="sphere-finger" label="손가락 관절 구" value={layers.sphereFingerMm} effectiveMm={sphereInfo.fingerMm} autoMm={sphereInfo.autoMm}
+                disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereFingerMm: mm })} />
+              <SphereControl id="sphere-other" label="팔·몸통 관절 구" value={layers.sphereOtherMm} effectiveMm={sphereInfo.otherMm} autoMm={sphereInfo.autoMm}
+                disabled={!layers.joints} why={layers.joints ? null : "‘관절선’이 꺼져 있어 보이지 않습니다"} onChange={(mm) => setLayers({ ...layers, sphereOtherMm: mm })} />
+              <label title="머리 시점의 수평 시야각(화면 가로 기준)">시야각 {fov}°
+            <input type="range" min={FOV_MIN} max={FOV_MAX} step={1} value={fov} onChange={(e) => setFov(+e.target.value)} onDoubleClick={() => setFov(FOV_DEFAULT)} />
+          </label>
+            </div>
+          </details>
+          <span className="spacer" />
+          <button type="button" className="panel-toggle" aria-controls="inspector-panel" aria-expanded={showInspector} onClick={() => setShowInspector((v) => !v)}>편집 {showInspector ? "›" : "‹"}</button>
+        </div>
+        <div className={only3d ? "stage only-3d" : "stage"}>
+          <div className="pane three-pane">
+            <div ref={host3d} className="host3d" />
+            {meshHint && <span className="badge bad low">{meshHint}</span>}
+            {axes && notice3d && <span className={notice3d.level === "bad" ? "badge bad" : "badge info"}>{notice3d.level === "bad" ? "⚠ " : "ⓘ "}{notice3d.text}</span>}
+            {!axes && <span className="badge">{selRaw ? (axesError ? "결과 계산 불가" : "계산 중…") : poseInfo.has ? "준비 자세" : "분석 후 3D 결과가 표시됩니다"}</span>}
+          </div>
+          <PipPane aspect={video ? video.width / video.height : 16 / 9} corner={insetCorner}>
+            {video ? (
+              <div className="vwrap" style={{ aspectRatio: `${video.width}/${video.height}` }}>
+                <video key={video.id} ref={videoEl} src={video.url} muted playsInline style={{ visibility: layers.video && !previewUnavailable ? "visible" : "hidden" }} onPlay={() => setPlaying(true)} onPause={() => { if (!previewUnavailable) setPlaying(false); }} onEnded={() => { const v = videoEl.current; if (loop && v) { v.currentTime = times[s.start] ?? 0; void v.play().catch(() => undefined); } }} onSeeked={() => { if (!previewUnavailable && videoEl.current) setTime(videoEl.current.currentTime); }} onError={() => setPreviewUnavailable(true)} />
+                <canvas ref={overlay} />
+              </div>
+            ) : (
+              <div className="empty">원본 영상이 여기에 표시됩니다</div>
+            )}
+            {previewUnavailable && <span className="badge info">이 브라우저에서 원본 영상을 재생할 수 없습니다. 3D 재생과 출력은 계속 사용할 수 있습니다.</span>}
+          </PipPane>
+        </div>
+        {video && (
+          <div className="analyze-bar" data-testid="analyze-bar">
+            <details className="rangepop">
+              <summary title="눌러서 시작·끝 프레임을 직접 입력합니다">{s.both ? "양손" : s.side === "Right" ? "오른손" : "왼손"} · {s.start}–{s.end} · {duration.toFixed(2)}초</summary>
+              <div className="rangepop-body">
+              <div className="row">
+                <RangeEdgeInput label="시작" edge="start" range={s} last={video.times.length - 1} onCommit={(r) => update(r, "s")} />
+                <RangeEdgeInput label="끝" edge="end" range={s} last={video.times.length - 1} onCommit={(r) => update(r, "e")} />
+              </div>
+              <div className="muted">양 끝 프레임 포함 · 0부터 · {fmtTime(times[s.start])} ~ {fmtTime(times[s.end + 1] ?? video.duration)}</div>
+              <div className="calc">
+                선택 <b>{s.end - s.start + 1}</b> / 전체 {video.times.length}프레임<br />
+                {duration.toFixed(3)} / {video.duration.toFixed(3)}초<br />
+                원본 {fpsText(video)} → 출력 {s.fps}fps · 표본 <b>{outSamples}개</b>
+              </div>
+                <button disabled={tracking} onClick={() => {
+                  const end = video.times.length - 1;
+                  update({ start: 0, end });
+                  setTrimWindow(null);
+                  void runTrack(video, 0, end);
+                }}>전체 영상 분석</button>
+              </div>
+            </details>
+            <button onClick={() => update({ start: frame, end: Math.max(frame, s.end) })}>시작 지정 (I)</button>
+            <button onClick={() => update({ end: frame, start: Math.min(frame, s.start) })}>끝 지정 (O)</button>
+            {!tracking ? (
+              <>
+                <button className={selRaw ? "" : "primary"} onClick={() => runTrack(video, s.start, s.end)}>{selRaw ? "다시 분석" : "선택 구간 분석"}</button>
+              </>
+            ) : (
+              <button className="danger" disabled={!jobId.current} onClick={cancelTrack}>분석 취소</button>
+            )}
+            {job && job.status !== "complete" && (
+              <span className="progress">
+                <progress aria-label="영상 분석 진행률" value={job.done} max={job.total} />
+                <span className="muted">{job.status === "running" ? `분석 중 ${job.done}/${job.total}` : job.status === "cancelled" ? `취소됨 (${job.done}/${job.total}). 완료분은 재사용됩니다.` : ""}</span>
+              </span>
+            )}
+            {!selRaw && !tracking && <span className="muted">손을 고르고 분석하면 3D 손이 표시됩니다.</span>}
+            {trackError && <span className="error" role="alert">{trackError} <button onClick={retryTrack} disabled={tracking}>실패한 분석 다시 시도</button></span>}
+          </div>
+        )}
+        <div className="transport">
+          <button onClick={togglePlay} disabled={!video}>{playing ? "정지 (Space)" : "재생 (Space)"}</button>
+          <button onClick={() => seek(frame - 1)} disabled={!video}>◀</button>
+          <button onClick={() => seek(frame + 1)} disabled={!video}>▶</button>
+          <label><input type="checkbox" checked={loop} onChange={(e) => setLoop(e.target.checked)} /> 선택 범위 반복 (L)</label>
+          <select value={speed} onChange={(e) => setSpeed(+e.target.value)} aria-label="재생 속도">
+            <option value={0.25}>0.25배속</option><option value={0.5}>0.5배속</option><option value={1}>1배속</option>
+          </select>
+          <button onClick={() => {
+            if (trimWindow) setTrimWindow(null);
+            else if (video) {
+              const padding = Math.max(4, Math.ceil((s.end - s.start + 1) * 0.15));
+              setTrimWindow({ start: Math.max(0, s.start - padding), end: Math.min(video.times.length - 1, s.end + padding) });
+            }
+          }} aria-pressed={!!trimWindow} disabled={!video}>{trimWindow ? "전체 타임라인" : "선택 구간 확대"}</button>
+          <span className="spacer" />
+          <span className="mono">프레임 {frame} · {fmtTime(time)}</span>
+        </div>
+        <div className="tlwrap" title="Space 재생 · ← / → 한 프레임 · Shift + ← / → 열 프레임 · I / O 구간 지정 · L 반복">
+          {video ? (
+            <Timeline count={video.times.length} start={s.start} end={s.end} frame={frame} status={status} statusStart={s.start} view={trimWindow} onSeek={seek} onRange={(a, b) => update({ start: a, end: b }, "drag")} />
+          ) : (
+            <div className="empty small">타임라인</div>
+          )}
+          <div className="legend">
+            {stats && (
+              <span className="summary" data-testid="summary" aria-label="선택 구간 검출 요약">
+                검출 {(stats.detectedRatio * 100).toFixed(0)}% · 보간 {(stats.interpRatio * 100).toFixed(0)}% · 유지 {(stats.heldRatio * 100).toFixed(0)}%
+                {stats.noneFrames > 0 && ` · 데이터 없음 ${(stats.noneRatio * 100).toFixed(0)}%`}
+              </span>
+            )}
+            {[
+              ["#2fb59b", "검출", "영상에서 손이 검출된 프레임"],
+              ["#e0b43c", "보간", "잠깐 안 보인 구간을 앞뒤 검출로 이어 계산"],
+              ["#e8873a", "길게 보간", "80ms보다 길게 안 보여 앞뒤 검출로 이어 계산했습니다(신뢰 낮음)"],
+              ["#9b8fd6", "경계 누락 유지", "구간 맨 앞/뒤에서 손이 안 보여 가장 가까운 검출 포즈로 유지합니다"],
+              ["#d9534f", "한도 초과", "보간 최대 길이를 넘어 직전 포즈를 유지합니다"],
+              ["#7a838c", "데이터 없음", "선택 구간에서 손이 한 번도 검출되지 않았습니다"],
+            ].filter((_, i) => status?.includes(i)).map(([c, name, tip]) => (
+              <span key={name} title={tip} className="lg"><i style={{ background: c }} />{name}</span>
+            ))}
+            <span className="spacer" />
+            {gaps.length > 0 && <>
+              <button onClick={() => jumpGap(-1)}>◀ 이전 문제 구간</button>
+              <button onClick={() => jumpGap(1)}>다음 문제 구간 ▶</button>
+            </>}
+          </div>
+        </div>
+      </main>
+
+      <aside className="right" id="inspector-panel" aria-label="편집 및 출력" hidden={!showInspector}>
+        <div className="tabs" role="tablist" aria-label="편집 패널">
+          <button type="button" role="tab" id="tab-correction" aria-selected={rightTab === "correction"} aria-controls="panel-correction" tabIndex={rightTab === "correction" ? 0 : -1} className={rightTab === "correction" ? "on" : ""}
+            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("settings"); document.getElementById("tab-settings")?.focus(); } }}>
+            손 보정{correctionCount > 0 && <span className="count" aria-label={`보정 중인 항목 ${correctionCount}개`}>{correctionCount}</span>}
+          </button>
+          <button type="button" role="tab" id="tab-settings" aria-selected={rightTab === "settings"} aria-controls="panel-settings" tabIndex={rightTab === "settings" ? 0 : -1} className={rightTab === "settings" ? "on" : ""}
+            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("correction"); document.getElementById("tab-correction")?.focus(); } }}>
+            분석 결과{gaps.length > 0 && <span className="count" aria-label={`문제 구간 ${gaps.length}개`}>{gaps.length}</span>}
+          </button>
+          <AiPanel provider={aiProvider} clip={() => clipBody(s.smoothing, s.gap)} disabled={!!busy || !selRaw || mode === "numeric"} videoId={video?.id ?? ""} videoUrl={video?.url ?? ""} times={times}
+            start={s.start} end={s.end} frame={frame} status={status} seek={seek}
+            onProvider={(next) => { setAiProvider(next); try { localStorage.setItem("handmotion-ai-provider", next); } catch { /* 저장소가 막힘 */ } }}
+            why={s.both ? "왼손이나 오른손 하나를 선택해야 AI 수정을 쓸 수 있습니다." : s.composite ? "기존 동작 합성 중에는 AI 수정을 쓸 수 없습니다." : null}
+            ranges={s.fingerRanges ?? []}
+            onRanges={(next) => { setTouched(true); setLastEdit("AI 손가락 수정"); update({ fingerRanges: next.slice(-FINGER_RANGE_LIMIT) }); }} />
+        </div>
+        <div role="tabpanel" id="panel-correction" aria-labelledby="tab-correction" hidden={rightTab !== "correction"}>
+          <HandPanel
+            wristOffset={s.wristOffset ?? null} wantShift={wantShift} fingerCurl={s.fingerCurl ?? 0} fingerCurls={s.fingerCurls ?? {}} side={s.side} both={s.both}
+            gizmoOn={gizmoOn} gizmoMode={gizmoModeNow} setGizmoOn={setGizmoOn} setGizmoMode={setGizmoMode}
+            rotWhy={rotWhy} posWhy={posWhy} fingerWhy={fingerWhy} canEnableArm={!armOn && armCapable && !s.composite && !staleServer.length} enableArm={() => update({ arm: { ...s.arm, enabled: true } })}
+            staleServer={staleServer} recheckServer={() => { cancelShiftWork(); schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) { setStaleSchema(unsupportedCorrectionFields(doc)); setStaleReply([]); setAxesRetry((n) => n + 1); } }); }}
+            rotRequestedDeg={turnDegrees(s.wristOffset ?? null)} frameIndex={curFrameIdx} approx={approxReasons} previewFailure={previewFailure}
+            retryApprox={() => { setPreviewFailure(null); setSoftReply([]); previewWarm.current = ""; schemaSeq.current += 1; void api.getOpenApi().then((doc) => { if (doc) setSoftSchema(missingOptionalFeatures(doc)); }); setAxesRetry((n) => n + 1); }}
+            planeAssist={planeAssist} setPlaneAssist={setPlaneAssist}
+            elbow={s.arm.elbow ?? 0} elbowWhy={!armOn ? "팔 추적을 켜야 바꿀 수 있습니다." : compare === "raw" ? "보정 전 보기에서는 바꿀 수 없습니다." : null}
+            elbowRanges={s.arm.elbowRanges ?? []} sourceFrame={frame} clipStart={s.start} clipEnd={s.end} seekFrame={seek}
+            onElbowRanges={(next) => { setLastEdit("팔꿈치 구간"); update({ arm: { ...s.arm, elbowRanges: next } }, "arm"); }}
+            onElbow={(deg) => { setLastEdit("팔꿈치 방향"); update({ arm: { ...s.arm, elbow: deg } }, "arm"); }}
+            nudge={(axis, cm) => { const cur = shiftRef.current ?? [0, 0, 0]; const next: Vec3 = [...cur]; next[axis] = Math.round((next[axis] + cm / 100) * 1000) / 1000; setTouched(true); setLastEdit("손목 이동"); commitShift(clampShift(next).every((x) => x === 0) ? null : clampShift(next)); }}
+            correction={shown === axes && armOn && s.wristOffset ? axes?.arm?.correction ?? null : null}
+            jumpToCameraSettings={() => { setShowInput(true); setTimeout(() => { const box = document.getElementById("camera-details") as HTMLDetailsElement | null; if (box) box.open = true; const el = document.getElementById("camera-view"); el?.scrollIntoView({ block: "center" }); el?.focus(); }, 60); }}
+            readOnlyRaw={compare === "raw"} readOnlyLock={corrWhy} reachError={reachError} retryReach={() => { if (reachError) commitShift(reachError.next); }} dragLimit={dragLimit} backToCorrected={() => setCompare("corrected")} storeOk={storeOk} reachNote={reachNote}
+            fingerLimits={fingerLimits} wristLimit={wristLimit} reachLimit={reachLimit} pendingSince={pendingSince} axesError={axesError} offline={offline} retryAxes={retryServer}
+            lastEdit={lastEdit} canUndo={canUndo} canRedo={canRedo} undo={() => { undo(); setLastEdit(null); }} redo={redo}
+            onRotate={(euler) => { setTouched(true); setLastEdit("손목 회전"); update({ wristOffset: eulerTurn(euler) }); }}
+            onShift={(next) => { setTouched(true); setLastEdit("손목 이동"); commitShift(next); }}
+            onFinger={(f, v, coalesce) => { const next = { ...s.fingerCurls }; if (v) next[f] = v; else delete next[f]; setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurls: next }, coalesce ? "curl-" + f : ""); }}
+            onAllFingers={(v, coalesce) => { setTouched(true); setLastEdit("손가락 보정"); update({ fingerCurl: v }, coalesce ? "curl" : ""); }}
+            resetRotation={() => { setLastEdit("손목 회전"); update({ wristOffset: null }); }}
+            resetPosition={() => { setLastEdit("손목 이동"); commitShift(null); }}
+            resetFingers={() => { setLastEdit("손가락 보정"); update({ fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [] }); }}
+            linkedFingers={s.linkedFingers ?? []}
+            onLinkedFingers={(next) => { setTouched(true); setLastEdit("관절 함께 굽히기"); update({ linkedFingers: next }); }}
+            fingerLock={s.fingerLock ?? false}
+            onFingerLock={(next) => { setTouched(true); setLastEdit("손가락 옆·비틀림 잠금"); update({ fingerLock: next }); }}
+            fingerFree={s.fingerFree ?? []}
+            onFingerFree={(next) => { setTouched(true); setLastEdit("잠금 예외 구간"); update({ fingerFree: next }); }}
+            lockWhy={s.composite ? "기존 동작 합성 중에는 잠글 수 없습니다" : null}
+            fingerRanges={s.fingerRanges ?? []}
+            resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [], arm: { ...s.arm, elbow: 0, elbowRanges: [] } }); setLastEdit("보정 삭제"); }}
+          />
+        </div>
+        <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>
+        <section>
+          <h3>신뢰도</h3>
+          {stats ? (
+            <>
+              <dl className="meta">
+                <dt>검출 프레임</dt><dd>{(stats.detectedRatio * 100).toFixed(1)}%</dd>
+                <dt>보간</dt><dd>{stats.interp + 0}곳 · {stats.interpFrames}프레임</dd>
+                <dt>보간 한도 초과</dt><dd>{stats.long}곳</dd>
+                <dt>경계 누락(유지)</dt><dd>{stats.edge}곳</dd>
+                <dt>최장 연속 누락</dt><dd>{Math.round(stats.longestMissingMs)}ms</dd>
+                <dt>보조 재검출</dt><dd>{fallbackFrames}프레임</dd>
+              </dl>
+              {dropped && dropped.count > 0 && <p className="warn" title={dropped.reason}>⚠ 손은 보이지만 선택한 손과 이어지지 않아 제외된 프레임 {dropped.count}개. {dropped.reason}</p>}
+              <p className="muted">검출률은 동작 정확도를 보장하지 않습니다. 가려진 손끝과 손가락 비틀림은 수동 보정이 필요할 수 있습니다.</p>
+              {gaps.length > 0 && (
+                <ul className="gaps">
+                  {gaps.map((g) => (
+                    <li key={g.firstFrame} className={g.kind} onClick={() => seek(g.firstFrame)}>
+                      {g.kind === "interp" ? "△" : "✕"} {gapText(g)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {stats.edge > 0 && (
+                <p className="muted">경계 누락: 구간 맨 앞/뒤에서 손이 안 보여 앞뒤 두 점을 이을 수 없습니다. 오류가 아니며 가장 가까운 검출 포즈로 자동 유지합니다. 출력은 막지 않습니다.</p>
+              )}
+            </>
+          ) : (
+            <p className="muted">분석 후 표시됩니다.</p>
+          )}
+        </section>
+
+        <section>
+          <details className="more">
+          <summary>추적 흔들림 보정 · 떨림 {s.smoothing.toFixed(2)}</summary>
+          <div className="row wrap">
+            {presets.map(([name, patch]) => (
+              <button key={name} onClick={() => update(patch)}>{name}</button>
+            ))}
+          </div>
+          <label className="slider">떨림 완화 {s.smoothing.toFixed(2)}
+            <input type="range" min={0} max={1} step={0.05} value={s.smoothing} onChange={(e) => update({ smoothing: +e.target.value }, "smooth")} onDoubleClick={() => update({ smoothing: DEFAULTS.smoothing }, "smooth")} />
+          </label>
+          <p className="muted">빠른 탭이 뭉개지면 강도를 낮추세요.</p>
+          <label className="slider">속도 적응 필터 {s.denoise.toFixed(2)}
+            <input type="range" min={0} max={1} step={0.05} value={s.denoise} onChange={(e) => update({ denoise: +e.target.value }, "denoise")} onDoubleClick={() => update({ denoise: DEFAULTS.denoise }, "denoise")} />
+          </label>
+          <label className="slider">이상치 제거 {s.outliers.toFixed(2)}
+            <input type="range" min={0} max={1} step={0.05} value={s.outliers} onChange={(e) => update({ outliers: +e.target.value }, "outliers")} onDoubleClick={() => update({ outliers: DEFAULTS.outliers }, "outliers")} />
+          </label>
+          <p className="muted">한두 프레임만 튀는 자세를 찾아 앞뒤 프레임으로 다시 보간합니다. 0이면 끕니다.</p>
+          <label className="slider">누락 보간 최대 길이 {s.gapLimit}ms
+            <input type="range" min={80} max={2000} step={20} value={s.gapLimit} onChange={(e) => update({ gapLimit: +e.target.value }, "gapLimit")} onDoubleClick={() => update({ gapLimit: DEFAULTS.gapLimit }, "gapLimit")} />
+          </label>
+          <p className="muted">앞뒤 검출이 모두 있으면 기본 2000ms까지 보간합니다. 80ms를 넘는 구간은 신뢰 낮음으로 표시합니다. 길수록 오차가 커집니다(약 0.3초까지는 대체로 안전).</p>
+          <div className="row">
+            <span>기준 자세: <span className="muted">{s.reference == null ? "자동(손가락을 편 자세)" : `프레임 ${s.reference}`}</span></span>
+            <button disabled={!selRaw || frame < s.start || frame > s.end || !handOf(selRaw[frame - s.start], s.side, s.swaps)} onClick={() => update({ reference: frame })}>현재 프레임으로</button>
+            <button disabled={s.reference == null} onClick={() => update({ reference: null })}>자동</button>
+          </div>
+          </details>
         </section>
 
         <section>
@@ -2268,7 +2337,7 @@ export function App() {
                   </label>
                 ))}
                 <label className="slider">혼합 강도 {s.composite.weight.toFixed(2)} (0 기존 · 1 새 동작)
-                  <input type="range" min={0} max={1} step={0.05} value={s.composite.weight} onChange={(e) => update({ composite: { ...s.composite!, weight: +e.target.value } }, "weight")} />
+                  <input type="range" min={0} max={1} step={0.05} value={s.composite.weight} onChange={(e) => update({ composite: { ...s.composite!, weight: +e.target.value } }, "weight")} onDoubleClick={() => update({ composite: { ...s.composite!, weight: 1 } }, "weight")} />
                 </label>
                 {anim && !compositeFits(s.composite.insert, duration, anim.duration) && (
                   <p className="warn">⚠ 삽입 구간 전체가 기존 애니메이션({anim.duration.toFixed(2)}초) 안에 들어가야 합니다.</p>
@@ -2279,70 +2348,6 @@ export function App() {
           </section>
         )}
 
-        <section ref={outputRef}>
-          <h3>출력</h3>
-          <dl className="meta">
-            <dt>원본 구간</dt><dd>{video ? `프레임 ${s.start}~${s.end} (${duration.toFixed(3)}초)` : "—"}</dd>
-            <dt>원본 FPS</dt><dd>{video ? fpsText(video) : "—"}</dd>
-            <dt>출력 FPS</dt><dd>{s.fps}fps · 표본 {outSamples}개</dd>
-            <dt>손 적용 본</dt><dd>손당 {selected.length}개 ({selected.map(roleLabel).join(", ") || "없음"})</dd>
-            <dt>손</dt><dd>{s.both ? "양손" : `${s.side === "Right" ? "오른손" : "왼손"}만 · 반대쪽 ${armOn ? "내림" : "기본 자세"}`}</dd>
-            <dt>팔</dt><dd>{armOn ? `어깨부터 추적 · 강도 ${Math.round(s.arm.strength * 100)}% (추정)` : "정지 자세 유지"}</dd>
-            <dt>리그</dt><dd>{mode === "numeric" ? "수치만" : mode === "mannequin" ? "UE 마네킹" : rig?.id === "standard" ? "기본 손" : "내 모델"}</dd>
-            {s.composite && mode !== "numeric" && (<><dt>합성</dt><dd>{anim?.name || `애니메이션 ${s.composite.animation}`} · {s.composite.insert}초 지점</dd></>)}
-            {axes && axes.interpolated > 0 && (<><dt>보간 표본</dt><dd>{axes.interpolated}개</dd></>)}
-            <dt>파일명</dt><dd className="mono">{stem ? `${stem}_${s.fps}fps.*` : "—"}</dd>
-            <dt>보정</dt><dd>부드럽게 {s.smoothing} · 떨림 {s.denoise} · 이상치 {s.outliers}</dd>
-            <dt>누락</dt><dd>{s.gap === "hold" ? "직전 자세 유지" : s.gap === "rest" ? "기준 자세" : s.strict ? "엄격 검사" : "자동 처리"} · 보간 한도 {s.gapLimit}ms</dd>
-          </dl>
-          {axes?.warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
-          {axesError && <div className="error" role="alert">{axesError} <button type="button" className="mini" onClick={retryServer}>다시 시도</button></div>}
-          <div className="col">
-            <p className="muted">파일은 위 작업 표시줄에서 형식을 고르고 저장합니다.</p>
-            <details className="more"><summary>진단 자료 (JSON)</summary>
-              <div className="col">
-                <button disabled={!video || !selRaw} onClick={exportRaw}>원본 관측 JSON 저장 (보정 없음)</button>
-                <button disabled={!axes} onClick={exportAxes}>축·회전 JSON 저장</button>
-              </div>
-            </details>
-            {fbxBlocked && <p className="warn">FBX 저장에는 <b>Blender 필요</b>: {caps?.blender.install}</p>}
-            {caps?.blender.available && <p className="muted">FBX는 Blender {caps.blender.version ?? ""}로 변환합니다. 프레임율은 위 출력 FPS({s.fps}fps)입니다. 크기 단위는 FBX 단위 정보에 기록됩니다.</p>}
-          </div>
-          {glbBlockers.length > 0 && <ul className="muted blockers">{glbBlockers.map((b) => <li key={b}>{b}</li>)}</ul>}
-          <details>
-            <summary>출력 프리셋과 마지막 내보내기</summary>
-            <div className="col preset-panel">
-              {exportPresets.length > 0 && <label>저장한 프리셋
-                <select value="" onChange={(e) => {
-                  const preset = exportPresets.find((p) => p.name === e.target.value);
-                  if (preset) { update(preset.settings); setPresetName(preset.name); }
-                }}>
-                  <option value="" disabled>적용할 프리셋 선택</option>
-                  {exportPresets.map(({ name }) => <option key={name} value={name}>{name}</option>)}
-                </select>
-              </label>}
-              <div className="row wrap">
-                <input aria-label="출력 프리셋 이름" value={presetName} maxLength={40} onChange={(e) => setPresetName(e.target.value)} placeholder="예: UE5 기본 모션" />
-                <button disabled={!presetName.trim()} onClick={saveExportPreset}>{exportPresets.some(({ name }) => name === presetName.trim()) ? "프리셋 갱신" : "프리셋 저장"}</button>
-              </div>
-              {lastExport && <>
-                <span className="muted mono last-export">{lastExport.filename}</span>
-                <div className="row wrap">
-                  <button disabled={!!busy || (lastExport.format !== "glb" && fbxBlocked)} onClick={() => runExport(lastExport)}>같은 설정으로 다시 저장</button>
-                  <button onClick={() => saveJson(lastExport, `${lastExport.filename}.settings.json`)}>출력 설정 JSON</button>
-                </div>
-              </>}
-            </div>
-          </details>
-          {report && (
-            <div className="report" role="status">
-              <b>저장한 파일 처리 내용</b>
-              <ul>{reportLines(report).map((l, i) => <li key={i}>{l}</li>)}</ul>
-              {report.warnings.length > 0 && <ul className="warn">{report.warnings.map((w, i) => <li key={i}>⚠ {w}</li>)}</ul>}
-            </div>
-          )}
-          <p className="muted">저장 위치: 브라우저 다운로드 폴더(같은 이름은 브라우저가 번호를 붙임). 원본 영상과 모델은 수정하지 않습니다.</p>
-        </section>
         </div>
       </aside>
     </div>
