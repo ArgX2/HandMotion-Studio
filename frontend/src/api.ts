@@ -1,4 +1,5 @@
 import type { FingerRange, FreeRange } from "./logic";
+import type { KeyChange, KeyMotion } from "./keyposes";
 // 모든 로컬 서버 통신은 이 파일에서만 한다 (같은 출처 /api).
 export const BASE = "/api";
 
@@ -348,6 +349,14 @@ export const aiLogin = (provider: AiProvider) => aiCall<AiStatus>(`/ai/login?pro
 export const aiPrepare = (clip: Clip, first: number, last: number, signal?: AbortSignal) =>
   aiCall<AiSheet>(`/ai/prepare?first=${first}&last=${last}`, { ...json(clip), signal });
 export const aiRun = (id: string, provider: AiProvider, signal?: AbortSignal) => aiCall<AiReview>("/ai/run", { ...json({ id, provider }), signal });
+
+// ---------- 핵심 자세 ----------
+export interface KeyExport { folder: string; files: string[] }
+export const extractKeys = async (clip: Clip, tolerance: number): Promise<KeyMotion> => (await request(`/keyposes?tolerance=${tolerance}`, json(clip))).json();
+export const findKeys = async (clip: Clip): Promise<KeyMotion | null> => (await request("/keyposes/find", json(clip))).json();
+export const editKeys = async (name: string, body: { changes?: KeyChange[]; restore?: unknown }): Promise<KeyMotion> => (await request(`/keyposes/${name}/edit`, json(body))).json();
+export const exportKeys = async (name: string): Promise<KeyExport> => (await request(`/keyposes/${name}/export`, json({}))).json();
+export const keyFile = (name: string, file: string) => `${BASE}/keyposes/${name}/files/${file}`;
 
 async function upload<T>(path: string, file: File): Promise<T> {
   const form = new FormData();

@@ -7,6 +7,8 @@ import { Timeline } from "./Timeline";
 import { PipPane } from "./PipPane";
 import { HandPanel } from "./HandPanel";
 import AiPanel from "./AiPanel";
+import KeyPanel from "./KeyPanel";
+import { withKeys, type KeyMotion } from "./keyposes";
 import { SphereControl, UnitControl } from "./SphereControl";
 import { SPHERE_KEY, clampSphereMm, parseSphereSizes, parseUnit, type UnitGuess } from "./sizes";
 import type { Swaps } from "./logic";
@@ -611,10 +613,12 @@ export function App() {
     },
     [remap, update],
   );
+  // 프로젝트를 불러오기 전에 이 읽기가 끝나야 한다: 늦게 끝나면 불러온 매핑을 시작 모델의 오른손 매핑이 덮는다.
+  const startLoad = useRef<Promise<void>>(Promise.resolve());
   const loadStartRig = useCallback(() => {
     // 시작 모델은 내장 UE 마네킹. 없거나 읽지 못하면 기본 손으로 연다.
     const standard = () => api.getRig("standard").then((r) => adoptRig(r, "Right"));
-    api.getCapabilities()
+    startLoad.current = api.getCapabilities()
       .then(async (c) => {
         setCaps(c);
         if (!c.mannequin_available) return standard();
@@ -1086,7 +1090,12 @@ export function App() {
     return () => { live = false; ctrl.abort(); };
   }, [rawKey]);
   const rawAxes = rawResult && rawResult.key === rawKey ? rawResult.data : null;
-  const shown = compare === "raw" && rawAxes ? rawAxes : axes;
+  // 핵심 자세: 추출할 때의 설정과 지금 설정이 같을 때만 3D 화면에 씌운다.
+  const [keyed, setKeyed] = useState<{ motion: KeyMotion; clipKey: string } | null>(null);
+  const [keysOn, setKeysOn] = useState(true);
+  const clipKey = useMemo(() => (ready ? JSON.stringify(clipBody(s.smoothing, s.gap)) : ""), [ready, clipBody, s.smoothing, s.gap]);
+  const keyedAxes = useMemo(() => (axes && keyed && keysOn && keyed.clipKey === clipKey ? withKeys(axes, keyed.motion) : null), [axes, keyed, keysOn, clipKey]);
+  const shown = compare === "raw" && rawAxes ? rawAxes : keyedAxes ?? axes;
   useEffect(() => {
     setReadyArms([]);
     if (!rig || !armOn || !s.arm.strength) return;
@@ -1169,7 +1178,7 @@ export function App() {
   const [autoSphereMm, setAutoSphereMm] = useState(0);
   const [unitGuess, setUnitGuess] = useState<UnitGuess | null>(null);
   const sphereInfo = { autoMm: autoSphereMm, fingerMm: layers.sphereFingerMm ?? autoSphereMm, otherMm: layers.sphereOtherMm ?? autoSphereMm };
-  const [rightTab, setRightTab] = useState<"correction" | "settings">("settings");
+  const [rightTab, setRightTab] = useState<"correction" | "keys" | "settings">("settings");
   const tabAutoDone = useRef(false);
   // 분석 결과가 처음 나오면 보정 탭을 앞에 보여 준다(그 뒤에는 사용자가 고른 탭을 유지한다).
   useEffect(() => { if (shown && !tabAutoDone.current) { tabAutoDone.current = true; setRightTab("correction"); } }, [shown]);
@@ -1565,6 +1574,7 @@ export function App() {
   };
   const loadProj = (from: string = pid!) =>
     busyGuard("프로젝트 불러오는 중…", async () => {
+      await startLoad.current;
       const p = (await api.loadProject(from)) as ReturnType<typeof projectState>;
       const { settings: saved, flat } = projectSettings(p as unknown as Record<string, unknown>);
       // 영상과 모델을 모두 읽은 뒤에 화면을 바꾼다: 모델 조회가 실패하면 새 영상에 이전 모델이 섞이지 않고 오류가 보인다.
@@ -2193,11 +2203,15 @@ export function App() {
       <aside className="right" id="inspector-panel" aria-label="편집 및 출력" hidden={!showInspector}>
         <div className="tabs" role="tablist" aria-label="편집 패널">
           <button type="button" role="tab" id="tab-correction" aria-selected={rightTab === "correction"} aria-controls="panel-correction" tabIndex={rightTab === "correction" ? 0 : -1} className={rightTab === "correction" ? "on" : ""}
-            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("settings"); document.getElementById("tab-settings")?.focus(); } }}>
+            onClick={() => setRightTab("correction")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); const next = e.key === "ArrowRight" ? "keys" : "settings"; setRightTab(next); document.getElementById(`tab-${next}`)?.focus(); } }}>
             손 보정{correctionCount > 0 && <span className="count" aria-label={`보정 중인 항목 ${correctionCount}개`}>{correctionCount}</span>}
           </button>
+          <button type="button" role="tab" id="tab-keys" aria-selected={rightTab === "keys"} aria-controls="panel-keys" tabIndex={rightTab === "keys" ? 0 : -1} className={rightTab === "keys" ? "on" : ""}
+            onClick={() => setRightTab("keys")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); const next = e.key === "ArrowRight" ? "settings" : "correction"; setRightTab(next); document.getElementById(`tab-${next}`)?.focus(); } }}>
+            핵심 자세
+          </button>
           <button type="button" role="tab" id="tab-settings" aria-selected={rightTab === "settings"} aria-controls="panel-settings" tabIndex={rightTab === "settings" ? 0 : -1} className={rightTab === "settings" ? "on" : ""}
-            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); setRightTab("correction"); document.getElementById("tab-correction")?.focus(); } }}>
+            onClick={() => setRightTab("settings")} onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); const next = e.key === "ArrowRight" ? "correction" : "keys"; setRightTab(next); document.getElementById(`tab-${next}`)?.focus(); } }}>
             분석 결과{gaps.length > 0 && <span className="count" aria-label={`문제 구간 ${gaps.length}개`}>{gaps.length}</span>}
           </button>
           <AiPanel provider={aiProvider} clip={() => clipBody(s.smoothing, s.gap)} disabled={!!busy || !selRaw || mode === "numeric"} videoId={video?.id ?? ""} videoUrl={video?.url ?? ""} times={times}
@@ -2243,6 +2257,12 @@ export function App() {
             fingerRanges={s.fingerRanges ?? []}
             resetAll={() => { commitShift(null, false, { wristOffset: null, fingerCurl: 0, fingerCurls: {}, fingerRanges: [], linkedFingers: [], fingerLock: false, fingerFree: [], arm: { ...s.arm, elbow: 0, elbowRanges: [] } }); setLastEdit("보정 삭제"); }}
           />
+        </div>
+        <div role="tabpanel" id="panel-keys" aria-labelledby="tab-keys" hidden={rightTab !== "keys"}>
+          <KeyPanel clip={() => clipBody(s.smoothing, s.gap)} clipKey={clipKey} visible={rightTab === "keys"}
+            why={s.both ? "왼손이나 오른손 하나를 선택해야 쓸 수 있습니다." : s.composite ? "기존 동작 합성 중에는 쓸 수 없습니다." : mode === "numeric" ? "손 모델을 고르면 쓸 수 있습니다." : !selRaw ? "먼저 영상을 분석하세요." : !axes ? (axesError ? "분석 결과를 계산하지 못해 쓸 수 없습니다." : "분석 결과를 계산하는 중입니다.") : null}
+            motion={keyed?.motion ?? null} stale={!!keyed && keyed.clipKey !== clipKey} onMotion={(motion, key) => setKeyed(motion && { motion, clipKey: key })}
+            applied={keysOn} onApplied={setKeysOn} now={Math.max(0, time - (times[s.start] ?? 0))} seek={(t) => seek(frameAt(times, (times[s.start] ?? 0) + t + 1e-4))} />
         </div>
         <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden={rightTab !== "settings"}>
         <section>

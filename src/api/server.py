@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 from scipy.spatial.transform import Rotation as R
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from src.api import ai
+from src.api import ai, keys
 from src.arm import armrig
 from src.arm import camera
 from src.core import composition
@@ -1468,6 +1468,7 @@ def health():
 
 
 ai.register(app, sys.modules[__name__])
+keys.register(app, sys.modules[__name__])
 
 dist = ROOT / "frontend" / "dist"
 class Frontend(StaticFiles):

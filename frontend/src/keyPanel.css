@@ -1,0 +1,17 @@
+.key-list { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.key-list button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; border: 0; border-left: 3px solid transparent; border-radius: 0; background: none; text-align: left; }
+.key-list button:hover { background: var(--hover); }
+.key-list button.now { border-left-color: var(--head); }
+.key-list button[aria-pressed=true] { background: var(--accent-bg); color: var(--accent-ink); }
+.key-list .mono:first-child { min-width: 2ch; text-align: right; }
+.key-list .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.key-list .hold { font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--track); color: var(--ink); }
+.key-edit { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.key-slider { display: grid; grid-template-columns: 72px 1fr 48px; align-items: center; gap: 6px; }
+.key-slider input { width: 100%; min-width: 0; }
+.key-slider .mono { text-align: right; }
+[data-testid=keys-files] .path { user-select: all; overflow-wrap: anywhere; }
+[data-testid=key-panel] .row { flex-wrap: wrap; }
+[data-testid=key-panel] .key-check { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; }
+[data-testid=key-panel] .key-check { white-space: nowrap; }
+[data-testid=key-panel] .key-check input { width: auto; flex: none; }
